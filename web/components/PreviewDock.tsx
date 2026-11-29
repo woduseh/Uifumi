@@ -1,11 +1,12 @@
 import { Maximize2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { simulateWorkspace } from '../lib/api';
-import { renderPreviewHtml } from '../lib/preview-render';
+import { buildPreviewSrcDoc, renderPreviewHtml } from '../lib/preview-render';
 import type { SimulateResult, WorkspaceDocument } from '../lib/types';
 
 interface PreviewDockProps {
   doc: WorkspaceDocument;
+  theme: 'light' | 'dark';
   greetingIndex: number;
   onChangeGreetingIndex: (idx: number) => void;
   onExpandFullscreen: () => void;
@@ -14,6 +15,7 @@ interface PreviewDockProps {
 
 export function PreviewDock({
   doc,
+  theme,
   greetingIndex,
   onChangeGreetingIndex,
   onExpandFullscreen,
@@ -33,11 +35,15 @@ export function PreviewDock({
 
   useEffect(() => {
     let cancelled = false;
-    simulateWorkspace(doc.workspace_dir, {
-      message: '',
-      mode: 'editdisplay',
-      input_text: previewSource,
-    })
+    simulateWorkspace(
+      doc.workspace_dir,
+      {
+        message: '',
+        mode: 'editdisplay',
+        input_text: previewSource,
+      },
+      doc,
+    )
       .then((res) => {
         if (!cancelled) setSimResult(res);
       })
@@ -45,12 +51,23 @@ export function PreviewDock({
     return () => {
       cancelled = true;
     };
-  }, [doc.workspace_dir, previewSource]);
+  }, [doc, previewSource]);
 
   const rendered = useMemo(() => {
     const text = simResult ? simResult.after_regex : previewSource;
     return renderPreviewHtml(text, doc.background_html, doc.workspace_dir, doc.assets);
   }, [simResult, previewSource, doc.background_html, doc.workspace_dir, doc.assets]);
+
+  const dockSrcDoc = useMemo(
+    () =>
+      buildPreviewSrcDoc(
+        rendered.html,
+        rendered.rawCss,
+        theme,
+        viewport === 'mobile' ? 'mobile' : 'dock',
+      ),
+    [rendered.html, rendered.rawCss, theme, viewport],
+  );
 
   return (
     <aside className="right-dock" aria-label="실시간 미리보기 독">
@@ -113,16 +130,12 @@ export function PreviewDock({
         </div>
 
         <div className={`preview-stage${viewport === 'mobile' ? ' mobile-width' : ''}`}>
-          <div className="risu-preview-canvas preview-prose">
-            {rendered.scopedCss && <style>{rendered.scopedCss}</style>}
-            <div
-              // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized via DOMPurify
-              dangerouslySetInnerHTML={{
-                __html:
-                  rendered.html || '<p style="color: var(--ink-muted)">표시할 본문이 없습니다.</p>',
-              }}
-            />
-          </div>
+          <iframe
+            title="실시간 미리보기 독"
+            className="preview-iframe"
+            sandbox="allow-same-origin"
+            srcDoc={dockSrcDoc}
+          />
         </div>
       </div>
     </aside>

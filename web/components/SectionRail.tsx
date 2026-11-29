@@ -50,7 +50,7 @@ export function sectionsForDocument(doc: WorkspaceDocument): SectionDef[] {
       {
         id: 'scripts',
         label: '스크립트',
-        count: doc.lua_sections.length + doc.regex_scripts.length,
+        count: doc.lua_triggers.length + doc.regex_scripts.length,
         icon: <Code2 size={16} />,
       },
       { id: 'styles', label: '배경 및 스타일', icon: <Palette size={16} /> },
@@ -80,7 +80,7 @@ export function sectionsForDocument(doc: WorkspaceDocument): SectionDef[] {
     {
       id: 'scripts',
       label: '스크립트',
-      count: doc.lua_sections.length + doc.regex_scripts.length,
+      count: doc.lua_triggers.length + doc.regex_scripts.length,
       icon: <Code2 size={16} />,
     },
     { id: 'styles', label: '스타일', icon: <Palette size={16} /> },

@@ -1,0 +1,215 @@
+import { useCallback, useRef, useState } from 'react';
+import { getUimoriLink, pullFromUimori, pushToUimori } from '../lib/api';
+import type {
+  UimoriConfig,
+  UimoriLibraryItem,
+  UimoriLinkState,
+  WorkspaceDocument,
+} from '../lib/types';
+
+const UIMORI_KEY = 'uifumi.uimori.v1';
+
+function readUimoriConfig(): UimoriConfig {
+  try {
+    const raw = localStorage.getItem(UIMORI_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UimoriConfig>;
+      return {
+        url: parsed.url || 'http://127.0.0.1:4310',
+        accessToken: parsed.accessToken || '',
+        createChat: parsed.createChat ?? true,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { url: 'http://127.0.0.1:4310', accessToken: '', createChat: true };
+}
+
+function writeUimoriConfig(cfg: UimoriConfig) {
+  try {
+    localStorage.setItem(UIMORI_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+interface UseUimoriSyncOptions {
+  showToast: (text: string) => void;
+  showNotice: (text: string, isError?: boolean) => void;
+  clearError: () => void;
+  setBusy: (busy: boolean) => void;
+}
+
+export function useUimoriSync({
+  showToast,
+  showNotice,
+  clearError,
+  setBusy,
+}: UseUimoriSyncOptions) {
+  const [uimoriModalOpen, setUimoriModalOpen] = useState(false);
+  const [uimoriConfig, setUimoriConfig] = useState<UimoriConfig>(readUimoriConfig);
+  const [uimoriLink, setUimoriLink] = useState<UimoriLinkState | null>(null);
+  const [liveLinkEnabled, setLiveLinkEnabled] = useState(false);
+  const [pushingUimori, setPushingUimori] = useState(false);
+
+  const liveSyncTimerRef = useRef<number | null>(null);
+  const liveLinkRef = useRef(liveLinkEnabled);
+  const uimoriConfigRef = useRef(uimoriConfig);
+  const uimoriLinkRef = useRef(uimoriLink);
+
+  liveLinkRef.current = liveLinkEnabled;
+  uimoriConfigRef.current = uimoriConfig;
+  uimoriLinkRef.current = uimoriLink;
+
+  const saveUimoriConfig = useCallback((next: UimoriConfig) => {
+    setUimoriConfig(next);
+    writeUimoriConfig(next);
+  }, []);
+
+  const refreshUimoriLink = useCallback((workspaceDir: string) => {
+    void getUimoriLink(workspaceDir)
+      .then(setUimoriLink)
+      .catch(() => setUimoriLink(null));
+  }, []);
+
+  const resetUimoriLink = useCallback(() => {
+    if (liveSyncTimerRef.current !== null) {
+      window.clearTimeout(liveSyncTimerRef.current);
+      liveSyncTimerRef.current = null;
+    }
+    setUimoriLink(null);
+    setLiveLinkEnabled(false);
+  }, []);
+
+  const scheduleLiveLinkSync = useCallback(
+    (workspaceDir: string) => {
+      if (!liveLinkRef.current || !uimoriLinkRef.current) return;
+      if (liveSyncTimerRef.current !== null) window.clearTimeout(liveSyncTimerRef.current);
+      liveSyncTimerRef.current = window.setTimeout(() => {
+        liveSyncTimerRef.current = null;
+        if (!liveLinkRef.current) return;
+        const cfg = uimoriConfigRef.current;
+        void pushToUimori(workspaceDir, {
+          base_url: cfg.url,
+          access_token: cfg.accessToken || undefined,
+          create_chat: false,
+        })
+          .then((res) => {
+            void getUimoriLink(workspaceDir)
+              .then(setUimoriLink)
+              .catch(() => {});
+            showToast(
+              `Live Link 동기화 완료 (${res.title}${res.revision ? ` r${res.revision}` : ''})`,
+            );
+          })
+          .catch((err) => {
+            showNotice(
+              `Live Link 동기화 실패: ${err instanceof Error ? err.message : String(err)}`,
+              true,
+            );
+          });
+      }, 450);
+    },
+    [showNotice, showToast],
+  );
+
+  const runPushToUimori = useCallback(
+    async (
+      current: WorkspaceDocument | null,
+      flushSave: (doc: WorkspaceDocument) => Promise<void>,
+      cfg: UimoriConfig = uimoriConfigRef.current,
+    ) => {
+      if (!current) return;
+      setPushingUimori(true);
+      clearError();
+      try {
+        await flushSave(current);
+        const res = await pushToUimori(current.workspace_dir, {
+          base_url: cfg.url,
+          access_token: cfg.accessToken || undefined,
+          create_chat: cfg.createChat,
+        });
+        void getUimoriLink(current.workspace_dir)
+          .then(setUimoriLink)
+          .catch(() => {});
+        setUimoriModalOpen(false);
+        const modeLabel = res.synced_in_place
+          ? `인플레이스 갱신 r${res.revision ?? ''}`
+          : `${(res.byte_size / 1024).toFixed(1)} KB`;
+        showToast(`Uimori 서재에 '${res.title}'을(를) 반영했습니다 (${modeLabel}).`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showNotice(msg, true);
+        if (msg.includes('401') || msg.includes('토큰') || msg.includes('연결하지 못했습니다')) {
+          setUimoriModalOpen(true);
+        }
+      } finally {
+        setPushingUimori(false);
+      }
+    },
+    [clearError, showNotice, showToast],
+  );
+
+  const handlePullFromUimori = useCallback(
+    async (
+      cfg: UimoriConfig,
+      item: UimoriLibraryItem,
+      targetDir: string,
+      openWorkspaceDir: (dir: string) => Promise<void>,
+    ) => {
+      setBusy(true);
+      clearError();
+      try {
+        saveUimoriConfig(cfg);
+        const pulled = await pullFromUimori(
+          {
+            base_url: cfg.url,
+            access_token: cfg.accessToken || undefined,
+            resource_kind: item.resource_kind,
+            target_id: item.id,
+          },
+          targetDir,
+        );
+        await openWorkspaceDir(targetDir);
+        showToast(
+          `Uimori에서 '${pulled.title}'을(를) 가져와 연결했습니다 (r${pulled.revision ?? 1}).`,
+        );
+      } catch (err) {
+        showNotice(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [clearError, saveUimoriConfig, setBusy, showNotice, showToast],
+  );
+
+  const toggleLiveLink = useCallback(() => {
+    setLiveLinkEnabled((prev) => {
+      const next = !prev;
+      showToast(
+        next
+          ? 'Live Link 활성화: 저장 시 Uimori 서재에 즉시 인플레이스 반영됩니다.'
+          : 'Live Link를 껐습니다.',
+      );
+      return next;
+    });
+  }, [showToast]);
+
+  return {
+    uimoriModalOpen,
+    setUimoriModalOpen,
+    uimoriConfig,
+    saveUimoriConfig,
+    uimoriLink,
+    liveLinkEnabled,
+    setLiveLinkEnabled,
+    toggleLiveLink,
+    pushingUimori,
+    refreshUimoriLink,
+    resetUimoriLink,
+    scheduleLiveLinkSync,
+    runPushToUimori,
+    handlePullFromUimori,
+  };
+}

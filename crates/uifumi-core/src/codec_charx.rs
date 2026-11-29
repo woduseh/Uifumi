@@ -95,6 +95,8 @@ pub fn normalize_regex_entry(entry: &mut Value) {
         if let Some(v) = out_val {
             obj.insert("out".into(), v);
         }
+        obj.remove("find");
+        obj.remove("replace");
     }
 }
 
@@ -157,37 +159,54 @@ pub fn risu_lore_to_ccv3(entry: &Value, index: usize) -> Value {
         .get("useProbability")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let enabled = entry
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let position = entry
         .get("position")
         .and_then(|v| v.as_str())
         .unwrap_or("before_char");
 
+    let mut ext_map = entry
+        .get("extensions")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let defaults = json!({
+        "depth": depth,
+        "selectiveLogic": selective_logic,
+        "addMemo": true,
+        "excludeRecursion": false,
+        "displayIndex": index,
+        "probability": probability,
+        "useProbability": use_probability,
+        "group": "",
+        "groupOverride": false,
+        "groupWeight": 100,
+        "scanDepth": null,
+        "caseSensitive": null,
+        "matchWholeWords": null,
+        "useGroupScoring": null,
+        "automationId": "",
+        "role": null,
+        "vectorized": false
+    });
+    if let Some(def_obj) = defaults.as_object() {
+        for (k, v) in def_obj {
+            ext_map.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    ext_map.insert("depth".into(), json!(depth));
+    ext_map.insert("selectiveLogic".into(), json!(selective_logic));
+    ext_map.insert("probability".into(), json!(probability));
+    ext_map.insert("useProbability".into(), json!(use_probability));
+
     let mut map = Map::new();
     map.insert("keys".into(), Value::Array(keys));
     map.insert("content".into(), Value::String(content));
-    map.insert(
-        "extensions".into(),
-        json!({
-            "depth": depth,
-            "selectiveLogic": selective_logic,
-            "addMemo": true,
-            "excludeRecursion": false,
-            "displayIndex": index,
-            "probability": probability,
-            "useProbability": use_probability,
-            "group": "",
-            "groupOverride": false,
-            "groupWeight": 100,
-            "scanDepth": null,
-            "caseSensitive": null,
-            "matchWholeWords": null,
-            "useGroupScoring": null,
-            "automationId": "",
-            "role": null,
-            "vectorized": false
-        }),
-    );
-    map.insert("enabled".into(), Value::Bool(true));
+    map.insert("extensions".into(), Value::Object(ext_map));
+    map.insert("enabled".into(), Value::Bool(enabled));
     map.insert("insertion_order".into(), json!(insert_order));
     map.insert("name".into(), Value::String(comment.clone()));
     map.insert("priority".into(), json!(insert_order));
@@ -231,6 +250,8 @@ pub fn ccv3_lore_to_risu(entry: &Value) -> Value {
         .or_else(|| entry.get("name").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
+
+    let ext = entry.get("extensions").and_then(|v| v.as_object());
 
     let mut map = Map::new();
     if let Some(id) = entry.get("id") {
@@ -297,9 +318,50 @@ pub fn ccv3_lore_to_risu(entry: &Value) -> Value {
                 .unwrap_or(false),
         ),
     );
+    if let Some(pos) = entry.get("position").and_then(|v| v.as_str()) {
+        if !pos.is_empty() {
+            map.insert("position".into(), Value::String(pos.to_string()));
+        }
+    }
+    if let Some(enabled) = entry.get("enabled").and_then(|v| v.as_bool()) {
+        map.insert("enabled".into(), Value::Bool(enabled));
+    }
+    if let Some(depth) = entry
+        .get("depth")
+        .or_else(|| ext.and_then(|e| e.get("depth")))
+        .and_then(|v| v.as_i64())
+    {
+        map.insert("depth".into(), json!(depth));
+    }
+    if let Some(prob) = entry
+        .get("probability")
+        .or_else(|| ext.and_then(|e| e.get("probability")))
+        .and_then(|v| v.as_i64())
+    {
+        map.insert("probability".into(), json!(prob));
+    }
+    if let Some(use_prob) = entry
+        .get("useProbability")
+        .or_else(|| ext.and_then(|e| e.get("useProbability")))
+        .and_then(|v| v.as_bool())
+    {
+        map.insert("useProbability".into(), Value::Bool(use_prob));
+    }
+    if let Some(sel_logic) = entry
+        .get("selectiveLogic")
+        .or_else(|| ext.and_then(|e| e.get("selectiveLogic")))
+        .and_then(|v| v.as_i64())
+    {
+        map.insert("selectiveLogic".into(), json!(sel_logic));
+    }
     if let Some(folder) = entry.get("folder").and_then(|v| v.as_str()) {
         if !folder.is_empty() {
             map.insert("folder".into(), Value::String(folder.to_string()));
+        }
+    }
+    if let Some(ext_obj) = ext {
+        if !ext_obj.is_empty() {
+            map.insert("extensions".into(), Value::Object(ext_obj.clone()));
         }
     }
     Value::Object(map)

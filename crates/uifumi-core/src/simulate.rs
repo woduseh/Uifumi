@@ -1,10 +1,16 @@
 use crate::{
-    workspace::{load_workspace, LorebookItem, WorkspaceDocument},
+    cbs::{normalize_fn, parse_cbs_cst, CbsNode, MacroSegment},
+    lua_eval::{run_sandboxed_lua, TriggerTrace},
+    workspace::{load_workspace, LorebookItem, RegexItem, WorkspaceDocument},
     Result,
 };
 use fancy_regex::RegexBuilder as FancyRegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulateRequest {
@@ -20,6 +26,10 @@ pub struct SimulateRequest {
     pub toggles: BTreeMap<String, String>,
     #[serde(default)]
     pub input_text: Option<String>,
+    #[serde(default = "default_true")]
+    pub run_lua: bool,
+    #[serde(default)]
+    pub lua_event: Option<String>,
 }
 
 impl Default for SimulateRequest {
@@ -31,6 +41,8 @@ impl Default for SimulateRequest {
             variables: BTreeMap::new(),
             toggles: BTreeMap::new(),
             input_text: None,
+            run_lua: true,
+            lua_event: None,
         }
     }
 }
@@ -55,9 +67,15 @@ pub struct ActivatedLore {
 pub struct SimulateResult {
     pub active_lore: Vec<ActivatedLore>,
     pub before_text: String,
+    pub after_lua: String,
     pub after_cbs: String,
     pub after_regex: String,
     pub applied_regex: Vec<String>,
+    pub lua_logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lua_error: Option<String>,
+    #[serde(default)]
+    pub trigger_traces: Vec<TriggerTrace>,
     pub resolved_variables: BTreeMap<String, String>,
     pub estimated_tokens: usize,
 }
@@ -107,7 +125,7 @@ fn parse_default_toggles(raw: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn compile_fancy_regex(pattern: &str, flag: &str) -> std::result::Result<fancy_regex::Regex, fancy_regex::Error> {
+fn compile_fancy_regex(pattern: &str, flag: &str) -> std::result::Result<fancy_regex::Regex, String> {
     let mut prefix = String::new();
     if flag.contains('i') {
         prefix.push('i');
@@ -123,7 +141,10 @@ fn compile_fancy_regex(pattern: &str, flag: &str) -> std::result::Result<fancy_r
     } else {
         format!("(?{prefix}){pattern}")
     };
-    FancyRegexBuilder::new(&full).backtrack_limit(250_000).build()
+    FancyRegexBuilder::new(&full)
+        .backtrack_limit(250_000)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 fn match_lore_keys(haystack: &str, keys: &str, use_regex: bool) -> Option<String> {
@@ -178,139 +199,6 @@ fn format_number(n: f64) -> String {
     }
 }
 
-fn split_top_level_colons(input: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < len {
-        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            depth += 1;
-            i += 2;
-        } else if i + 1 < len && bytes[i] == b'}' && bytes[i + 1] == b'}' && depth > 0 {
-            depth -= 1;
-            i += 2;
-        } else if depth == 0 && i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
-            parts.push(input[start..i].to_string());
-            i += 2;
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    parts.push(input[start..].to_string());
-    parts
-}
-
-fn find_matching_close(text: &str, open_end: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut depth = 1usize;
-    let mut j = open_end;
-    while j + 1 < len && depth > 0 {
-        if bytes[j] == b'{' && bytes[j + 1] == b'{' {
-            depth += 1;
-            j += 2;
-        } else if bytes[j] == b'}' && bytes[j + 1] == b'}' {
-            depth -= 1;
-            j += 2;
-        } else {
-            j += 1;
-        }
-    }
-    if depth == 0 {
-        Some(j)
-    } else {
-        None
-    }
-}
-
-fn is_block_opener(inner: &str) -> Option<&'static str> {
-    let trimmed = inner.trim();
-    let head = trimmed
-        .split(|c: char| c.is_whitespace() || c == ':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match head.as_str() {
-        "#when" => Some("when"),
-        "#if" | "#if_pure" => Some("if"),
-        "#each" | ":each" => Some("each"),
-        "#puredisplay" | "#pure" => Some("puredisplay"),
-        "#escape" => Some("escape"),
-        _ => None,
-    }
-}
-
-fn is_block_closer(inner: &str, expected: &str) -> bool {
-    let t = inner.trim().to_ascii_lowercase();
-    if t == "/" {
-        return true;
-    }
-    match expected {
-        "when" => t == "/when",
-        "if" => t == "/if" || t == "/if_pure" || t == "/when",
-        "each" => t == "/each",
-        "puredisplay" => t == "/puredisplay" || t == "/pure",
-        "escape" => t == "/escape",
-        _ => false,
-    }
-}
-
-/// Find the matching closing block tag starting after the opening `{{...}}` tag.
-/// Returns `(then_body, optional_else_body, next_byte_index)`.
-fn extract_block_body<'a>(
-    text: &'a str,
-    body_start: usize,
-    kind: &str,
-    allow_else: bool,
-) -> Option<(&'a str, Option<&'a str>, usize)> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = body_start;
-    let mut nested_blocks: Vec<&'static str> = Vec::new();
-    let mut else_range: Option<(usize, usize)> = None;
-
-    while i + 1 < len {
-        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            let close_end = find_matching_close(text, i + 2)?;
-            let inner = &text[i + 2..close_end - 2];
-            let trimmed = inner.trim();
-
-            if !trimmed.starts_with("//") {
-                if let Some(sub) = is_block_opener(trimmed) {
-                    nested_blocks.push(sub);
-                } else if trimmed.eq_ignore_ascii_case(":else") {
-                    if nested_blocks.is_empty() && allow_else && else_range.is_none() {
-                        else_range = Some((i, close_end));
-                    }
-                } else if trimmed.starts_with('/') {
-                    if nested_blocks.is_empty() {
-                        if is_block_closer(trimmed, kind) {
-                            return Some(match else_range {
-                                Some((es, ee)) => {
-                                    (&text[body_start..es], Some(&text[ee..i]), close_end)
-                                }
-                                None => (&text[body_start..i], None, close_end),
-                            });
-                        }
-                    } else if let Some(&top) = nested_blocks.last() {
-                        if is_block_closer(trimmed, top) {
-                            nested_blocks.pop();
-                        }
-                    }
-                }
-            }
-            i = close_end;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
 fn trim_when_branch(s: &str, keep: bool) -> &str {
     if keep {
         return s;
@@ -321,12 +209,36 @@ fn trim_when_branch(s: &str, keep: bool) -> &str {
 
 fn eval_single_comparison(expr: &str) -> Option<bool> {
     for (op, cmp_fn) in [
-        (">=", (|a: &str, b: &str| match (to_f64(a), to_f64(b)) { (Some(x), Some(y)) => x >= y, _ => a >= b }) as fn(&str, &str) -> bool),
-        ("<=", (|a, b| match (to_f64(a), to_f64(b)) { (Some(x), Some(y)) => x <= y, _ => a <= b }) as fn(&str, &str) -> bool),
+        (
+            ">=",
+            (|a: &str, b: &str| match (to_f64(a), to_f64(b)) {
+                (Some(x), Some(y)) => x >= y,
+                _ => a >= b,
+            }) as fn(&str, &str) -> bool,
+        ),
+        (
+            "<=",
+            (|a, b| match (to_f64(a), to_f64(b)) {
+                (Some(x), Some(y)) => x <= y,
+                _ => a <= b,
+            }) as fn(&str, &str) -> bool,
+        ),
         ("!=", (|a, b| a.trim() != b.trim()) as fn(&str, &str) -> bool),
         ("==", (|a, b| a.trim() == b.trim()) as fn(&str, &str) -> bool),
-        (">", (|a, b| match (to_f64(a), to_f64(b)) { (Some(x), Some(y)) => x > y, _ => a > b }) as fn(&str, &str) -> bool),
-        ("<", (|a, b| match (to_f64(a), to_f64(b)) { (Some(x), Some(y)) => x < y, _ => a < b }) as fn(&str, &str) -> bool),
+        (
+            ">",
+            (|a, b| match (to_f64(a), to_f64(b)) {
+                (Some(x), Some(y)) => x > y,
+                _ => a > b,
+            }) as fn(&str, &str) -> bool,
+        ),
+        (
+            "<",
+            (|a, b| match (to_f64(a), to_f64(b)) {
+                (Some(x), Some(y)) => x < y,
+                _ => a < b,
+            }) as fn(&str, &str) -> bool,
+        ),
     ] {
         if let Some((lhs, rhs)) = expr.split_once(op) {
             return Some(cmp_fn(lhs.trim(), rhs.trim()));
@@ -340,14 +252,12 @@ fn eval_when_condition(tokens: &[String], ctx: &mut CbsCtx<'_>) -> bool {
         return false;
     }
 
-    // Split on top-level `or` (lowest precedence)
     for (idx, tok) in tokens.iter().enumerate() {
         if tok.eq_ignore_ascii_case("or") && idx > 0 && idx + 1 < tokens.len() {
             return eval_when_condition(&tokens[..idx], ctx)
                 || eval_when_condition(&tokens[idx + 1..], ctx);
         }
     }
-    // Split on top-level `and`
     for (idx, tok) in tokens.iter().enumerate() {
         if tok.eq_ignore_ascii_case("and") && idx > 0 && idx + 1 < tokens.len() {
             return eval_when_condition(&tokens[..idx], ctx)
@@ -355,19 +265,16 @@ fn eval_when_condition(tokens: &[String], ctx: &mut CbsCtx<'_>) -> bool {
         }
     }
 
-    // Prefix `not`
     if tokens[0].eq_ignore_ascii_case("not") {
         return !eval_when_condition(&tokens[1..], ctx);
     }
 
-    // Prefix `var::name`
     if tokens[0].eq_ignore_ascii_case("var") && tokens.len() >= 2 {
         let key = eval_cbs_with_ctx(&tokens[1], ctx);
         let val = ctx.vars.get(key.trim()).map(|s| s.as_str()).unwrap_or("");
         return is_truthy(val);
     }
 
-    // Prefix `toggle::name`
     if tokens[0].eq_ignore_ascii_case("toggle") && tokens.len() >= 2 {
         let key = eval_cbs_with_ctx(&tokens[1], ctx);
         let k = key.trim();
@@ -380,7 +287,6 @@ fn eval_when_condition(tokens: &[String], ctx: &mut CbsCtx<'_>) -> bool {
         return is_truthy(val);
     }
 
-    // Binary operator: `A::op::B`
     if tokens.len() >= 3 {
         let op = tokens[1].trim().to_ascii_lowercase();
         let lhs_raw = eval_cbs_with_ctx(&tokens[0], ctx);
@@ -390,10 +296,30 @@ fn eval_when_condition(tokens: &[String], ctx: &mut CbsCtx<'_>) -> bool {
         match op.as_str() {
             "is" | "==" => return lhs == rhs,
             "isnot" | "!=" => return lhs != rhs,
-            ">" => return match (to_f64(lhs), to_f64(rhs)) { (Some(a), Some(b)) => a > b, _ => lhs > rhs },
-            "<" => return match (to_f64(lhs), to_f64(rhs)) { (Some(a), Some(b)) => a < b, _ => lhs < rhs },
-            ">=" => return match (to_f64(lhs), to_f64(rhs)) { (Some(a), Some(b)) => a >= b, _ => lhs >= rhs },
-            "<=" => return match (to_f64(lhs), to_f64(rhs)) { (Some(a), Some(b)) => a <= b, _ => lhs <= rhs },
+            ">" => {
+                return match (to_f64(lhs), to_f64(rhs)) {
+                    (Some(a), Some(b)) => a > b,
+                    _ => lhs > rhs,
+                }
+            }
+            "<" => {
+                return match (to_f64(lhs), to_f64(rhs)) {
+                    (Some(a), Some(b)) => a < b,
+                    _ => lhs < rhs,
+                }
+            }
+            ">=" => {
+                return match (to_f64(lhs), to_f64(rhs)) {
+                    (Some(a), Some(b)) => a >= b,
+                    _ => lhs >= rhs,
+                }
+            }
+            "<=" => {
+                return match (to_f64(lhs), to_f64(rhs)) {
+                    (Some(a), Some(b)) => a <= b,
+                    _ => lhs <= rhs,
+                }
+            }
             "vis" => {
                 let v = ctx.vars.get(lhs).map(|s| s.trim()).unwrap_or("");
                 return v == rhs;
@@ -424,7 +350,6 @@ fn eval_when_condition(tokens: &[String], ctx: &mut CbsCtx<'_>) -> bool {
         }
     }
 
-    // Single expression (evaluate CBS inside first, then check shorthand `==`, `>=`, etc. or truthy)
     let evaluated = eval_cbs_with_ctx(&tokens.join("::"), ctx);
     if let Some(cmp) = eval_single_comparison(&evaluated) {
         return cmp;
@@ -433,7 +358,6 @@ fn eval_when_condition(tokens: &[String], ctx: &mut CbsCtx<'_>) -> bool {
 }
 
 fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
-    // Expand $var references
     let mut expanded = String::with_capacity(expr.len());
     let chars: Vec<char> = expr.chars().collect();
     let mut i = 0;
@@ -445,10 +369,7 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
             }
             if j > i + 1 {
                 let name: String = chars[i + 1..j].iter().collect();
-                let val = vars
-                    .get(&name)
-                    .and_then(|s| to_f64(s))
-                    .unwrap_or(0.0);
+                let val = vars.get(&name).and_then(|s| to_f64(s)).unwrap_or(0.0);
                 expanded.push_str(&val.to_string());
                 i = j;
                 continue;
@@ -558,159 +479,175 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
     parser.parse_expr()
 }
 
-fn eval_cbs_with_ctx(text: &str, ctx: &mut CbsCtx<'_>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
+fn eval_segment(text: &str, seg: &MacroSegment, ctx: &mut CbsCtx<'_>) -> String {
+    eval_cbs_nodes(text, &seg.nodes, ctx)
+}
 
-    while i < len {
-        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            let Some(close_end) = find_matching_close(text, i + 2) else {
-                out.push_str(&text[i..]);
-                break;
-            };
-            let inner = text[i + 2..close_end - 2].trim();
-            if inner.starts_with("//") {
-                i = close_end;
-                continue;
+fn eval_segments_joined(text: &str, segs: &[MacroSegment], ctx: &mut CbsCtx<'_>) -> String {
+    segs.iter()
+        .map(|s| eval_segment(text, s, ctx))
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn eval_cbs_nodes(text: &str, nodes: &[CbsNode], ctx: &mut CbsCtx<'_>) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        match node {
+            CbsNode::Text { span } => out.push_str(span.slice(text)),
+            CbsNode::Comment { .. } => {}
+            CbsNode::StrayCloser { span, .. } | CbsNode::StrayElse { span } => {
+                out.push_str(span.slice(text));
             }
-
-            if let Some(block_kind) = is_block_opener(inner) {
-                if let Some((then_body, else_body, next_i)) =
-                    extract_block_body(text, close_end, block_kind, matches!(block_kind, "when" | "if"))
-                {
-                    match block_kind {
-                        "puredisplay" | "escape" => {
-                            let keep = inner.to_ascii_lowercase().contains("::keep");
-                            out.push_str(trim_when_branch(then_body, keep));
-                        }
-                        "when" | "if" => {
-                            let parts = split_top_level_colons(inner);
-                            let mut keep = block_kind == "if"
-                                && inner.to_ascii_lowercase().starts_with("#if_pure");
-                            let mut legacy = block_kind == "if";
-                            let mut cond_tokens: Vec<String> = Vec::new();
-                            if parts.len() == 1 {
-                                // `{{#when condition}}` whitespace form
-                                let after_head = inner
-                                    .split_once(char::is_whitespace)
-                                    .map(|(_, r)| r.trim())
-                                    .unwrap_or("");
-                                if !after_head.is_empty() {
-                                    cond_tokens.push(after_head.to_string());
-                                }
-                            } else {
-                                for tok in &parts[1..] {
-                                    let trimmed = tok.trim();
-                                    if trimmed.eq_ignore_ascii_case("keep") {
-                                        keep = true;
-                                    } else if trimmed.eq_ignore_ascii_case("legacy") {
-                                        legacy = true;
-                                    } else {
-                                        cond_tokens.push(trimmed.to_string());
-                                    }
-                                }
-                            }
-                            let cond_ok = eval_when_condition(&cond_tokens, ctx);
-                            if cond_ok {
-                                let chosen = trim_when_branch(then_body, keep || legacy);
-                                out.push_str(&eval_cbs_with_ctx(chosen, ctx));
-                            } else if !legacy {
-                                if let Some(eb) = else_body {
-                                    let chosen = trim_when_branch(eb, keep);
-                                    out.push_str(&eval_cbs_with_ctx(chosen, ctx));
-                                }
-                            }
-                        }
-                        "each" => {
-                            let keep = inner.to_ascii_lowercase().contains("::keep");
-                            let spec = inner
+            CbsNode::Block {
+                kind,
+                open_span,
+                open_inner_span,
+                header_segments,
+                then_span,
+                else_body_span,
+                close_span,
+                ..
+            } => {
+                if close_span.is_none() {
+                    out.push_str(open_span.slice(text));
+                    out.push_str(then_span.slice(text));
+                    if let Some(eb) = else_body_span {
+                        out.push_str(eb.slice(text));
+                    }
+                    continue;
+                }
+                let inner = open_inner_span.slice(text).trim();
+                let then_body = then_span.slice(text);
+                match kind.as_str() {
+                    "puredisplay" | "escape" => {
+                        let keep = inner.to_ascii_lowercase().contains("::keep");
+                        out.push_str(trim_when_branch(then_body, keep));
+                    }
+                    "when" | "if" => {
+                        let mut keep =
+                            kind == "if" && inner.to_ascii_lowercase().starts_with("#if_pure");
+                        let mut legacy = kind == "if";
+                        let mut cond_tokens: Vec<String> = Vec::new();
+                        if header_segments.len() <= 1 {
+                            let after_head = inner
                                 .split_once(char::is_whitespace)
                                 .map(|(_, r)| r.trim())
                                 .unwrap_or("");
-                            let (list_expr, var_name) = spec
-                                .rsplit_once(" as ")
-                                .map(|(a, b)| (a.trim(), b.trim()))
-                                .unwrap_or((spec, ""));
-                            let evaluated_list = eval_cbs_with_ctx(list_expr, ctx);
-                            let items: Vec<String> =
-                                if let Ok(serde_json::Value::Array(arr)) =
-                                    serde_json::from_str::<serde_json::Value>(evaluated_list.trim())
-                                {
-                                    arr.into_iter()
-                                        .map(|v| match v {
-                                            serde_json::Value::String(s) => s,
-                                            other => other.to_string(),
-                                        })
-                                        .collect()
-                                } else if evaluated_list.contains("::") {
-                                    evaluated_list
-                                        .split("::")
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                        .collect()
-                                } else {
-                                    evaluated_list
-                                        .split(',')
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                        .collect()
-                                };
-                            let prev_default = ctx.default_slot.clone();
-                            let prev_named = if !var_name.is_empty() {
-                                ctx.slots.get(var_name).cloned()
-                            } else {
-                                None
-                            };
-                            let body_slice = trim_when_branch(then_body, keep);
-                            for item in items {
-                                ctx.default_slot = item.clone();
-                                if !var_name.is_empty() {
-                                    ctx.slots.insert(var_name.to_string(), item);
-                                }
-                                out.push_str(&eval_cbs_with_ctx(body_slice, ctx));
+                            if !after_head.is_empty() {
+                                cond_tokens.push(after_head.to_string());
                             }
-                            ctx.default_slot = prev_default;
-                            if !var_name.is_empty() {
-                                if let Some(v) = prev_named {
-                                    ctx.slots.insert(var_name.to_string(), v);
+                        } else {
+                            for seg in &header_segments[1..] {
+                                let trimmed = seg.span.slice(text).trim();
+                                if trimmed.eq_ignore_ascii_case("keep") {
+                                    keep = true;
+                                } else if trimmed.eq_ignore_ascii_case("legacy") {
+                                    legacy = true;
                                 } else {
-                                    ctx.slots.remove(var_name);
+                                    cond_tokens.push(trimmed.to_string());
                                 }
                             }
                         }
-                        _ => {}
+                        if eval_when_condition(&cond_tokens, ctx) {
+                            let chosen = trim_when_branch(then_body, keep || legacy);
+                            out.push_str(&eval_cbs_with_ctx(chosen, ctx));
+                        } else if !legacy {
+                            if let Some(eb_sp) = else_body_span {
+                                let chosen = trim_when_branch(eb_sp.slice(text), keep);
+                                out.push_str(&eval_cbs_with_ctx(chosen, ctx));
+                            }
+                        }
                     }
-                    i = next_i;
-                    continue;
+                    "each" => {
+                        let keep = inner.to_ascii_lowercase().contains("::keep");
+                        let spec = inner
+                            .split_once(char::is_whitespace)
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or("");
+                        let (list_expr, var_name) = spec
+                            .rsplit_once(" as ")
+                            .map(|(a, b)| (a.trim(), b.trim()))
+                            .unwrap_or((spec, ""));
+                        let evaluated_list = eval_cbs_with_ctx(list_expr, ctx);
+                        let items: Vec<String> =
+                            if let Ok(serde_json::Value::Array(arr)) =
+                                serde_json::from_str::<serde_json::Value>(evaluated_list.trim())
+                            {
+                                arr.into_iter()
+                                    .map(|v| match v {
+                                        serde_json::Value::String(s) => s,
+                                        other => other.to_string(),
+                                    })
+                                    .collect()
+                            } else if evaluated_list.contains("::") {
+                                evaluated_list
+                                    .split("::")
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            } else {
+                                evaluated_list
+                                    .split(',')
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            };
+                        let prev_default = ctx.default_slot.clone();
+                        let prev_named = if !var_name.is_empty() {
+                            ctx.slots.get(var_name).cloned()
+                        } else {
+                            None
+                        };
+                        let body_slice = trim_when_branch(then_body, keep);
+                        for item in items {
+                            ctx.default_slot = item.clone();
+                            if !var_name.is_empty() {
+                                ctx.slots.insert(var_name.to_string(), item);
+                            }
+                            out.push_str(&eval_cbs_with_ctx(body_slice, ctx));
+                        }
+                        ctx.default_slot = prev_default;
+                        if !var_name.is_empty() {
+                            if let Some(v) = prev_named {
+                                ctx.slots.insert(var_name.to_string(), v);
+                            } else {
+                                ctx.slots.remove(var_name);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-
-            let lower = inner.to_ascii_lowercase();
-            match lower.as_str() {
-                "char" => out.push_str(ctx.char_name),
-                "user" => out.push_str(ctx.user_name),
-                "blank" => {}
-                "br" | "newline" => out.push('\n'),
-                "slot" => out.push_str(&ctx.default_slot),
-                _ => {
-                    let parts = split_top_level_colons(inner);
-                    if parts.len() >= 2 {
-                        let norm = parts[0]
-                            .chars()
-                            .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
-                            .flat_map(|c| c.to_lowercase())
-                            .collect::<String>();
+            CbsNode::Macro {
+                span,
+                inner_span,
+                segments,
+                closed,
+            } => {
+                if !closed {
+                    out.push_str(span.slice(text));
+                    continue;
+                }
+                let inner = inner_span.slice(text).trim();
+                let lower = inner.to_ascii_lowercase();
+                match lower.as_str() {
+                    "char" => out.push_str(ctx.char_name),
+                    "user" => out.push_str(ctx.user_name),
+                    "blank" => {}
+                    "br" | "newline" => out.push('\n'),
+                    "slot" => out.push_str(&ctx.default_slot),
+                    _ if segments.len() >= 2 => {
+                        let norm = normalize_fn(segments[0].span.slice(text));
                         match norm.as_str() {
                             "getvar" | "var" | "gettempvar" | "tempvar" => {
-                                let key = eval_cbs_with_ctx(&parts[1], ctx);
+                                let key = eval_segment(text, &segments[1], ctx);
                                 if let Some(val) = ctx.vars.get(key.trim()) {
                                     out.push_str(val);
                                 }
                             }
                             "getglobalvar" => {
-                                let key = eval_cbs_with_ctx(&parts[1], ctx);
+                                let key = eval_segment(text, &segments[1], ctx);
                                 let k = key.trim();
                                 if let Some(stripped) = k.strip_prefix("toggle_") {
                                     if let Some(val) = ctx.toggles.get(stripped) {
@@ -722,34 +659,29 @@ fn eval_cbs_with_ctx(text: &str, ctx: &mut CbsCtx<'_>) -> String {
                                     out.push_str(val);
                                 }
                             }
-                            "setvar" | "settempvar" => {
-                                if parts.len() >= 3 {
-                                    let k = eval_cbs_with_ctx(&parts[1], ctx);
-                                    let v = eval_cbs_with_ctx(&parts[2..].join("::"), ctx);
-                                    ctx.vars.insert(k.trim().to_string(), v.trim().to_string());
-                                }
+                            "setvar" | "settempvar" if segments.len() >= 3 => {
+                                let k = eval_segment(text, &segments[1], ctx);
+                                let v = eval_segments_joined(text, &segments[2..], ctx);
+                                ctx.vars.insert(k.trim().to_string(), v.trim().to_string());
                             }
-                            "setdefaultvar" => {
-                                if parts.len() >= 3 {
-                                    let k = eval_cbs_with_ctx(&parts[1], ctx);
-                                    let v = eval_cbs_with_ctx(&parts[2..].join("::"), ctx);
-                                    ctx.vars
-                                        .entry(k.trim().to_string())
-                                        .or_insert_with(|| v.trim().to_string());
-                                }
+                            "setdefaultvar" if segments.len() >= 3 => {
+                                let k = eval_segment(text, &segments[1], ctx);
+                                let v = eval_segments_joined(text, &segments[2..], ctx);
+                                ctx.vars
+                                    .entry(k.trim().to_string())
+                                    .or_insert_with(|| v.trim().to_string());
                             }
-                            "addvar" => {
-                                if parts.len() >= 3 {
-                                    let k = eval_cbs_with_ctx(&parts[1], ctx);
-                                    let v = eval_cbs_with_ctx(&parts[2], ctx);
-                                    let key = k.trim().to_string();
-                                    let cur = ctx.vars.get(&key).and_then(|s| to_f64(s)).unwrap_or(0.0);
-                                    let delta = to_f64(&v).unwrap_or(0.0);
-                                    ctx.vars.insert(key, format_number(cur + delta));
-                                }
+                            "addvar" if segments.len() >= 3 => {
+                                let k = eval_segment(text, &segments[1], ctx);
+                                let v = eval_segment(text, &segments[2], ctx);
+                                let key = k.trim().to_string();
+                                let cur =
+                                    ctx.vars.get(&key).and_then(|s| to_f64(s)).unwrap_or(0.0);
+                                let delta = to_f64(&v).unwrap_or(0.0);
+                                ctx.vars.insert(key, format_number(cur + delta));
                             }
                             "slot" => {
-                                let key = eval_cbs_with_ctx(&parts[1], ctx);
+                                let key = eval_segment(text, &segments[1], ctx);
                                 if let Some(v) = ctx.slots.get(key.trim()) {
                                     out.push_str(v);
                                 } else {
@@ -757,103 +689,134 @@ fn eval_cbs_with_ctx(text: &str, ctx: &mut CbsCtx<'_>) -> String {
                                 }
                             }
                             "equal" => {
-                                let a = eval_cbs_with_ctx(&parts[1], ctx);
-                                let b = eval_cbs_with_ctx(parts.get(2).map(|s| s.as_str()).unwrap_or(""), ctx);
+                                let a = eval_segment(text, &segments[1], ctx);
+                                let b = segments
+                                    .get(2)
+                                    .map(|s| eval_segment(text, s, ctx))
+                                    .unwrap_or_default();
                                 out.push_str(if a.trim() == b.trim() { "1" } else { "0" });
                             }
                             "notequal" => {
-                                let a = eval_cbs_with_ctx(&parts[1], ctx);
-                                let b = eval_cbs_with_ctx(parts.get(2).map(|s| s.as_str()).unwrap_or(""), ctx);
+                                let a = eval_segment(text, &segments[1], ctx);
+                                let b = segments
+                                    .get(2)
+                                    .map(|s| eval_segment(text, s, ctx))
+                                    .unwrap_or_default();
                                 out.push_str(if a.trim() != b.trim() { "1" } else { "0" });
                             }
                             "greater" => {
-                                let a = to_f64(&eval_cbs_with_ctx(&parts[1], ctx)).unwrap_or(0.0);
-                                let b = to_f64(&eval_cbs_with_ctx(parts.get(2).map(|s| s.as_str()).unwrap_or(""), ctx)).unwrap_or(0.0);
+                                let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                                let b = segments
+                                    .get(2)
+                                    .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                                    .unwrap_or(0.0);
                                 out.push_str(if a > b { "1" } else { "0" });
                             }
                             "less" => {
-                                let a = to_f64(&eval_cbs_with_ctx(&parts[1], ctx)).unwrap_or(0.0);
-                                let b = to_f64(&eval_cbs_with_ctx(parts.get(2).map(|s| s.as_str()).unwrap_or(""), ctx)).unwrap_or(0.0);
+                                let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                                let b = segments
+                                    .get(2)
+                                    .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                                    .unwrap_or(0.0);
                                 out.push_str(if a < b { "1" } else { "0" });
                             }
                             "greaterequal" => {
-                                let a = to_f64(&eval_cbs_with_ctx(&parts[1], ctx)).unwrap_or(0.0);
-                                let b = to_f64(&eval_cbs_with_ctx(parts.get(2).map(|s| s.as_str()).unwrap_or(""), ctx)).unwrap_or(0.0);
+                                let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                                let b = segments
+                                    .get(2)
+                                    .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                                    .unwrap_or(0.0);
                                 out.push_str(if a >= b { "1" } else { "0" });
                             }
                             "lessequal" => {
-                                let a = to_f64(&eval_cbs_with_ctx(&parts[1], ctx)).unwrap_or(0.0);
-                                let b = to_f64(&eval_cbs_with_ctx(parts.get(2).map(|s| s.as_str()).unwrap_or(""), ctx)).unwrap_or(0.0);
+                                let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                                let b = segments
+                                    .get(2)
+                                    .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                                    .unwrap_or(0.0);
                                 out.push_str(if a <= b { "1" } else { "0" });
                             }
                             "and" => {
-                                let ok = parts[1..].iter().all(|p| is_truthy(&eval_cbs_with_ctx(p, ctx)));
+                                let ok = segments[1..]
+                                    .iter()
+                                    .all(|s| is_truthy(&eval_segment(text, s, ctx)));
                                 out.push_str(if ok { "1" } else { "0" });
                             }
                             "or" => {
-                                let ok = parts[1..].iter().any(|p| is_truthy(&eval_cbs_with_ctx(p, ctx)));
+                                let ok = segments[1..]
+                                    .iter()
+                                    .any(|s| is_truthy(&eval_segment(text, s, ctx)));
                                 out.push_str(if ok { "1" } else { "0" });
                             }
                             "not" => {
-                                let v = eval_cbs_with_ctx(&parts[1], ctx);
+                                let v = eval_segment(text, &segments[1], ctx);
                                 out.push_str(if is_truthy(&v) { "0" } else { "1" });
                             }
                             "?" => {
-                                let cond = eval_cbs_with_ctx(&parts[1], ctx);
-                                let branch = if is_truthy(&cond) {
-                                    parts.get(2).map(|s| s.as_str()).unwrap_or("")
+                                let cond = eval_segment(text, &segments[1], ctx);
+                                let chosen = if is_truthy(&cond) {
+                                    segments.get(2)
                                 } else {
-                                    parts.get(3).map(|s| s.as_str()).unwrap_or("")
+                                    segments.get(3)
                                 };
-                                out.push_str(&eval_cbs_with_ctx(branch, ctx));
+                                if let Some(s) = chosen {
+                                    out.push_str(&eval_segment(text, s, ctx));
+                                }
                             }
                             "calc" => {
-                                let expr = eval_cbs_with_ctx(&parts[1..].join("::"), ctx);
+                                let expr = eval_segments_joined(text, &segments[1..], ctx);
                                 let val = eval_calc_expr(&expr, ctx.vars);
                                 out.push_str(&format_number(val));
                             }
                             "random" | "pick" => {
-                                let first = eval_cbs_with_ctx(&parts[1], ctx);
+                                let first = eval_segment(text, &segments[1], ctx);
                                 out.push_str(&first);
                             }
                             "trim" => {
-                                out.push_str(eval_cbs_with_ctx(&parts[1..].join("::"), ctx).trim());
+                                out.push_str(
+                                    eval_segments_joined(text, &segments[1..], ctx).trim(),
+                                );
                             }
                             "lower" => {
-                                out.push_str(&eval_cbs_with_ctx(&parts[1..].join("::"), ctx).to_lowercase());
+                                out.push_str(
+                                    &eval_segments_joined(text, &segments[1..], ctx)
+                                        .to_lowercase(),
+                                );
                             }
                             "upper" => {
-                                out.push_str(&eval_cbs_with_ctx(&parts[1..].join("::"), ctx).to_uppercase());
+                                out.push_str(
+                                    &eval_segments_joined(text, &segments[1..], ctx)
+                                        .to_uppercase(),
+                                );
                             }
-                            "replace" if parts.len() >= 4 => {
-                                let src = eval_cbs_with_ctx(&parts[1], ctx);
-                                let from = eval_cbs_with_ctx(&parts[2], ctx);
-                                let to = eval_cbs_with_ctx(&parts[3], ctx);
+                            "replace" if segments.len() >= 4 => {
+                                let src = eval_segment(text, &segments[1], ctx);
+                                let from = eval_segment(text, &segments[2], ctx);
+                                let to = eval_segment(text, &segments[3], ctx);
                                 out.push_str(&src.replace(&from, &to));
                             }
                             "asset" => {
-                                let name = eval_cbs_with_ctx(&parts[1], ctx);
+                                let name = eval_segment(text, &segments[1], ctx);
                                 out.push_str(&format!("{{{{raw::{}}}}}", name.trim()));
                             }
                             "raw" | "img" | "image" => {
-                                let name = eval_cbs_with_ctx(&parts[1], ctx);
+                                let name = eval_segment(text, &segments[1], ctx);
                                 out.push_str(&format!("{{{{{}::{}}}}}", norm, name.trim()));
                             }
-                            _ => out.push_str(&text[i..close_end]),
+                            _ => out.push_str(span.slice(text)),
                         }
-                    } else {
-                        out.push_str(&text[i..close_end]);
                     }
+                    _ => out.push_str(span.slice(text)),
                 }
             }
-            i = close_end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
         }
     }
     out
+}
+
+fn eval_cbs_with_ctx(text: &str, ctx: &mut CbsCtx<'_>) -> String {
+    let nodes = parse_cbs_cst(text);
+    eval_cbs_nodes(text, &nodes, ctx)
 }
 
 fn expand_js_replacement(template: &str, caps: &fancy_regex::Captures<'_>) -> String {
@@ -934,6 +897,62 @@ pub fn replace_all_js_style(re: &fancy_regex::Regex, text: &str, replacement: &s
     out
 }
 
+pub fn eval_cbs_text(
+    text: &str,
+    char_name: &str,
+    user_name: &str,
+    vars: &mut BTreeMap<String, String>,
+    toggles: &BTreeMap<String, String>,
+) -> String {
+    let mut ctx = CbsCtx {
+        char_name,
+        user_name,
+        vars,
+        toggles,
+        slots: BTreeMap::new(),
+        default_slot: String::new(),
+    };
+    eval_cbs_with_ctx(text, &mut ctx)
+}
+
+pub fn simulate_single_regex(
+    doc: &WorkspaceDocument,
+    rule: &RegexItem,
+    sample_text: &str,
+    user_name: &str,
+    var_overrides: &BTreeMap<String, String>,
+    toggle_overrides: &BTreeMap<String, String>,
+) -> std::result::Result<String, String> {
+    let mut vars = parse_default_vars(&doc.variables);
+    for (k, v) in var_overrides {
+        vars.insert(k.clone(), v.clone());
+    }
+    let mut toggles = parse_default_toggles(&doc.toggles);
+    for (k, v) in toggle_overrides {
+        toggles.insert(k.clone(), v.clone());
+    }
+
+    let first_pass = eval_cbs_text(sample_text, &doc.manifest.name, user_name, &mut vars, &toggles);
+    if rule.in_pattern.is_empty() {
+        return Ok(first_pass);
+    }
+    let effective_flag = if rule.able_flag {
+        rule.flag.as_str()
+    } else {
+        "g"
+    };
+    let re = compile_fancy_regex(&rule.in_pattern, effective_flag)
+        .map_err(|e| format!("정규식 오류: {e}"))?;
+    let replaced = replace_all_js_style(&re, &first_pass, &rule.out_pattern);
+    Ok(eval_cbs_text(
+        &replaced,
+        &doc.manifest.name,
+        user_name,
+        &mut vars,
+        &toggles,
+    ))
+}
+
 pub fn simulate_workspace(workspace_dir: &Path, req: &SimulateRequest) -> Result<SimulateResult> {
     let doc = load_workspace(workspace_dir)?;
     Ok(simulate_document(&doc, req))
@@ -950,12 +969,38 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         toggles.insert(k.clone(), v.clone());
     }
 
+    let before_text = req.input_text.clone().unwrap_or_else(|| {
+        if !doc.first_message.is_empty() {
+            doc.first_message.clone()
+        } else {
+            req.message.clone()
+        }
+    });
+
+    let (after_lua, lua_logs, trigger_traces, lua_error) =
+        if req.run_lua && (!doc.lua_triggers.is_empty() || !doc.trigger_scripts.is_empty()) {
+            let ev = req.lua_event.as_deref().unwrap_or(&req.mode);
+            let lua_out = run_sandboxed_lua(
+                doc,
+                ev,
+                &req.message,
+                &before_text,
+                &req.user_name,
+                vars,
+                &toggles,
+            );
+            vars = lua_out.vars;
+            (lua_out.text, lua_out.logs, lua_out.traces, lua_out.error)
+        } else {
+            (before_text.clone(), Vec::new(), Vec::new(), None)
+        };
+
     let mut active_lore: Vec<ActivatedLore> = Vec::new();
     let lore_sorted: Vec<&LorebookItem> = {
         let mut v: Vec<&LorebookItem> = doc
             .lorebook
             .iter()
-            .filter(|l| l.mode != "folder")
+            .filter(|l| l.mode != "folder" && l.enabled != Some(false))
             .collect();
         v.sort_by_key(|l| l.insert_order);
         v
@@ -976,15 +1021,13 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         };
 
         if let Some(reason) = reason {
-            let mut ctx = CbsCtx {
-                char_name: &doc.manifest.name,
-                user_name: &req.user_name,
-                vars: &mut vars,
-                toggles: &toggles,
-                slots: BTreeMap::new(),
-                default_slot: String::new(),
-            };
-            let evaluated = eval_cbs_with_ctx(&lore.content, &mut ctx);
+            let evaluated = eval_cbs_text(
+                &lore.content,
+                &doc.manifest.name,
+                &req.user_name,
+                &mut vars,
+                &toggles,
+            );
             active_lore.push(ActivatedLore {
                 comment: lore.comment.clone(),
                 file_path: lore.file_path.clone(),
@@ -995,35 +1038,29 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         }
     }
 
-    let before_text = req.input_text.clone().unwrap_or_else(|| {
-        if !doc.first_message.is_empty() {
-            doc.first_message.clone()
-        } else {
-            req.message.clone()
-        }
-    });
-
-    let after_cbs = {
-        let mut ctx = CbsCtx {
-            char_name: &doc.manifest.name,
-            user_name: &req.user_name,
-            vars: &mut vars,
-            toggles: &toggles,
-            slots: BTreeMap::new(),
-            default_slot: String::new(),
-        };
-        eval_cbs_with_ctx(&before_text, &mut ctx)
-    };
+    let after_cbs = eval_cbs_text(
+        &after_lua,
+        &doc.manifest.name,
+        &req.user_name,
+        &mut vars,
+        &toggles,
+    );
 
     let mut current = after_cbs.clone();
     let mut applied_regex = Vec::new();
     let target_mode = req.mode.to_ascii_lowercase();
 
     for rule in &doc.regex_scripts {
-        if rule.regex_type.to_ascii_lowercase() != target_mode || rule.in_pattern.is_empty() {
+        let rtype = rule.regex_type.to_ascii_lowercase();
+        if rtype == "disabled" || rtype != target_mode || rule.in_pattern.is_empty() {
             continue;
         }
-        if let Ok(re) = compile_fancy_regex(&rule.in_pattern, &rule.flag) {
+        let eff_flag = if rule.able_flag {
+            rule.flag.as_str()
+        } else {
+            "g"
+        };
+        if let Ok(re) = compile_fancy_regex(&rule.in_pattern, eff_flag) {
             let replaced = replace_all_js_style(&re, &current, &rule.out_pattern);
             if replaced != current {
                 applied_regex.push(if rule.comment.is_empty() {
@@ -1036,15 +1073,31 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         }
     }
 
+    let after_regex = if !applied_regex.is_empty() && current.contains("{{") {
+        eval_cbs_text(
+            &current,
+            &doc.manifest.name,
+            &req.user_name,
+            &mut vars,
+            &toggles,
+        )
+    } else {
+        current
+    };
+
     let lore_tokens: usize = active_lore.iter().map(|l| l.estimated_tokens).sum();
-    let estimated_tokens = estimate_tokens(&current) + lore_tokens;
+    let estimated_tokens = estimate_tokens(&after_regex) + lore_tokens;
 
     SimulateResult {
         active_lore,
         before_text,
+        after_lua,
         after_cbs,
-        after_regex: current,
+        after_regex,
         applied_regex,
+        lua_logs,
+        lua_error,
+        trigger_traces,
         resolved_variables: vars,
         estimated_tokens,
     }
@@ -1053,7 +1106,7 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{ArtifactKind, RegexItem, WorkspaceManifest};
+    use crate::workspace::{ArtifactKind, LuaTriggerItem, RegexItem, WorkspaceManifest};
 
     #[test]
     fn evaluates_nested_when_else_calc_and_toggles() {
@@ -1118,5 +1171,39 @@ mod tests {
         let res = simulate_document(&doc, &SimulateRequest::default());
         assert_eq!(res.after_regex, "HP: <b>42pt</b>!");
         assert_eq!(res.applied_regex, vec!["wrap hp".to_string()]);
+    }
+
+    #[test]
+    fn second_pass_cbs_evaluates_templates_emitted_by_regex_after_lua() {
+        let doc = WorkspaceDocument {
+            workspace_dir: String::new(),
+            kind: ArtifactKind::Charx,
+            manifest: WorkspaceManifest {
+                name: "Ui".into(),
+                ..Default::default()
+            },
+            variables: "hp=50\n".into(),
+            first_message: "[HUD]".into(),
+            lua_triggers: vec![LuaTriggerItem {
+                id: "l1".into(),
+                trigger_id: "l1".into(),
+                name: "buff".into(),
+                event: "display".into(),
+                content: "setChatVar('id', 'hp', '90')".into(),
+                ..Default::default()
+            }],
+            regex_scripts: vec![RegexItem {
+                comment: "hud card".into(),
+                regex_type: "editdisplay".into(),
+                in_pattern: r"\[HUD\]".into(),
+                out_pattern: "<div class=\"hud\">HP={{getvar::hp}} ({{#when::{{getvar::hp}}::>=::80}}OK{{:else}}LOW{{/when}})</div>".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let res = simulate_document(&doc, &SimulateRequest::default());
+        assert_eq!(res.after_regex, "<div class=\"hud\">HP=90 (OK)</div>");
+        assert_eq!(res.resolved_variables.get("hp").map(String::as_str), Some("90"));
     }
 }

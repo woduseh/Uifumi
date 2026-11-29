@@ -1,13 +1,21 @@
-import { ArrowLeft, Play, RefreshCw } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, PenSquare, Play, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { simulateWorkspace } from '../lib/api';
-import type { DiagnosisReport, SimulateResult, WorkspaceDocument } from '../lib/types';
+import { doctorTarget, renameVariable, simulateWorkspace } from '../lib/api';
+import type {
+  DiagnosisReport,
+  RoundtripReport,
+  SimulateResult,
+  WorkspaceDocument,
+} from '../lib/types';
 
 interface DiagnosticsWorkspaceProps {
   doc: WorkspaceDocument;
   diagnosis: DiagnosisReport | null;
   onClose: () => void;
   onRefreshDiagnosis: () => void;
+  onApplyDocument: (doc: WorkspaceDocument) => void;
+  onReloadWorkspace: () => Promise<void>;
+  onNotify: (msg: string, isError?: boolean) => void;
   onJumpFile: (file: string) => void;
 }
 
@@ -40,6 +48,9 @@ export function DiagnosticsWorkspace({
   diagnosis,
   onClose,
   onRefreshDiagnosis,
+  onApplyDocument,
+  onReloadWorkspace,
+  onNotify,
   onJumpFile,
 }: DiagnosticsWorkspaceProps) {
   const isMobile = useIsMobileViewport();
@@ -49,6 +60,13 @@ export function DiagnosticsWorkspace({
   const [simMode, setSimMode] = useState('editdisplay');
   const [simRunning, setSimRunning] = useState(false);
   const [simResult, setSimResult] = useState<SimulateResult | null>(null);
+
+  const [doctorBusy, setDoctorBusy] = useState(false);
+  const [doctorReport, setDoctorReport] = useState<RoundtripReport | null>(null);
+
+  const [renamingVar, setRenamingVar] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameBusy, setRenameBusy] = useState(false);
 
   const findings = diagnosis?.findings ?? [];
   const filteredFindings = useMemo(
@@ -64,19 +82,116 @@ export function DiagnosticsWorkspace({
   const runSimulation = async () => {
     setSimRunning(true);
     try {
-      const res = await simulateWorkspace(doc.workspace_dir, {
-        message: simMessage,
-        mode: simMode,
-        input_text: doc.first_message || doc.description,
-      });
+      const res = await simulateWorkspace(
+        doc.workspace_dir,
+        {
+          message: simMessage,
+          mode: simMode,
+          input_text: doc.first_message || doc.description,
+          run_lua: true,
+        },
+        doc,
+      );
       setSimResult(res);
     } finally {
       setSimRunning(false);
     }
   };
 
+  const runDoctor = async () => {
+    setDoctorBusy(true);
+    try {
+      const rep = await doctorTarget(doc.workspace_dir);
+      setDoctorReport(rep);
+      if (rep.ok) {
+        onNotify(`무손실 왕복 검증 통과 (에셋 ${rep.asset_count}개, 드리프트 0건)`);
+      } else {
+        onNotify(
+          `왕복 드리프트 ${rep.drifts.length}건 / 에셋 불일치 ${rep.asset_mismatches.length}건이 감지되었습니다.`,
+          true,
+        );
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setDoctorBusy(false);
+    }
+  };
+
+  const handleRenameVar = async (oldName: string) => {
+    const next = renameDraft.trim();
+    if (!next || next === oldName) {
+      setRenamingVar(null);
+      return;
+    }
+    setRenameBusy(true);
+    try {
+      const rep = await renameVariable(doc.workspace_dir, oldName, next);
+      if (rep.document) {
+        onApplyDocument(rep.document);
+      } else {
+        await onReloadWorkspace();
+      }
+      setRenamingVar(null);
+      onNotify(
+        `변수 '${rep.old_name}' → '${rep.new_name}' 변경 완료 (${rep.occurrences}곳 / ${rep.updated_files.length}개 파일)`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setRenameBusy(false);
+    }
+  };
+
+  const renderDoctorBanner = () =>
+    doctorReport ? (
+      <div
+        className="diag-item"
+        style={{
+          cursor: 'default',
+          borderColor: doctorReport.ok ? 'var(--accent-soft)' : 'var(--danger)',
+        }}
+      >
+        <div className="diag-head">
+          <span
+            className={doctorReport.ok ? undefined : 'diag-sev-error'}
+            style={
+              doctorReport.ok
+                ? {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    fontSize: 'var(--text-sm)',
+                    fontWeight: 500,
+                    color: 'var(--ink-primary)',
+                  }
+                : undefined
+            }
+          >
+            {doctorReport.ok ? (
+              <>
+                <CheckCircle2 size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                <span>무손실 왕복 통과 (에셋 {doctorReport.asset_count}개 · 드리프트 0건)</span>
+              </>
+            ) : (
+              `왕복 드리프트 ${doctorReport.drifts.length}건 · 에셋 불일치 ${doctorReport.asset_mismatches.length}건`
+            )}
+          </span>
+        </div>
+        {!doctorReport.ok && (
+          <div className="regex-output" style={{ maxHeight: 160, overflowY: 'auto' }}>
+            {doctorReport.drifts
+              .map((d) => `${d.pointer}: ${d.expected} != ${d.actual}`)
+              .concat(doctorReport.asset_mismatches)
+              .join('\n')}
+          </div>
+        )}
+      </div>
+    ) : null;
+
   const renderFindingsList = () => (
     <div className="diag-list-wrap">
+      {renderDoctorBanner()}
       {filteredFindings.length === 0 ? (
         <div className="empty-state">
           {category === 'all'
@@ -111,7 +226,7 @@ export function DiagnosticsWorkspace({
   const renderVarTable = () => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       <h2 style={{ margin: 0, fontSize: 'var(--text-heading)' }}>
-        변수 교차 참조 ({varEntries.length})
+        변수 교차 참조 및 전역 이름 변경 ({varEntries.length})
       </h2>
       {varEntries.length === 0 ? (
         <div className="empty-state" style={{ padding: 20 }}>
@@ -123,12 +238,44 @@ export function DiagnosticsWorkspace({
             <tr>
               <th>변수 이름</th>
               <th>참조 위치</th>
+              <th style={{ width: 92 }}>작업</th>
             </tr>
           </thead>
           <tbody>
             {varEntries.map(([name, locs]) => (
               <tr key={name}>
-                <td className="mono-cell">{name}</td>
+                <td className="mono-cell">
+                  {renamingVar === name ? (
+                    <div className="field-inline" style={{ gap: 4 }}>
+                      <input
+                        aria-label={`${name} 새 변수 이름`}
+                        className="text-input mono"
+                        style={{ height: 28, width: 120 }}
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleRenameVar(name);
+                          } else if (e.key === 'Escape') {
+                            setRenamingVar(null);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ height: 28, padding: '0 8px' }}
+                        disabled={renameBusy}
+                        onClick={() => void handleRenameVar(name)}
+                      >
+                        적용
+                      </button>
+                    </div>
+                  ) : (
+                    name
+                  )}
+                </td>
                 <td>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                     {locs.slice(0, 6).map((loc, i) => (
@@ -146,6 +293,32 @@ export function DiagnosticsWorkspace({
                     )}
                   </div>
                 </td>
+                <td>
+                  {renamingVar === name ? (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 26, padding: '0 6px' }}
+                      onClick={() => setRenamingVar(null)}
+                    >
+                      취소
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 26, padding: '0 6px' }}
+                      title={`공방 전체에서 '${name}' 변수 이름 일괄 변경`}
+                      onClick={() => {
+                        setRenamingVar(name);
+                        setRenameDraft(name);
+                      }}
+                    >
+                      <PenSquare size={12} />
+                      <span>변경</span>
+                    </button>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -156,9 +329,11 @@ export function DiagnosticsWorkspace({
 
   const renderSimulator = () => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <h2 style={{ margin: 0, fontSize: 'var(--text-heading)' }}>로어북 및 정규식 시뮬레이션</h2>
+      <h2 style={{ margin: 0, fontSize: 'var(--text-heading)' }}>
+        Lua · 로어북 · 2-Pass CBS · 정규식 시뮬레이션
+      </h2>
       <div className="field-row">
-        <label htmlFor="diag-sim-msg">유저 입력 메시지 (로어북 키워드 테스트)</label>
+        <label htmlFor="diag-sim-msg">유저 입력 메시지 (로어북 키워드·Lua 입력 테스트)</label>
         <input
           id="diag-sim-msg"
           className="text-input"
@@ -188,6 +363,28 @@ export function DiagnosticsWorkspace({
 
       {simResult && (
         <>
+          {(simResult.lua_error || simResult.lua_logs.length > 0) && (
+            <div className="field-row">
+              <label>샌드박스 Lua 실행 로그</label>
+              <div className="regex-output">
+                {simResult.lua_error && `[오류] ${simResult.lua_error}\n`}
+                {simResult.lua_logs.join('\n')}
+              </div>
+            </div>
+          )}
+          {simResult.trigger_traces && simResult.trigger_traces.length > 0 && (
+            <div className="field-row">
+              <label>트리거 실행 추적 ({simResult.trigger_traces.length}건)</label>
+              <div className="regex-output">
+                {simResult.trigger_traces
+                  .map(
+                    (t) =>
+                      `[${t.matched ? '실행' : '건너뜀'}] ${t.name} (${t.kind}/${t.event}) — ${t.reason}`,
+                  )
+                  .join('\n')}
+              </div>
+            </div>
+          )}
           <div className="field-row">
             <label>
               활성화된 로어북 ({simResult.active_lore.length}건 / 추정 총{' '}
@@ -202,7 +399,7 @@ export function DiagnosticsWorkspace({
             </div>
           </div>
           <div className="field-row">
-            <label>최종 변환 출력 ({simResult.applied_regex.length}개 정규식 적용)</label>
+            <label>최종 변환 출력 ({simResult.applied_regex.length}개 정규식 + 2-Pass CBS)</label>
             <div className="regex-output" style={{ maxHeight: 320, overflowY: 'auto' }}>
               {simResult.after_regex || '(출력 없음)'}
             </div>
@@ -223,14 +420,25 @@ export function DiagnosticsWorkspace({
           <span className="doc-kind-text" style={{ display: 'inline' }}>
             오류 {diagnosis?.error_count ?? 0} / 경고 {diagnosis?.warning_count ?? 0}
           </span>
-          <button
-            type="button"
-            className="icon-mini"
-            aria-label="다시 검사"
-            onClick={onRefreshDiagnosis}
-          >
-            <RefreshCw size={15} />
-          </button>
+          <div className="header-right" style={{ gap: 4 }}>
+            <button
+              type="button"
+              className="icon-mini"
+              aria-label="무손실 왕복 점검"
+              disabled={doctorBusy}
+              onClick={() => void runDoctor()}
+            >
+              <ShieldCheck size={15} />
+            </button>
+            <button
+              type="button"
+              className="icon-mini"
+              aria-label="다시 검사"
+              onClick={onRefreshDiagnosis}
+            >
+              <RefreshCw size={15} />
+            </button>
+          </div>
         </div>
 
         <div style={{ padding: '8px 12px', borderBottom: '1px solid var(--hairline)' }}>
@@ -306,6 +514,15 @@ export function DiagnosticsWorkspace({
               </button>
             ))}
           </div>
+          <button
+            type="button"
+            className="btn-subtle"
+            disabled={doctorBusy}
+            onClick={() => void runDoctor()}
+          >
+            <ShieldCheck size={15} />
+            <span>{doctorBusy ? '점검 중...' : '왕복 점검'}</span>
+          </button>
           <button type="button" className="btn-subtle" onClick={onRefreshDiagnosis}>
             <RefreshCw size={15} />
             <span>다시 검사</span>

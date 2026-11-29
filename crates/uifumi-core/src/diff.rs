@@ -202,20 +202,17 @@ fn compute_unified_diff(left_text: &str, right_text: &str, max_lines: usize) -> 
         let slice = &ops[h_start..h_end];
         let mut a_start = 1usize;
         let mut b_start = 1usize;
-        for op in slice {
+        if let Some(op) = slice.first() {
             match *op {
                 EditOp::Equal(ai, bi) => {
                     a_start = ai + 1;
                     b_start = bi + 1;
-                    break;
                 }
                 EditOp::Delete(ai) => {
                     a_start = ai + 1;
-                    break;
                 }
                 EditOp::Insert(bi) => {
                     b_start = bi + 1;
-                    break;
                 }
             }
         }
@@ -430,7 +427,7 @@ mod tests {
         let lore_diff = report
             .files
             .iter()
-            .find(|f| f.path.to_ascii_lowercase().starts_with("lorebook/001_world"))
+            .find(|f| f.path.eq_ignore_ascii_case("lorebook/world.md"))
             .unwrap_or_else(|| panic!("lorebook diff expected, got: {:?}", report.files));
         assert_eq!(lore_diff.status, DiffStatus::Modified);
         let ud = lore_diff.unified_diff.as_deref().unwrap_or("");

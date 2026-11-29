@@ -7,6 +7,7 @@ import {
   GitCompare,
   Moon,
   MoreHorizontal,
+  Radio,
   Search,
   Send,
   Settings2,
@@ -14,7 +15,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { DiagnosisReport, WorkspaceDocument } from '../lib/types';
+import type { DiagnosisReport, UimoriLinkState, WorkspaceDocument } from '../lib/types';
 
 interface StudioHeaderProps {
   doc: WorkspaceDocument | null;
@@ -24,6 +25,8 @@ interface StudioHeaderProps {
   diagnosticsOpen: boolean;
   onboardingOpen: boolean;
   pushingUimori: boolean;
+  uimoriLink: UimoriLinkState | null;
+  liveLinkEnabled: boolean;
   diagnosis: DiagnosisReport | null;
   onGoHome: () => void;
   onRename: (name: string) => void;
@@ -33,6 +36,7 @@ interface StudioHeaderProps {
   onOpenPalette: () => void;
   onOpenDiff: () => void;
   onPushUimori: () => void;
+  onToggleLiveLink: () => void;
   onOpenUimoriSettings: () => void;
   onPack: () => void;
   onToggleTheme: () => void;
@@ -47,6 +51,8 @@ export function StudioHeader({
   diagnosticsOpen,
   onboardingOpen,
   pushingUimori,
+  uimoriLink,
+  liveLinkEnabled,
   diagnosis,
   onGoHome,
   onRename,
@@ -56,6 +62,7 @@ export function StudioHeader({
   onOpenPalette,
   onOpenDiff,
   onPushUimori,
+  onToggleLiveLink,
   onOpenUimoriSettings,
   onPack,
   onToggleTheme,
@@ -229,6 +236,22 @@ export function StudioHeader({
                 </div>
               )}
             </div>
+
+            {uimoriLink && (
+              <button
+                type="button"
+                className={`btn-ghost hide-narrow${liveLinkEnabled ? ' active' : ''}`}
+                onClick={onToggleLiveLink}
+                title={
+                  liveLinkEnabled
+                    ? `Live Link 켜짐 (${uimoriLink.title} r${uimoriLink.last_revision ?? 1}) — 저장 시 자동 반영`
+                    : 'Live Link 켜기 (저장 시 Uimori 서재에 즉시 인플레이스 반영)'
+                }
+              >
+                <Radio size={14} />
+                <span>Live{uimoriLink.last_revision ? ` r${uimoriLink.last_revision}` : ''}</span>
+              </button>
+            )}
 
             <button
               type="button"

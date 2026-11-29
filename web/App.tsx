@@ -1,95 +1,46 @@
 import { X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { AssetsStudio } from './components/AssetsStudio';
 import { CodeEditor } from './components/CodeEditor';
 import { CommandPalette, type PaletteEntry } from './components/CommandPalette';
-import { DiagnosticsWorkspace } from './components/DiagnosticsWorkspace';
-import { DiffModal } from './components/DiffModal';
 import { EmptyWelcome } from './components/EmptyWelcome';
 import { GreetingsStudio } from './components/GreetingsStudio';
 import { LorebookStudio } from './components/LorebookStudio';
-import { OnboardingView } from './components/OnboardingView';
 import { OverviewEditor } from './components/OverviewEditor';
 import { PreviewDock } from './components/PreviewDock';
-import { PreviewWorkspace } from './components/PreviewWorkspace';
 import { RisupStudio } from './components/RisupStudio';
 import { ScriptsStudio } from './components/ScriptsStudio';
 import { SectionRail } from './components/SectionRail';
 import { StudioHeader } from './components/StudioHeader';
 import { UimoriModal } from './components/UimoriModal';
+import { useUimoriSync } from './hooks/useUimoriSync';
+import { useWorkspaceSession } from './hooks/useWorkspaceSession';
 import {
-  diagnoseWorkspace,
   getAppInfo,
   importAssetFiles,
-  initWorkspace,
   inspectDroppedPath,
   isTauriRuntime,
-  loadWorkspace,
   openInOs,
-  packWorkspace,
   pickPath,
-  pushToUimori,
-  saveWorkspace,
   subscribeDragDrop,
-  subscribeExternalChanges,
-  unpackArchive,
 } from './lib/api';
-import { mergeExternalWorkspace } from './lib/merge-doc';
-import type {
-  ArtifactKind,
-  DiagnosisReport,
-  RecentWorkspace,
-  StudioSection,
-  UimoriConfig,
-  WorkspaceDocument,
-} from './lib/types';
+import type { ArtifactKind, StudioSection } from './lib/types';
 
-const RECENT_KEY = 'uifumi.recent.v1';
+const DiagnosticsWorkspace = lazy(() =>
+  import('./components/DiagnosticsWorkspace').then((m) => ({ default: m.DiagnosticsWorkspace })),
+);
+const PreviewWorkspace = lazy(() =>
+  import('./components/PreviewWorkspace').then((m) => ({ default: m.PreviewWorkspace })),
+);
+const DiffModal = lazy(() =>
+  import('./components/DiffModal').then((m) => ({ default: m.DiffModal })),
+);
+const OnboardingView = lazy(() =>
+  import('./components/OnboardingView').then((m) => ({ default: m.OnboardingView })),
+);
+
 const THEME_KEY = 'uifumi.theme.v1';
 const ONBOARDED_KEY = 'uifumi.onboarded.v1';
-const UIMORI_KEY = 'uifumi.uimori.v1';
-
-function readRecent(): RecentWorkspace[] {
-  try {
-    const raw = localStorage.getItem(RECENT_KEY);
-    return raw ? (JSON.parse(raw) as RecentWorkspace[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeRecent(list: RecentWorkspace[]) {
-  try {
-    localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 12)));
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-function readUimoriConfig(): UimoriConfig {
-  try {
-    const raw = localStorage.getItem(UIMORI_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<UimoriConfig>;
-      return {
-        url: parsed.url || 'http://127.0.0.1:4310',
-        accessToken: parsed.accessToken || '',
-        createChat: parsed.createChat ?? true,
-      };
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return { url: 'http://127.0.0.1:4310', accessToken: '', createChat: true };
-}
-
-function writeUimoriConfig(cfg: UimoriConfig) {
-  try {
-    localStorage.setItem(UIMORI_KEY, JSON.stringify(cfg));
-  } catch {
-    // ignore storage quota errors
-  }
-}
 
 function defaultSectionForKind(kind: ArtifactKind): StudioSection {
   if (kind === 'risup') return 'prompts';
@@ -101,7 +52,6 @@ export function App() {
     const saved = localStorage.getItem(THEME_KEY);
     return saved === 'dark' ? 'dark' : 'light';
   });
-  const [doc, setDoc] = useState<WorkspaceDocument | null>(null);
   const [section, setSection] = useState<StudioSection>('overview');
   const [focusFile, setFocusFile] = useState<string | null>(null);
   const [previewMode, setPreviewMode] = useState<'closed' | 'fullscreen' | 'dock'>('closed');
@@ -110,10 +60,8 @@ export function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
-  const [uimoriModalOpen, setUimoriModalOpen] = useState(false);
-  const [uimoriConfig, setUimoriConfig] = useState<UimoriConfig>(readUimoriConfig);
-  const [pushingUimori, setPushingUimori] = useState(false);
   const [convertWebpOnImport, setConvertWebpOnImport] = useState(true);
+  const [packModalOpen, setPackModalOpen] = useState(false);
 
   const [showFirstRunBanner, setShowFirstRunBanner] = useState(
     () => localStorage.getItem(ONBOARDED_KEY) !== '1',
@@ -129,35 +77,18 @@ export function App() {
     targetDir: string;
   } | null>(null);
 
-  const [diagnosis, setDiagnosis] = useState<DiagnosisReport | null>(null);
-  const [saveState, setSaveState] = useState<'saved' | 'saving' | 'dirty'>('saved');
-  const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
-  const [recent, setRecent] = useState<RecentWorkspace[]>(readRecent);
-  const [packModalOpen, setPackModalOpen] = useState(false);
-  const [packPath, setPackPath] = useState('');
 
-  const saveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const docRef = useRef<WorkspaceDocument | null>(null);
-  const baseDocRef = useRef<WorkspaceDocument | null>(null);
   const sectionRef = useRef<StudioSection>(section);
   const convertWebpRef = useRef<boolean>(convertWebpOnImport);
-  docRef.current = doc;
+  const scheduleLiveLinkRef = useRef<(dir: string) => void>(() => {});
+  const refreshUimoriLinkRef = useRef<(dir: string) => void>(() => {});
+  const resetUimoriLinkRef = useRef<() => void>(() => {});
+
   sectionRef.current = section;
   convertWebpRef.current = convertWebpOnImport;
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem(THEME_KEY, theme);
-  }, [theme]);
-
-  useEffect(() => {
-    void getAppInfo()
-      .then(setAppInfo)
-      .catch(() => {});
-  }, []);
 
   const showToast = useCallback((text: string) => {
     setToast(text);
@@ -179,64 +110,75 @@ export function App() {
     [showToast],
   );
 
-  const refreshDiagnosis = useCallback(async (dir: string) => {
-    try {
-      const report = await diagnoseWorkspace(dir);
-      setDiagnosis(report);
-    } catch {
-      // ignore background diagnosis errors
-    }
-  }, []);
+  const clearError = useCallback(() => setErrorAlert(null), []);
 
-  const pushRecent = useCallback((loaded: WorkspaceDocument) => {
-    setRecent((prev) => {
-      const next: RecentWorkspace[] = [
-        {
-          workspace_dir: loaded.workspace_dir,
-          name: loaded.manifest.name || '이름 없음',
-          kind: loaded.kind,
-          opened_at: new Date().toISOString(),
-        },
-        ...prev.filter((r) => r.workspace_dir !== loaded.workspace_dir),
-      ];
-      writeRecent(next);
-      return next;
-    });
-  }, []);
-
-  const removeRecent = useCallback((dir: string) => {
-    setRecent((prev) => {
-      const next = prev.filter((r) => r.workspace_dir !== dir);
-      writeRecent(next);
-      return next;
-    });
-  }, []);
-
-  const openWorkspaceDir = useCallback(
-    async (dir: string) => {
-      setBusy(true);
-      setErrorAlert(null);
-      try {
-        const loaded = await loadWorkspace(dir);
-        baseDocRef.current = loaded;
-        setDoc(loaded);
-        setOnboardingOpen(false);
-        setDiagnosticsOpen(false);
-        setPreviewMode('closed');
-        setActiveGreetingIdx(-1);
-        setSection(defaultSectionForKind(loaded.kind));
-        setSaveState('saved');
-        setPackPath(`${loaded.workspace_dir}\\${loaded.manifest.name || 'output'}.${loaded.kind}`);
-        pushRecent(loaded);
-        void refreshDiagnosis(loaded.workspace_dir);
-      } catch (err) {
-        showNotice(err instanceof Error ? err.message : String(err), true);
-      } finally {
-        setBusy(false);
-      }
+  const session = useWorkspaceSession({
+    showToast,
+    showNotice,
+    clearError,
+    onWorkspaceOpened: (loaded) => {
+      setOnboardingOpen(false);
+      setDiagnosticsOpen(false);
+      setPreviewMode('closed');
+      setActiveGreetingIdx(-1);
+      setSection(defaultSectionForKind(loaded.kind));
+      refreshUimoriLinkRef.current(loaded.workspace_dir);
     },
-    [pushRecent, refreshDiagnosis, showNotice],
-  );
+    onWorkspaceClosed: () => {
+      resetUimoriLinkRef.current();
+      setPreviewMode('closed');
+      setActiveGreetingIdx(-1);
+      setDiagnosticsOpen(false);
+      setOnboardingOpen(false);
+    },
+    onAfterSave: (dir) => {
+      scheduleLiveLinkRef.current(dir);
+    },
+  });
+
+  const uimori = useUimoriSync({
+    showToast,
+    showNotice,
+    clearError,
+    setBusy: session.setBusy,
+  });
+
+  scheduleLiveLinkRef.current = uimori.scheduleLiveLinkSync;
+  refreshUimoriLinkRef.current = uimori.refreshUimoriLink;
+  resetUimoriLinkRef.current = uimori.resetUimoriLink;
+
+  const {
+    doc,
+    docRef,
+    diagnosis,
+    saveState,
+    busy,
+    recent,
+    packPath,
+    setPackPath,
+    refreshDiagnosis,
+    openWorkspaceDir,
+    closeWorkspace,
+    applyBackendDocument,
+    reloadWorkspaceFromDisk,
+    removeRecent,
+    mutateDoc,
+    flushSave,
+    handleUnpack,
+    handleCreate,
+    runPack,
+  } = session;
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
+
+  useEffect(() => {
+    void getAppInfo()
+      .then(setAppInfo)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -248,90 +190,6 @@ export function App() {
       setOnboardingOpen(true);
     }
   }, [openWorkspaceDir]);
-
-  // 3-way external hot-merge: never clobber user typing, immediately adopt agent edits on other files
-  useEffect(() => {
-    let active = true;
-    let cleanup = () => {};
-    subscribeExternalChanges((changedDir) => {
-      if (!active || !docRef.current) return;
-      if (docRef.current.workspace_dir !== changedDir) return;
-      void loadWorkspace(changedDir)
-        .then((diskDoc) => {
-          if (!active || !docRef.current) return;
-          const res = mergeExternalWorkspace(baseDocRef.current, docRef.current, diskDoc);
-          baseDocRef.current = diskDoc;
-          if (res.updatedLabels.length > 0 || res.conflicts.length > 0) {
-            setDoc(res.merged);
-            void refreshDiagnosis(changedDir);
-            if (res.conflicts.length > 0) {
-              showToast(
-                `외부 변경 병합 완료 (편집 중 충돌 유지: ${res.conflicts.slice(0, 2).join(', ')})`,
-              );
-            } else {
-              showToast(`외부 변경사항을 실시간 반영했습니다 (${res.updatedLabels.join(', ')})`);
-            }
-          }
-        })
-        .catch(() => {});
-    }).then((fn) => {
-      cleanup = fn;
-    });
-    return () => {
-      active = false;
-      cleanup();
-    };
-  }, [refreshDiagnosis, showToast]);
-
-  const flushSave = useCallback(
-    async (targetDoc: WorkspaceDocument) => {
-      setSaveState('saving');
-      try {
-        await saveWorkspace(targetDoc.workspace_dir, targetDoc);
-        baseDocRef.current = targetDoc;
-        setSaveState('saved');
-        void refreshDiagnosis(targetDoc.workspace_dir);
-      } catch (err) {
-        setSaveState('dirty');
-        showNotice(err instanceof Error ? err.message : String(err), true);
-      }
-    },
-    [refreshDiagnosis, showNotice],
-  );
-
-  const runPushToUimori = useCallback(
-    async (cfg: UimoriConfig) => {
-      const current = docRef.current;
-      if (!current) return;
-      setPushingUimori(true);
-      setErrorAlert(null);
-      try {
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
-        await flushSave(current);
-        const res = await pushToUimori(current.workspace_dir, {
-          base_url: cfg.url,
-          access_token: cfg.accessToken || undefined,
-          create_chat: cfg.createChat,
-        });
-        setUimoriModalOpen(false);
-        showToast(
-          `Uimori 서재에 '${res.title}'을(를) 반영했습니다 (${(res.byte_size / 1024).toFixed(1)} KB).`,
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        showNotice(msg, true);
-        if (msg.includes('401') || msg.includes('토큰') || msg.includes('연결하지 못했습니다')) {
-          setUimoriModalOpen(true);
-        }
-      } finally {
-        setPushingUimori(false);
-      }
-    },
-    [flushSave, showNotice, showToast],
-  );
 
   useEffect(() => {
     let cleanup = () => {};
@@ -355,10 +213,11 @@ export function App() {
                   imagePaths,
                   convertWebpRef.current,
                 );
-                const fresh = await loadWorkspace(currentDoc.workspace_dir);
-                baseDocRef.current = fresh;
-                setDoc(fresh);
-                void refreshDiagnosis(currentDoc.workspace_dir);
+                if (report.document) {
+                  applyBackendDocument(report.document, false);
+                } else {
+                  await reloadWorkspaceFromDisk();
+                }
                 showToast(`에셋 ${report.imported.length}개를 공방에 입고했습니다.`);
                 return;
               }
@@ -367,9 +226,7 @@ export function App() {
             if (first.kind === 'workspace') {
               void openWorkspaceDir(first.path);
             } else if (first.kind === 'archive' && first.suggested_target_dir) {
-              setDoc(null);
-              baseDocRef.current = null;
-              setOnboardingOpen(false);
+              closeWorkspace();
               setPrefillUnpack({
                 sourcePath: first.path,
                 targetDir: first.suggested_target_dir,
@@ -388,23 +245,15 @@ export function App() {
       cleanup = fn;
     });
     return () => cleanup();
-  }, [openWorkspaceDir, refreshDiagnosis, showNotice, showToast]);
-
-  const mutateDoc = useCallback(
-    (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => {
-      setDoc((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        setSaveState('dirty');
-        if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = window.setTimeout(() => {
-          void flushSave(next);
-        }, 650);
-        return next;
-      });
-    },
-    [flushSave],
-  );
+  }, [
+    applyBackendDocument,
+    closeWorkspace,
+    docRef,
+    openWorkspaceDir,
+    reloadWorkspaceFromDisk,
+    showNotice,
+    showToast,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -423,12 +272,11 @@ export function App() {
         setPaletteOpen((v) => !v);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
         void flushSave(docRef.current);
         showToast('변경사항을 저장했습니다.');
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
         e.preventDefault();
-        void runPushToUimori(uimoriConfig);
+        void uimori.runPushToUimori(docRef.current, flushSave, uimori.uimoriConfig);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
         e.preventDefault();
         setPackModalOpen(true);
@@ -436,52 +284,12 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [flushSave, runPushToUimori, showToast, uimoriConfig]);
-
-  const handleUnpack = async (sourcePath: string, targetDir: string) => {
-    setBusy(true);
-    setErrorAlert(null);
-    try {
-      await unpackArchive(sourcePath, targetDir);
-      await openWorkspaceDir(targetDir);
-      showToast('아카이브를 평문 공방 폴더로 해체했습니다.');
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCreate = async (workspaceDir: string, kind: ArtifactKind, name: string) => {
-    setBusy(true);
-    setErrorAlert(null);
-    try {
-      await initWorkspace(workspaceDir, kind, name);
-      await openWorkspaceDir(workspaceDir);
-      showToast('새 공방을 만들었습니다.');
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
-  };
+  }, [docRef, flushSave, showToast, uimori]);
 
   const handlePackSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!doc || !packPath.trim()) return;
-    setBusy(true);
-    try {
-      if (saveState !== 'saved') {
-        await flushSave(doc);
-      }
-      const report = await packWorkspace(doc.workspace_dir, packPath.trim());
-      setPackModalOpen(false);
-      showToast(`제본을 마쳤습니다 (${(report.byte_size / 1024).toFixed(1)} KB).`);
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
+    const ok = await runPack();
+    if (ok) setPackModalOpen(false);
   };
 
   const handleJumpFile = (file: string) => {
@@ -535,17 +343,11 @@ export function App() {
         previewOpen={previewMode !== 'closed'}
         diagnosticsOpen={diagnosticsOpen}
         onboardingOpen={onboardingOpen}
-        pushingUimori={pushingUimori}
+        pushingUimori={uimori.pushingUimori}
+        uimoriLink={uimori.uimoriLink}
+        liveLinkEnabled={uimori.liveLinkEnabled}
         diagnosis={diagnosis}
-        onGoHome={() => {
-          setDoc(null);
-          baseDocRef.current = null;
-          setPreviewMode('closed');
-          setActiveGreetingIdx(-1);
-          setDiagnosticsOpen(false);
-          setOnboardingOpen(false);
-          setDiagnosis(null);
-        }}
+        onGoHome={closeWorkspace}
         onRename={(name) => mutateDoc((p) => ({ ...p, manifest: { ...p.manifest, name } }))}
         onTogglePreview={() => {
           setDiagnosticsOpen(false);
@@ -564,8 +366,11 @@ export function App() {
         }}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenDiff={() => setDiffModalOpen(true)}
-        onPushUimori={() => void runPushToUimori(uimoriConfig)}
-        onOpenUimoriSettings={() => setUimoriModalOpen(true)}
+        onPushUimori={() =>
+          void uimori.runPushToUimori(docRef.current, flushSave, uimori.uimoriConfig)
+        }
+        onToggleLiveLink={uimori.toggleLiveLink}
+        onOpenUimoriSettings={() => uimori.setUimoriModalOpen(true)}
         onPack={() => setPackModalOpen(true)}
         onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
         onOpenExternal={(target) => {
@@ -587,153 +392,166 @@ export function App() {
         </div>
       )}
 
-      {onboardingOpen ? (
-        <OnboardingView
-          cliPath={appInfo.cli_path}
-          homeDir={appInfo.home_dir}
-          onClose={dismissOnboarding}
-          onNotify={showToast}
-        />
-      ) : !doc ? (
-        <EmptyWelcome
-          recent={recent}
-          homeDir={appInfo.home_dir}
-          showFirstRunBanner={showFirstRunBanner}
-          prefillUnpack={prefillUnpack}
-          busy={busy}
-          onOpenFolder={(dir) => void openWorkspaceDir(dir)}
-          onUnpackArchive={(s, t) => void handleUnpack(s, t)}
-          onCreateWorkspace={(d, k, n) => void handleCreate(d, k, n)}
-          onRemoveRecent={removeRecent}
-          onOpenOnboarding={() => {
-            localStorage.setItem(ONBOARDED_KEY, '1');
-            setShowFirstRunBanner(false);
-            setOnboardingOpen(true);
-          }}
-          onDismissFirstRun={() => {
-            localStorage.setItem(ONBOARDED_KEY, '1');
-            setShowFirstRunBanner(false);
-          }}
-        />
-      ) : diagnosticsOpen ? (
-        <DiagnosticsWorkspace
-          doc={doc}
-          diagnosis={diagnosis}
-          onClose={() => setDiagnosticsOpen(false)}
-          onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir)}
-          onJumpFile={handleJumpFile}
-        />
-      ) : previewMode === 'fullscreen' ? (
-        <PreviewWorkspace
-          doc={doc}
-          diagnosis={diagnosis}
-          theme={theme}
-          greetingIndex={activeGreetingIdx}
-          onChangeGreetingIndex={setActiveGreetingIdx}
-          onEditGreeting={(idx) => {
-            setActiveGreetingIdx(idx);
-            setSection('greetings');
-            setPreviewMode('closed');
-          }}
-          onSwitchToDock={() => setPreviewMode('dock')}
-          onClose={() => setPreviewMode('closed')}
-        />
-      ) : (
-        <div className="studio-body">
-          <SectionRail doc={doc} active={section} onSelect={setSection} />
+      <Suspense fallback={<div className="empty-state">화면을 불러오는 중...</div>}>
+        {onboardingOpen ? (
+          <OnboardingView
+            cliPath={appInfo.cli_path}
+            homeDir={appInfo.home_dir}
+            onClose={dismissOnboarding}
+            onNotify={showToast}
+          />
+        ) : !doc ? (
+          <EmptyWelcome
+            recent={recent}
+            homeDir={appInfo.home_dir}
+            uimoriConfig={uimori.uimoriConfig}
+            showFirstRunBanner={showFirstRunBanner}
+            prefillUnpack={prefillUnpack}
+            busy={busy}
+            onOpenFolder={(dir) => void openWorkspaceDir(dir)}
+            onUnpackArchive={(s, t) => void handleUnpack(s, t)}
+            onCreateWorkspace={(d, k, n) => void handleCreate(d, k, n)}
+            onPullFromUimori={(cfg, item, dir) =>
+              void uimori.handlePullFromUimori(cfg, item, dir, openWorkspaceDir)
+            }
+            onRemoveRecent={removeRecent}
+            onOpenOnboarding={() => {
+              localStorage.setItem(ONBOARDED_KEY, '1');
+              setShowFirstRunBanner(false);
+              setOnboardingOpen(true);
+            }}
+            onDismissFirstRun={() => {
+              localStorage.setItem(ONBOARDED_KEY, '1');
+              setShowFirstRunBanner(false);
+            }}
+          />
+        ) : diagnosticsOpen ? (
+          <DiagnosticsWorkspace
+            doc={doc}
+            diagnosis={diagnosis}
+            onClose={() => setDiagnosticsOpen(false)}
+            onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
+            onApplyDocument={(nextDoc) => applyBackendDocument(nextDoc, false)}
+            onReloadWorkspace={reloadWorkspaceFromDisk}
+            onNotify={showNotice}
+            onJumpFile={handleJumpFile}
+          />
+        ) : previewMode === 'fullscreen' ? (
+          <PreviewWorkspace
+            doc={doc}
+            diagnosis={diagnosis}
+            theme={theme}
+            greetingIndex={activeGreetingIdx}
+            onChangeGreetingIndex={setActiveGreetingIdx}
+            onEditGreeting={(idx) => {
+              setActiveGreetingIdx(idx);
+              setSection('greetings');
+              setPreviewMode('closed');
+            }}
+            onSwitchToDock={() => setPreviewMode('dock')}
+            onClose={() => setPreviewMode('closed')}
+          />
+        ) : (
+          <div className="studio-body">
+            <SectionRail doc={doc} active={section} onSelect={setSection} />
 
-          <main className="studio-canvas">
-            {section === 'overview' && (
-              <OverviewEditor
-                doc={doc}
-                onChange={mutateDoc}
-                varReferences={diagnosis?.var_references}
-                onJumpFile={handleJumpFile}
-              />
-            )}
-            {section === 'greetings' && (
-              <GreetingsStudio
-                doc={doc}
-                selectedIdx={activeGreetingIdx}
-                onSelectIdx={setActiveGreetingIdx}
-                onOpenFullscreenPreview={(idx) => {
-                  setActiveGreetingIdx(idx);
-                  setDiagnosticsOpen(false);
-                  setPreviewMode('fullscreen');
-                }}
-                onChange={mutateDoc}
-                varReferences={diagnosis?.var_references}
-                onJumpFile={handleJumpFile}
-              />
-            )}
-            {section === 'lorebook' && (
-              <LorebookStudio
-                doc={doc}
-                focusFile={focusFile}
-                onChange={mutateDoc}
-                varReferences={diagnosis?.var_references}
-                onJumpFile={handleJumpFile}
-              />
-            )}
-            {section === 'scripts' && (
-              <ScriptsStudio
-                doc={doc}
-                onChange={mutateDoc}
-                varReferences={diagnosis?.var_references}
-                onJumpFile={handleJumpFile}
-              />
-            )}
-            {section === 'styles' && (
-              <div className="detail-pane">
-                <div className="detail-header">
-                  <h2>배경 HTML 및 CSS (styles/background.html)</h2>
-                </div>
-                <CodeEditor
-                  docKey={`${doc.workspace_dir}:styles`}
-                  value={doc.background_html}
-                  onChange={(val) => mutateDoc((p) => ({ ...p, background_html: val }))}
-                  language="html"
+            <main className="studio-canvas">
+              {section === 'overview' && (
+                <OverviewEditor
+                  doc={doc}
+                  onChange={mutateDoc}
                   varReferences={diagnosis?.var_references}
                   onJumpFile={handleJumpFile}
                 />
-              </div>
-            )}
-            {section === 'assets' && (
-              <AssetsStudio
-                doc={doc}
-                convertWebpOnImport={convertWebpOnImport}
-                onChangeConvertWebp={setConvertWebpOnImport}
-                onReload={async () => {
-                  const fresh = await loadWorkspace(doc.workspace_dir);
-                  baseDocRef.current = fresh;
-                  setDoc(fresh);
-                  void refreshDiagnosis(doc.workspace_dir);
-                }}
-                onNotify={showNotice}
-              />
-            )}
-            {(section === 'prompts' || section === 'toggles') && (
-              <RisupStudio
-                doc={doc}
-                mode={section}
-                onChange={mutateDoc}
-                varReferences={diagnosis?.var_references}
-                onJumpFile={handleJumpFile}
-              />
-            )}
-          </main>
+              )}
+              {section === 'greetings' && (
+                <GreetingsStudio
+                  doc={doc}
+                  selectedIdx={activeGreetingIdx}
+                  onSelectIdx={setActiveGreetingIdx}
+                  onOpenFullscreenPreview={(idx) => {
+                    setActiveGreetingIdx(idx);
+                    setDiagnosticsOpen(false);
+                    setPreviewMode('fullscreen');
+                  }}
+                  onChange={mutateDoc}
+                  varReferences={diagnosis?.var_references}
+                  onJumpFile={handleJumpFile}
+                />
+              )}
+              {section === 'lorebook' && (
+                <LorebookStudio
+                  doc={doc}
+                  focusFile={focusFile}
+                  onChange={mutateDoc}
+                  varReferences={diagnosis?.var_references}
+                  onJumpFile={handleJumpFile}
+                />
+              )}
+              {section === 'scripts' && (
+                <ScriptsStudio
+                  doc={doc}
+                  onChange={mutateDoc}
+                  varReferences={diagnosis?.var_references}
+                  onJumpFile={handleJumpFile}
+                />
+              )}
+              {section === 'styles' && (
+                <div className="detail-pane">
+                  <div className="detail-header">
+                    <h2>배경 HTML 및 CSS (styles/background.html)</h2>
+                  </div>
+                  <CodeEditor
+                    docKey={`${doc.workspace_dir}:styles`}
+                    value={doc.background_html}
+                    onChange={(val) => mutateDoc((p) => ({ ...p, background_html: val }))}
+                    language="html"
+                    varReferences={diagnosis?.var_references}
+                    onJumpFile={handleJumpFile}
+                  />
+                </div>
+              )}
+              {section === 'assets' && (
+                <AssetsStudio
+                  doc={doc}
+                  convertWebpOnImport={convertWebpOnImport}
+                  onChangeConvertWebp={setConvertWebpOnImport}
+                  onApplyDocument={(nextDoc) => applyBackendDocument(nextDoc, false)}
+                  onReload={reloadWorkspaceFromDisk}
+                  onNotify={showNotice}
+                />
+              )}
+              {(section === 'prompts' || section === 'toggles') && (
+                <RisupStudio
+                  doc={doc}
+                  mode={section}
+                  onChange={mutateDoc}
+                  varReferences={diagnosis?.var_references}
+                  onJumpFile={handleJumpFile}
+                />
+              )}
+            </main>
 
-          {previewMode === 'dock' && (
-            <PreviewDock
-              doc={doc}
-              greetingIndex={activeGreetingIdx}
-              onChangeGreetingIndex={setActiveGreetingIdx}
-              onExpandFullscreen={() => setPreviewMode('fullscreen')}
-              onClose={() => setPreviewMode('closed')}
-            />
-          )}
-        </div>
-      )}
+            {previewMode === 'dock' && (
+              <PreviewDock
+                doc={doc}
+                theme={theme}
+                greetingIndex={activeGreetingIdx}
+                onChangeGreetingIndex={setActiveGreetingIdx}
+                onExpandFullscreen={() => setPreviewMode('fullscreen')}
+                onClose={() => setPreviewMode('closed')}
+              />
+            )}
+          </div>
+        )}
+
+        {diffModalOpen && (
+          <DiffModal
+            defaultLeftPath={doc?.workspace_dir ?? ''}
+            onClose={() => setDiffModalOpen(false)}
+          />
+        )}
+      </Suspense>
 
       {paletteOpen && doc && (
         <CommandPalette
@@ -744,29 +562,23 @@ export function App() {
         />
       )}
 
-      {uimoriModalOpen && (
+      {uimori.uimoriModalOpen && (
         <UimoriModal
-          config={uimoriConfig}
-          busy={pushingUimori}
+          config={uimori.uimoriConfig}
+          link={uimori.uimoriLink}
+          liveLinkEnabled={uimori.liveLinkEnabled}
+          busy={uimori.pushingUimori}
           hasWorkspace={Boolean(doc)}
+          onToggleLiveLink={uimori.setLiveLinkEnabled}
           onSave={(next) => {
-            setUimoriConfig(next);
-            writeUimoriConfig(next);
+            uimori.saveUimoriConfig(next);
             showToast('Uimori 연결 설정을 저장했습니다.');
           }}
           onSaveAndPush={(next) => {
-            setUimoriConfig(next);
-            writeUimoriConfig(next);
-            void runPushToUimori(next);
+            uimori.saveUimoriConfig(next);
+            void uimori.runPushToUimori(docRef.current, flushSave, next);
           }}
-          onClose={() => setUimoriModalOpen(false)}
-        />
-      )}
-
-      {diffModalOpen && (
-        <DiffModal
-          defaultLeftPath={doc?.workspace_dir ?? ''}
-          onClose={() => setDiffModalOpen(false)}
+          onClose={() => uimori.setUimoriModalOpen(false)}
         />
       )}
 

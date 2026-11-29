@@ -29,7 +29,8 @@ export function GreetingsStudio({
       const greetings = [
         ...prev.greetings,
         {
-          file_path: `greetings/${String(nextIndex).padStart(3, '0')}.md`,
+          id: `g_${crypto.randomUUID().slice(0, 8)}`,
+          file_path: '',
           title: `대체 인사말 ${nextIndex}`,
           content: '',
         },

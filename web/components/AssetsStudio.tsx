@@ -24,6 +24,7 @@ interface AssetsStudioProps {
   doc: WorkspaceDocument;
   convertWebpOnImport: boolean;
   onChangeConvertWebp: (val: boolean) => void;
+  onApplyDocument: (doc: WorkspaceDocument) => void;
   onReload: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -49,6 +50,7 @@ export function AssetsStudio({
   doc,
   convertWebpOnImport,
   onChangeConvertWebp,
+  onApplyDocument,
   onReload,
   onNotify,
 }: AssetsStudioProps) {
@@ -96,6 +98,14 @@ export function AssetsStudio({
     };
   }, [renaming, renameDraft]);
 
+  const syncFromResponse = async (nextDoc?: WorkspaceDocument) => {
+    if (nextDoc) {
+      onApplyDocument(nextDoc);
+    } else {
+      await onReload();
+    }
+  };
+
   const handleAddFiles = async () => {
     if (isTauriRuntime()) {
       const picked = await pickAssetFiles();
@@ -103,7 +113,7 @@ export function AssetsStudio({
       setBusy(true);
       try {
         const res = await importAssetFiles(doc.workspace_dir, picked, convertWebpOnImport);
-        await onReload();
+        await syncFromResponse(res.document);
         onNotify(
           `에셋 ${res.imported.length}개 입고 완료${res.converted_webp > 0 ? ` (WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감)` : ''}`,
         );
@@ -129,7 +139,7 @@ export function AssetsStudio({
         })),
       );
       const res = await importAssetBytes(doc.workspace_dir, items, convertWebpOnImport);
-      await onReload();
+      await syncFromResponse(res.document);
       onNotify(
         `에셋 ${res.imported.length}개 입고 완료${res.converted_webp > 0 ? ` (WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감)` : ''}`,
       );
@@ -144,9 +154,13 @@ export function AssetsStudio({
     setBusy(true);
     try {
       const report = await optimizeAssetsWebp(doc.workspace_dir);
-      await onReload();
+      await syncFromResponse(report.document);
+      const refNote =
+        report.updated_files && report.updated_files.length > 0
+          ? `, 본문 참조 ${report.updated_files.length}개 파일 갱신`
+          : '';
       onNotify(
-        `WebP 최적화 완료: ${report.converted}개 변환 (${formatBytes(report.saved_bytes)} 절감)`,
+        `WebP 최적화 완료: ${report.converted}개 변환 (${formatBytes(report.saved_bytes)} 절감${refNote})`,
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
@@ -170,10 +184,14 @@ export function AssetsStudio({
     if (!renaming || !renameDraft.trim()) return;
     setBusy(true);
     try {
-      await renameAsset(doc.workspace_dir, renaming.path, renameDraft.trim());
-      await onReload();
+      const rep = await renameAsset(doc.workspace_dir, renaming.path, renameDraft.trim());
+      await syncFromResponse(rep.document);
       setRenaming(null);
-      onNotify('에셋 이름을 변경했습니다.');
+      const refNote =
+        rep.occurrences > 0
+          ? ` (참조 ${rep.occurrences}곳 / ${rep.updated_files.length}개 파일 자동 갱신)`
+          : '';
+      onNotify(`에셋 이름을 변경했습니다${refNote}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -184,8 +202,8 @@ export function AssetsStudio({
   const handleDelete = async (asset: AssetEntry) => {
     setBusy(true);
     try {
-      await deleteAsset(doc.workspace_dir, asset.path);
-      await onReload();
+      const rep = await deleteAsset(doc.workspace_dir, asset.path);
+      await syncFromResponse(rep.document);
       onNotify(`에셋을 삭제했습니다: ${asset.name}.${asset.ext}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
@@ -210,8 +228,8 @@ export function AssetsStudio({
     if (!wizard) return;
     setBusy(true);
     try {
-      await applyAssetWizard(doc.workspace_dir, wizardTarget, wizard.generated_block);
-      await onReload();
+      const rep = await applyAssetWizard(doc.workspace_dir, wizardTarget, wizard.generated_block);
+      await syncFromResponse(rep.document);
       setWizard(null);
       onNotify('에셋 출력 규칙 블록을 반영했습니다.');
     } catch (err) {
@@ -227,23 +245,33 @@ export function AssetsStudio({
     setRenameDraft(parts.join('_'));
   };
 
+  const allowDomDrop = !isTauriRuntime();
+
   return (
     <div
       className={`detail-pane${dropActive ? ' asset-drop-active' : ''}`}
-      onDragOver={(e) => {
-        if (e.dataTransfer.types.includes('Files')) {
-          e.preventDefault();
-          setDropActive(true);
-        }
-      }}
-      onDragLeave={() => setDropActive(false)}
-      onDrop={(e) => {
-        if (e.dataTransfer.files?.length) {
-          e.preventDefault();
-          setDropActive(false);
-          void handleUploadFileList(e.dataTransfer.files);
-        }
-      }}
+      onDragOver={
+        allowDomDrop
+          ? (e) => {
+              if (e.dataTransfer.types.includes('Files')) {
+                e.preventDefault();
+                setDropActive(true);
+              }
+            }
+          : undefined
+      }
+      onDragLeave={allowDomDrop ? () => setDropActive(false) : undefined}
+      onDrop={
+        allowDomDrop
+          ? (e) => {
+              if (e.dataTransfer.files?.length) {
+                e.preventDefault();
+                setDropActive(false);
+                void handleUploadFileList(e.dataTransfer.files);
+              }
+            }
+          : undefined
+      }
     >
       <input
         ref={fileInputRef}

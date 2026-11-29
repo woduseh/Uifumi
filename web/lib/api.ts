@@ -1,15 +1,22 @@
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import type {
   ArtifactKind,
   AssetEntry,
   AssetImportReport,
+  AssetRenameReport,
   AssetWizardAnalysis,
   DanbooruTagHit,
   DiagnosisReport,
   DiffReport,
   PackReport,
+  RegexItem,
+  RoundtripReport,
   SimulateResult,
+  UimoriLibraryItem,
+  UimoriLinkState,
+  UimoriPullResult,
   UimoriPushResult,
+  VarRenameReport,
   WorkspaceDocument,
 } from './types';
 
@@ -25,26 +32,15 @@ export function isTauriRuntime(): boolean {
 
 async function callBackend<T>(command: string, args: Record<string, unknown>): Promise<T> {
   if (isTauriRuntime()) {
-    const { invoke } = await import('@tauri-apps/api/core');
-    const tauriCmdMap: Record<string, string> = {
-      load_workspace: 'load_workspace_cmd',
-      save_workspace: 'save_workspace_cmd',
-      pack_workspace: 'pack_workspace_cmd',
-      push_to_uimori: 'push_to_uimori_cmd',
-      diff_targets: 'diff_targets_cmd',
-      diagnose_workspace: 'diagnose_workspace_cmd',
-      simulate_workspace: 'simulate_workspace_cmd',
-      manage_assets: 'manage_assets_cmd',
-      search_danbooru: 'search_danbooru_cmd',
-      get_app_info: 'get_app_info_cmd',
-      inspect_dropped_path: 'inspect_dropped_path_cmd',
-    };
-    return invoke<T>(tauriCmdMap[command] ?? command, args);
+    return invoke<T>('rpc_dispatch', { cmd: command, params: args });
   }
 
   const res = await fetch(`/api/invoke/${command}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Uifumi-Client': 'studio',
+    },
     body: JSON.stringify(args),
   });
   const data = await res.json();
@@ -55,10 +51,12 @@ async function callBackend<T>(command: string, args: Record<string, unknown>): P
 }
 
 export function unpackArchive(sourcePath: string, targetDir: string) {
-  return callBackend<{ workspace_dir: string; name: string; kind: ArtifactKind }>(
-    'open_archive_unpack',
-    { sourcePath, targetDir },
-  );
+  return callBackend<{
+    workspace_dir: string;
+    name: string;
+    kind: ArtifactKind;
+    roundtrip?: RoundtripReport;
+  }>('open_archive_unpack', { sourcePath, targetDir });
 }
 
 export function initWorkspace(workspaceDir: string, kind: ArtifactKind, name: string) {
@@ -70,7 +68,12 @@ export function loadWorkspace(workspaceDir: string) {
 }
 
 export function saveWorkspace(workspaceDir: string, document: WorkspaceDocument) {
-  return callBackend<{ ok: boolean; written?: string[]; deleted?: string[] }>('save_workspace', {
+  return callBackend<{
+    ok: boolean;
+    written?: string[];
+    deleted?: string[];
+    document?: WorkspaceDocument;
+  }>('save_workspace', {
     workspaceDir,
     document,
   });
@@ -87,12 +90,62 @@ export function pushToUimori(
   return callBackend<UimoriPushResult>('push_to_uimori', { workspaceDir, request });
 }
 
+export function listUimoriLibrary(baseUrl: string, accessToken?: string) {
+  return callBackend<UimoriLibraryItem[]>('list_uimori_library', {
+    baseUrl,
+    accessToken: accessToken || null,
+  });
+}
+
+export function pullFromUimori(
+  request: {
+    base_url: string;
+    access_token?: string;
+    resource_kind: 'content' | 'prompt-preset';
+    target_id: string;
+  },
+  targetDir: string,
+) {
+  return callBackend<UimoriPullResult>('pull_from_uimori', { request, targetDir });
+}
+
+export function getUimoriLink(workspaceDir: string) {
+  return callBackend<UimoriLinkState | null>('get_uimori_link', { workspaceDir });
+}
+
+export function doctorTarget(targetPath: string) {
+  return callBackend<RoundtripReport>('doctor_target', { targetPath });
+}
+
+export function renameVariable(workspaceDir: string, oldName: string, newName: string) {
+  return callBackend<VarRenameReport>('rename_variable', { workspaceDir, oldName, newName });
+}
+
+export function simulateSingleRegex(
+  workspaceDir: string,
+  rule: RegexItem,
+  sampleText: string,
+  userName = 'User',
+  document?: WorkspaceDocument,
+) {
+  return callBackend<{ output: string }>('simulate_single_regex', {
+    workspaceDir,
+    rule,
+    sampleText,
+    userName,
+    ...(document ? { document } : {}),
+  });
+}
+
 export function diffTargets(leftPath: string, rightPath: string) {
   return callBackend<DiffReport>('diff_targets', { leftPath, rightPath });
 }
 
-export function diagnoseWorkspace(workspaceDir: string) {
-  return callBackend<DiagnosisReport>('diagnose_workspace', { workspaceDir });
+export function diagnoseWorkspace(workspaceDir: string, document?: WorkspaceDocument) {
+  return callBackend<DiagnosisReport>('diagnose_workspace', {
+    workspaceDir,
+    ...(document ? { document } : {}),
+  });
 }
 
 export function simulateWorkspace(
@@ -104,9 +157,16 @@ export function simulateWorkspace(
     variables?: Record<string, string>;
     toggles?: Record<string, string>;
     input_text?: string;
+    run_lua?: boolean;
+    lua_event?: string;
   },
+  document?: WorkspaceDocument,
 ) {
-  return callBackend<SimulateResult>('simulate_workspace', { workspaceDir, request });
+  return callBackend<SimulateResult>('simulate_workspace', {
+    workspaceDir,
+    request,
+    ...(document ? { document } : {}),
+  });
 }
 
 export function listAssets(workspaceDir: string) {
@@ -119,6 +179,8 @@ export function optimizeAssetsWebp(workspaceDir: string) {
     converted: number;
     saved_bytes: number;
     details: string[];
+    updated_files?: string[];
+    document?: WorkspaceDocument;
   }>('manage_assets', { workspaceDir, action: 'optimize_webp' });
 }
 
@@ -134,7 +196,7 @@ export function applyAssetWizard(
   target: 'global_note' | 'lorebook',
   customBlock?: string,
 ) {
-  return callBackend<{ block: string }>('manage_assets', {
+  return callBackend<{ block: string; document?: WorkspaceDocument }>('manage_assets', {
     workspaceDir,
     action: 'apply_wizard',
     target,
@@ -173,7 +235,7 @@ export function importAssetBytes(
 }
 
 export function renameAsset(workspaceDir: string, relPath: string, newName: string) {
-  return callBackend<{ path: string }>('manage_assets', {
+  return callBackend<AssetRenameReport>('manage_assets', {
     workspaceDir,
     action: 'rename',
     relPath,
@@ -182,7 +244,7 @@ export function renameAsset(workspaceDir: string, relPath: string, newName: stri
 }
 
 export function deleteAsset(workspaceDir: string, relPath: string) {
-  return callBackend<{ ok: boolean }>('manage_assets', {
+  return callBackend<{ ok: boolean; document?: WorkspaceDocument }>('manage_assets', {
     workspaceDir,
     action: 'delete',
     relPath,
@@ -242,7 +304,6 @@ export async function pickPath(options: {
   defaultName?: string;
 }): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const { invoke } = await import('@tauri-apps/api/core');
   return invoke<string | null>('pick_path_cmd', {
     directory: options.directory ?? false,
     save: options.save ?? false,
@@ -252,7 +313,6 @@ export async function pickPath(options: {
 
 export async function pickAssetFiles(): Promise<string[]> {
   if (!isTauriRuntime()) return [];
-  const { invoke } = await import('@tauri-apps/api/core');
   return invoke<string[]>('pick_asset_files_cmd', {});
 }
 

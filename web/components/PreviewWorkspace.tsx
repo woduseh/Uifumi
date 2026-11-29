@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { simulateWorkspace } from '../lib/api';
-import { renderPreviewHtml } from '../lib/preview-render';
+import { buildPreviewSrcDoc, renderPreviewHtml } from '../lib/preview-render';
 import { parseToggleLines } from '../lib/toggle-model';
 import type { DiagnosisReport, SimulateResult, WorkspaceDocument } from '../lib/types';
 
@@ -36,49 +36,6 @@ function parseDefaultVarsClient(raw: string): Record<string, string> {
     }
   }
   return map;
-}
-
-function buildMobileFrameSrcDoc(html: string, scopedCss: string, theme: 'light' | 'dark'): string {
-  const isDark = theme === 'dark';
-  const bg = isDark ? '#20232d' : '#faf8f4';
-  const fg = isDark ? '#ebe7df' : '#1e222d';
-  const muted = isDark ? '#aaa6a0' : '#585960';
-  const body = html || `<p style="color:${muted}">표시할 본문이 없습니다.</p>`;
-  return `<!doctype html>
-<html lang="ko" data-theme="${theme}">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<style>
-*, *::before, *::after { box-sizing: border-box; }
-html, body {
-  margin: 0;
-  padding: 0;
-  background: ${bg};
-  color: ${fg};
-  font-family: "Pretendard Variable", "Pretendard", "SUIT Variable", "Segoe UI Variable Text", "Malgun Gothic", system-ui, sans-serif;
-  font-size: 15px;
-  line-height: 1.7;
-  word-break: keep-all;
-  overflow-wrap: anywhere;
-  -webkit-font-smoothing: antialiased;
-}
-.risu-preview-canvas {
-  width: 100%;
-  padding: 18px 16px 28px;
-}
-.risu-preview-canvas img {
-  max-width: 100%;
-  height: auto;
-  border-radius: 4px;
-}
-${scopedCss}
-</style>
-</head>
-<body>
-<div class="risu-preview-canvas">${body}</div>
-</body>
-</html>`;
 }
 
 export function PreviewWorkspace({
@@ -136,14 +93,18 @@ export function PreviewWorkspace({
 
   useEffect(() => {
     let cancelled = false;
-    simulateWorkspace(doc.workspace_dir, {
-      message: '',
-      mode: 'editdisplay',
-      user_name: userName.trim() || 'User',
-      variables: mergedVars,
-      toggles: mergedToggles,
-      input_text: previewSource,
-    })
+    simulateWorkspace(
+      doc.workspace_dir,
+      {
+        message: '',
+        mode: 'editdisplay',
+        user_name: userName.trim() || 'User',
+        variables: mergedVars,
+        toggles: mergedToggles,
+        input_text: previewSource,
+      },
+      doc,
+    )
       .then((res) => {
         if (!cancelled) setSimResult(res);
       })
@@ -151,16 +112,16 @@ export function PreviewWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [doc.workspace_dir, previewSource, userName, mergedVars, mergedToggles]);
+  }, [doc, previewSource, userName, mergedVars, mergedToggles]);
 
   const rendered = useMemo(() => {
     const text = simResult ? simResult.after_regex : previewSource;
     return renderPreviewHtml(text, doc.background_html, doc.workspace_dir, doc.assets);
   }, [simResult, previewSource, doc.background_html, doc.workspace_dir, doc.assets]);
 
-  const mobileSrcDoc = useMemo(
-    () => buildMobileFrameSrcDoc(rendered.html, rendered.scopedCss, theme),
-    [rendered.html, rendered.scopedCss, theme],
+  const frameSrcDoc = useMemo(
+    () => buildPreviewSrcDoc(rendered.html, rendered.rawCss, theme, viewport),
+    [rendered.html, rendered.rawCss, theme, viewport],
   );
 
   const varKeys = useMemo(() => Object.keys(mergedVars).sort(), [mergedVars]);
@@ -382,32 +343,20 @@ export function PreviewWorkspace({
 
       <div className={`preview-workspace-body ${viewport}`}>
         <div className={`preview-full-frame ${viewport}`}>
-          {viewport === 'mobile' ? (
-            <>
-              <div className="preview-frame-caption">
-                <span>모바일 화면 기준 (390px)</span>
-                <span>{safeIndex >= 0 ? `대체 인사말 ${safeIndex + 1}` : '첫 메시지'}</span>
-              </div>
-              <iframe
-                title="모바일 첫 메시지 미리보기"
-                className="preview-mobile-iframe"
-                sandbox="allow-same-origin"
-                srcDoc={mobileSrcDoc}
-              />
-            </>
-          ) : (
-            <div className="risu-preview-canvas preview-prose">
-              {rendered.scopedCss && <style>{rendered.scopedCss}</style>}
-              <div
-                // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized via DOMPurify
-                dangerouslySetInnerHTML={{
-                  __html:
-                    rendered.html ||
-                    '<p style="color: var(--ink-muted)">표시할 본문이 없습니다.</p>',
-                }}
-              />
+          {viewport === 'mobile' && (
+            <div className="preview-frame-caption">
+              <span>모바일 화면 기준 (390px)</span>
+              <span>{safeIndex >= 0 ? `대체 인사말 ${safeIndex + 1}` : '첫 메시지'}</span>
             </div>
           )}
+          <iframe
+            title={
+              viewport === 'mobile' ? '모바일 첫 메시지 미리보기' : '데스크톱 첫 메시지 미리보기'
+            }
+            className="preview-iframe"
+            sandbox="allow-same-origin"
+            srcDoc={frameSrcDoc}
+          />
         </div>
       </div>
     </section>

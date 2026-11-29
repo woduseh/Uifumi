@@ -1,5 +1,6 @@
 use crate::{
     cbs::{analyze_cbs, Severity},
+    lua_analysis::analyze_lua_vars,
     workspace::{load_workspace, WorkspaceDocument},
     Result,
 };
@@ -37,14 +38,6 @@ pub struct DiagnosisReport {
     pub warning_count: usize,
     pub findings: Vec<DiagnosticFinding>,
     pub var_references: BTreeMap<String, Vec<VarLocation>>,
-}
-
-fn lua_var_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"\b(getState|setState|getChatVar|setChatVar)\s*\([^,)]*,\s*['"]([^'"]+)['"]"#)
-            .unwrap()
-    })
 }
 
 fn asset_ref_re() -> &'static Regex {
@@ -220,38 +213,42 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
         }
     }
 
-    for (idx, sec) in doc.lua_sections.iter().enumerate() {
-        let file = format!("scripts/lua/{:03}_{}.lua", idx + 1, sec.name);
+    for (idx, sec) in doc.lua_triggers.iter().enumerate() {
+        let file = if sec.file_path.is_empty() {
+            format!("scripts/lua/{}.lua", if sec.name.is_empty() { format!("script_{}", idx + 1) } else { sec.name.clone() })
+        } else {
+            sec.file_path.clone()
+        };
         if !sec.content.trim().is_empty() {
-            if let Err(errors) = full_moon::parse(&sec.content) {
-                for err in errors {
-                    findings.push(DiagnosticFinding {
-                        section: "lua".into(),
-                        code: "lua.syntax-error".into(),
-                        severity: Severity::Error,
-                        file: file.clone(),
-                        line: 1,
-                        column: 1,
-                        message: format!("Lua 문법 오류: {err}"),
-                    });
+            match analyze_lua_vars(&sec.content) {
+                Ok(hits) => {
+                    for hit in hits {
+                        if hit.access == "write" {
+                            defined_vars.insert(hit.effective_var.clone());
+                        }
+                        var_refs
+                            .entry(hit.effective_var)
+                            .or_default()
+                            .push(VarLocation {
+                                file: file.clone(),
+                                line: hit.line,
+                                scope: hit.scope.into(),
+                                access: hit.access.into(),
+                            });
+                    }
                 }
-            }
-            for (lno, line) in sec.content.lines().enumerate() {
-                for cap in lua_var_re().captures_iter(line) {
-                    let fn_name = &cap[1];
-                    let var_name = cap[2].to_string();
-                    let access = if fn_name.starts_with("set") {
-                        defined_vars.insert(var_name.clone());
-                        "write"
-                    } else {
-                        "read"
-                    };
-                    var_refs.entry(var_name).or_default().push(VarLocation {
-                        file: file.clone(),
-                        line: lno + 1,
-                        scope: "chat".into(),
-                        access: access.into(),
-                    });
+                Err(errors) => {
+                    for err in errors {
+                        findings.push(DiagnosticFinding {
+                            section: "lua".into(),
+                            code: "lua.syntax-error".into(),
+                            severity: Severity::Error,
+                            file: file.clone(),
+                            line: 1,
+                            column: 1,
+                            message: format!("Lua 문법 오류: {err}"),
+                        });
+                    }
                 }
             }
         }

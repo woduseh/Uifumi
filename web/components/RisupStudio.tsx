@@ -408,6 +408,35 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
               </div>
             </div>
 
+            {(active.inner_format !== undefined ||
+              ['description', 'persona', 'lorebook', 'memory', 'authornote'].includes(
+                active.type,
+              )) && (
+              <div
+                className="props-panel"
+                style={{ gridTemplateColumns: 'minmax(0, 1fr)', borderTop: 'none' }}
+              >
+                <div className="field-row">
+                  <label htmlFor="pr-inner-format">
+                    래핑 템플릿 (innerFormat · {'{{slot}}'} 위치에 슬롯 본문 삽입)
+                  </label>
+                  <textarea
+                    id="pr-inner-format"
+                    className="text-input mono"
+                    rows={3}
+                    style={{ height: 'auto', padding: '8px 10px', resize: 'vertical' }}
+                    value={active.inner_format ?? ''}
+                    onChange={(e) =>
+                      updateActive({
+                        inner_format: e.target.value === '' ? undefined : e.target.value,
+                      })
+                    }
+                    placeholder="예: <character_info>\n{{slot}}\n</character_info>"
+                  />
+                </div>
+              </div>
+            )}
+
             <CodeEditor
               docKey={`${doc.workspace_dir}:prompt:${active.id}:${selectedIdx}`}
               value={active.text}

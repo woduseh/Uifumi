@@ -26,25 +26,17 @@ function extractStyles(source: string): { stripped: string; css: string } {
   return { stripped, css };
 }
 
-function scopePreviewCss(rawCss: string): string {
-  if (!rawCss.trim()) return '';
-  return rawCss.replace(
-    /(^|[},;\s])(?:html|body|:root)(?=[\s,{:.#\[>~+])/gi,
-    '$1.risu-preview-canvas',
-  );
-}
-
 export function renderPreviewHtml(
   text: string,
   backgroundHtml: string,
   workspaceDir: string,
   assets: AssetEntry[],
-): { html: string; scopedCss: string } {
+): { html: string; rawCss: string } {
   const lookup = resolveAssetLookup(workspaceDir, assets);
 
   const bgExtracted = extractStyles(backgroundHtml);
   const textExtracted = extractStyles(text);
-  const scopedCss = scopePreviewCss(`${bgExtracted.css}\n${textExtracted.css}`);
+  const rawCss = `${bgExtracted.css}\n${textExtracted.css}`.trim();
 
   const replacedAssets = textExtracted.stripped.replace(
     /\{\{(?:raw|image|img)::([^}]+)\}\}/gi,
@@ -103,5 +95,60 @@ export function renderPreviewHtml(
     ],
   });
 
-  return { html: sanitized, scopedCss };
+  return { html: sanitized, rawCss };
+}
+
+export function buildPreviewSrcDoc(
+  html: string,
+  rawCss: string,
+  theme: 'light' | 'dark',
+  layout: 'desktop' | 'mobile' | 'dock',
+): string {
+  const isDark = theme === 'dark';
+  const bg = isDark ? '#20232d' : '#faf8f4';
+  const fg = isDark ? '#ebe7df' : '#1e222d';
+  const muted = isDark ? '#aaa6a0' : '#585960';
+  const padding =
+    layout === 'desktop'
+      ? '28px 36px 56px'
+      : layout === 'mobile'
+        ? '18px 16px 28px'
+        : '16px 16px 28px';
+  const safeCss = rawCss.replace(/<\/style/gi, '<\\/style');
+  const body = html || `<p style="color:${muted}">표시할 본문이 없습니다.</p>`;
+  return `<!doctype html>
+<html lang="ko" data-theme="${theme}">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: ${bg};
+  color: ${fg};
+  font-family: "Pretendard Variable", "Pretendard", "SUIT Variable", "Segoe UI Variable Text", "Malgun Gothic", system-ui, sans-serif;
+  font-size: 15px;
+  line-height: 1.7;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  -webkit-font-smoothing: antialiased;
+}
+.risu-preview-canvas {
+  width: 100%;
+  padding: ${padding};
+}
+.risu-preview-canvas img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+}
+${safeCss}
+</style>
+</head>
+<body>
+<div class="risu-preview-canvas">${body}</div>
+</body>
+</html>`;
 }

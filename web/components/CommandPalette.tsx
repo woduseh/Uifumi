@@ -66,12 +66,13 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
         file: p.file_path,
       });
     });
-    doc.lua_sections.forEach((s, idx) => {
+    doc.lua_triggers.forEach((s, idx) => {
       list.push({
-        id: `lua-${idx}`,
-        title: s.name,
-        subtitle: 'Lua 섹션',
+        id: `lua-${s.id || idx}`,
+        title: s.name || '(이름 없는 Lua)',
+        subtitle: `Lua · ${s.event}${s.low_level_access ? ' · LLA' : ''}`,
         section: 'scripts',
+        file: s.file_path,
       });
     });
     doc.regex_scripts.forEach((r, idx) => {

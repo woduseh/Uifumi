@@ -20,6 +20,8 @@ rmpv.workspace = true
 aes-gcm.workspace = true
 image.workspace = true
 full_moon.workspace = true
+ureq.workspace = true
+mlua.workspace = true
 
 [dev-dependencies]
 tiny_http.workspace = true

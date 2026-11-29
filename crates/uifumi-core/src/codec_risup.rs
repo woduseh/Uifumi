@@ -50,7 +50,7 @@ fn decompress_auto(data: &[u8]) -> Result<(Vec<u8>, RisupCompressionMode)> {
     }
     if data.len() >= 2
         && data[0] == 0x78
-        && ((data[0] as u16) * 256 + (data[1] as u16)) % 31 == 0
+        && ((data[0] as u16) * 256 + (data[1] as u16)).is_multiple_of(31)
     {
         let mut out = Vec::new();
         ZlibDecoder::new(data).read_to_end(&mut out)?;
@@ -163,6 +163,18 @@ fn json_to_mp(v: &JsonValue) -> Result<MpValue> {
                         .decode(b64)
                         .map_err(|e| UifumiError::Format(format!("Base64 디코드 실패: {e}")))?;
                     return Ok(MpValue::Binary(bytes));
+                }
+            }
+            if map.len() == 2 {
+                if let (Some(tag_val), Some(JsonValue::String(b64))) =
+                    (map.get("__uifumi_ext_tag__"), map.get(BINARY_MARKER_KEY))
+                {
+                    if let Some(tag) = tag_val.as_i64() {
+                        let bytes = B64
+                            .decode(b64)
+                            .map_err(|e| UifumiError::Format(format!("Base64 디코드 실패: {e}")))?;
+                        return Ok(MpValue::Ext(tag as i8, bytes));
+                    }
                 }
             }
             let mut entries = Vec::with_capacity(map.len());
@@ -346,5 +358,15 @@ mod tests {
             assert_eq!(decoded.preset["name"], "페메 테스트 프리셋");
             assert!(decoded.preset.get("openAIKey").is_none());
         }
+    }
+
+    #[test]
+    fn risup_ext_and_binary_roundtrip() {
+        let ext_val = MpValue::Ext(42, vec![1, 2, 3, 4]);
+        let bin_val = MpValue::Binary(vec![9, 8, 7]);
+        let ext_json = mp_to_json(ext_val.clone());
+        let bin_json = mp_to_json(bin_val.clone());
+        assert_eq!(json_to_mp(&ext_json).unwrap(), ext_val);
+        assert_eq!(json_to_mp(&bin_json).unwrap(), bin_val);
     }
 }

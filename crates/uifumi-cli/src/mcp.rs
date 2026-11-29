@@ -11,6 +11,8 @@ use uifumi_core::{
     },
     danbooru::{search_tags, validate_tags},
     diagnose::diagnose_workspace,
+    doctor::{verify_archive_roundtrip, verify_workspace_roundtrip},
+    refactor::rename_workspace_variable,
     simulate::{simulate_workspace, SimulateRequest},
     workspace::{pack_from_dir, unpack_to_dir},
 };
@@ -19,7 +21,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "risu_unpack",
-            "description": ".charx / .risum / .risup / PNG·JSON 캐릭터 카드를 평문 공방 폴더로 무손실 해체합니다.",
+            "description": ".charx / .risum / .risup / PNG·JSON 캐릭터 카드를 평문 공방 폴더로 무손실 해체하고 왕복 무결성을 검증합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -43,18 +45,22 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "risu_diagnose",
-            "description": "공방 폴더 전체의 CBS 문법, Lua AST 문법, 정규식, 누락 에셋 참조, 미정의 변수를 정적 진단합니다.",
+            "description": "공방 정적 진단(CBS·Lua AST·정규식·에셋·변수), 무손실 왕복 점검(roundtrip), 또는 변수명 전역 일괄 변경(rename_variable)을 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspace_dir": { "type": "string", "description": "공방 폴더 절대 경로" }
+                    "workspace_dir": { "type": "string", "description": "공방 폴더 절대 경로" },
+                    "action": { "type": "string", "enum": ["diagnose", "roundtrip", "rename_variable"] },
+                    "archive_path": { "type": "string", "description": "roundtrip 검증할 아카이브 절대 경로 (생략 시 workspace_dir 검증)" },
+                    "old_name": { "type": "string", "description": "rename_variable 기존 변수명" },
+                    "new_name": { "type": "string", "description": "rename_variable 새 변수명" }
                 },
                 "required": ["workspace_dir"]
             }
         },
         {
             "name": "risu_simulate",
-            "description": "메시지·변수 입력에 따른 로어북 활성화, CBS 치환, 정규식 변환 결과와 추정 토큰 수를 시뮬레이션합니다.",
+            "description": "샌드박스 Lua 트리거, 로어북 활성화, 1·2차 CBS 치환, 정규식 변환 결과와 추정 토큰 수를 시뮬레이션합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -63,14 +69,16 @@ fn tool_definitions() -> Value {
                     "mode": { "type": "string", "description": "정규식 모드 (editdisplay | editoutput | editinput | editprocess)" },
                     "variables": { "type": "object", "description": "변수 오버라이드 맵" },
                     "toggles": { "type": "object", "description": "토글 오버라이드 맵" },
-                    "input_text": { "type": "string", "description": "변환 대상 원문 (생략 시 첫 메시지)" }
+                    "input_text": { "type": "string", "description": "변환 대상 원문 (생략 시 첫 메시지)" },
+                    "run_lua": { "type": "boolean", "description": "샌드박스 Lua 트리거 실행 여부 (기본 true)" },
+                    "lua_event": { "type": "string", "description": "Lua 실행 이벤트 오버라이드 (start | input | output | display)" }
                 },
                 "required": ["workspace_dir"]
             }
         },
         {
             "name": "risu_assets",
-            "description": "공방 에셋 목록 조회, 이미지 입고, 이름 변경, 삭제, 일괄 WebP 최적화, 출력식 마법사 분석 및 적용을 수행합니다.",
+            "description": "공방 에셋 목록 조회, 이미지 입고, 이름 변경(본문 참조 자동 갱신), 삭제, 일괄 WebP 최적화(아이콘 보호 및 참조 갱신), 출력식 마법사 분석 및 적용을 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -115,8 +123,17 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         "risu_unpack" => {
             let src = Path::new(str_arg("source_path")?);
             let dst = Path::new(str_arg("target_dir")?);
-            let out = unpack_to_dir(src, dst).map_err(|e| e.to_string())?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let summary = unpack_to_dir(src, dst).map_err(|e| e.to_string())?;
+            let roundtrip = verify_archive_roundtrip(src).ok();
+            let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
+            if let (Some(obj), Some(rt)) = (val.as_object_mut(), roundtrip) {
+                obj.insert("roundtrip_ok".into(), Value::Bool(rt.ok));
+                obj.insert(
+                    "roundtrip_drifts".into(),
+                    serde_json::to_value(&rt.drifts).unwrap_or_else(|_| json!([])),
+                );
+            }
+            Ok(val)
         }
         "risu_pack" => {
             let ws = Path::new(str_arg("workspace_dir")?);
@@ -125,9 +142,39 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
         "risu_diagnose" => {
-            let ws = Path::new(str_arg("workspace_dir")?);
-            let out = diagnose_workspace(ws).map_err(|e| e.to_string())?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("diagnose");
+            match action {
+                "diagnose" => {
+                    let ws = Path::new(str_arg("workspace_dir")?);
+                    let out = diagnose_workspace(ws).map_err(|e| e.to_string())?;
+                    serde_json::to_value(out).map_err(|e| e.to_string())
+                }
+                "roundtrip" => {
+                    let report = if let Some(ap) = args
+                        .get("archive_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        verify_archive_roundtrip(Path::new(ap)).map_err(|e| e.to_string())?
+                    } else {
+                        let ws = Path::new(str_arg("workspace_dir")?);
+                        verify_workspace_roundtrip(ws).map_err(|e| e.to_string())?
+                    };
+                    serde_json::to_value(report).map_err(|e| e.to_string())
+                }
+                "rename_variable" => {
+                    let ws = Path::new(str_arg("workspace_dir")?);
+                    let old_name = str_arg("old_name")?;
+                    let new_name = str_arg("new_name")?;
+                    let report = rename_workspace_variable(ws, old_name, new_name)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(report).map_err(|e| e.to_string())
+                }
+                other => Err(format!("지원하지 않는 진단 액션입니다: {other}")),
+            }
         }
         "risu_simulate" => {
             let ws = Path::new(str_arg("workspace_dir")?);
@@ -173,6 +220,14 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 toggles,
                 input_text: args
                     .get("input_text")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                run_lua: args
+                    .get("run_lua")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                lua_event: args
+                    .get("lua_event")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
             };
@@ -230,9 +285,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 "rename" => {
                     let rel = str_arg("rel_path")?;
                     let new_name = str_arg("new_name")?;
-                    let next_path =
+                    let report =
                         rename_workspace_asset(ws, rel, new_name).map_err(|e| e.to_string())?;
-                    Ok(json!({ "renamed": true, "path": next_path }))
+                    serde_json::to_value(report).map_err(|e| e.to_string())
                 }
                 "delete" => {
                     let rel = str_arg("rel_path")?;

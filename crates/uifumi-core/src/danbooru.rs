@@ -65,7 +65,7 @@ fn index() -> &'static TagIndex {
                 count,
             });
         }
-        list.sort_by(|a, b| b.count.cmp(&a.count));
+        list.sort_by_key(|a| std::cmp::Reverse(a.count));
         by_name.clear();
         for (idx, tag) in list.iter().enumerate() {
             by_name.insert(tag.name.to_ascii_lowercase(), idx);

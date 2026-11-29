@@ -1,6 +1,7 @@
 export type ArtifactKind = 'charx' | 'risum' | 'risup';
 
 export interface WorkspaceManifest {
+  format_version?: number;
   kind?: ArtifactKind;
   name: string;
   version?: string;
@@ -16,7 +17,7 @@ export interface WorkspaceManifest {
   frequency_penalty?: number;
   presence_penalty?: number;
   ai_model?: string;
-  formatting_order?: string[];
+  formatting_order?: unknown[];
 }
 
 export interface LorebookItem {
@@ -34,10 +35,15 @@ export interface LorebookItem {
   position: string;
   depth: number;
   probability: number;
+  enabled?: boolean;
+  selective_logic?: number;
+  use_probability?: boolean;
   content: string;
+  extra?: Record<string, unknown>;
 }
 
 export interface RegexItem {
+  id: string;
   file_path: string;
   comment: string;
   type: string;
@@ -45,16 +51,25 @@ export interface RegexItem {
   able_flag: boolean;
   in: string;
   out: string;
+  extra?: Record<string, unknown>;
 }
 
 export interface GreetingItem {
+  id: string;
   file_path: string;
   title: string;
   content: string;
 }
 
-export interface CodeSection {
+export interface LuaTriggerItem {
+  id: string;
+  file_path: string;
   name: string;
+  event: string;
+  trigger_id: string;
+  low_level_access: boolean;
+  conditions?: unknown[];
+  extra?: Record<string, unknown>;
   content: string;
 }
 
@@ -96,7 +111,7 @@ export interface WorkspaceDocument {
   background_html: string;
   greetings: GreetingItem[];
   lorebook: LorebookItem[];
-  lua_sections: CodeSection[];
+  lua_triggers: LuaTriggerItem[];
   regex_scripts: RegexItem[];
   trigger_scripts: unknown[];
   prompts: PromptBlockItem[];
@@ -128,6 +143,30 @@ export interface DiagnosisReport {
   var_references: Record<string, VarLocation[]>;
 }
 
+export interface RoundtripDrift {
+  pointer: string;
+  expected: string;
+  actual: string;
+}
+
+export interface RoundtripReport {
+  ok: boolean;
+  kind: ArtifactKind;
+  source_label: string;
+  asset_count: number;
+  drifts: RoundtripDrift[];
+  asset_mismatches: string[];
+}
+
+export interface TriggerTrace {
+  name: string;
+  trigger_id: string;
+  event: string;
+  kind: string;
+  matched: boolean;
+  reason: string;
+}
+
 export interface SimulateResult {
   active_lore: Array<{
     comment: string;
@@ -137,9 +176,13 @@ export interface SimulateResult {
     estimated_tokens: number;
   }>;
   before_text: string;
+  after_lua: string;
   after_cbs: string;
   after_regex: string;
   applied_regex: string[];
+  lua_logs: string[];
+  lua_error?: string;
+  trigger_traces?: TriggerTrace[];
   resolved_variables: Record<string, string>;
   estimated_tokens: number;
 }
@@ -155,6 +198,21 @@ export interface AssetWizardAnalysis {
     values: string[];
   }>;
   generated_block: string;
+}
+
+export interface AssetRenameReport {
+  path: string;
+  updated_files: string[];
+  occurrences: number;
+  document?: WorkspaceDocument;
+}
+
+export interface VarRenameReport {
+  old_name: string;
+  new_name: string;
+  updated_files: string[];
+  occurrences: number;
+  document?: WorkspaceDocument;
 }
 
 export interface PackReport {
@@ -194,7 +252,36 @@ export interface UimoriPushResult {
   title: string;
   target_id: string;
   created: boolean;
+  synced_in_place: boolean;
+  revision?: number | null;
   chat_id?: string | null;
+  byte_size: number;
+}
+
+export interface UimoriLinkState {
+  base_url: string;
+  resource_kind: string;
+  target_id: string;
+  title: string;
+  last_revision?: number | null;
+  asset_hashes: Record<string, string>;
+}
+
+export interface UimoriLibraryItem {
+  resource_kind: 'content' | 'prompt-preset';
+  artifact_kind: ArtifactKind;
+  id: string;
+  revision: number;
+  title: string;
+  subtitle: string;
+}
+
+export interface UimoriPullResult {
+  workspace_dir: string;
+  artifact_kind: ArtifactKind;
+  title: string;
+  target_id: string;
+  revision?: number | null;
   byte_size: number;
 }
 
@@ -202,6 +289,7 @@ export interface AssetImportReport {
   imported: string[];
   converted_webp: number;
   saved_bytes: number;
+  document?: WorkspaceDocument;
 }
 
 export interface DiffFileEntry {

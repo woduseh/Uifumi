@@ -30,3 +30,5 @@ full_moon = { version = "2.0", features = ["lua54", "lua52"] }
 clap = { version = "4.5", features = ["derive"] }
 tiny_http = "0.12"
 notify = "7.0"
+ureq = { version = "3.5", default-features = false, features = ["native-tls", "gzip"] }
+mlua = { version = "0.12", features = ["lua54", "vendored", "serde"] }

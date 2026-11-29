@@ -1,4 +1,5 @@
 use crate::{
+    refactor::{rewrite_asset_refs_in_workspace, AssetRefReplacement, AssetRenameReport},
     workspace::{
         load_workspace, read_raw_sidecar, sanitize_slug, save_workspace, scan_assets,
         write_raw_sidecar, AssetEntry, LorebookItem, RisumAssetRecord,
@@ -22,6 +23,8 @@ pub struct WebpOptimizeReport {
     pub converted: usize,
     pub saved_bytes: u64,
     pub details: Vec<String>,
+    #[serde(default)]
+    pub updated_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,8 +56,10 @@ pub fn optimize_assets_webp(workspace_dir: &Path) -> Result<WebpOptimizeReport> 
     let mut details = Vec::new();
     let mut path_renames: HashMap<String, String> = HashMap::new();
 
+    let mut ref_replacements: Vec<AssetRefReplacement> = Vec::new();
+
     for asset in &assets {
-        if !matches!(asset.ext.as_str(), "png" | "jpg" | "jpeg" | "bmp") {
+        if asset.is_icon || !matches!(asset.ext.as_str(), "png" | "jpg" | "jpeg" | "bmp") {
             continue;
         }
         let full_path = workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -85,6 +90,14 @@ pub fn optimize_assets_webp(workspace_dir: &Path) -> Result<WebpOptimizeReport> 
             saved_bytes += diff;
             converted += 1;
             details.push(format!("{} -> {} (-{} bytes)", asset.path, new_rel, diff));
+            ref_replacements.push(AssetRefReplacement {
+                old_stem: asset.name.clone(),
+                new_stem: asset.name.clone(),
+                old_filename: format!("{}.{}", asset.name, asset.ext),
+                new_filename: format!("{}.webp", asset.name),
+                old_rel: asset.path.clone(),
+                new_rel: new_rel.clone(),
+            });
             path_renames.insert(asset.path.clone(), new_rel);
         }
     }
@@ -99,11 +112,18 @@ pub fn optimize_assets_webp(workspace_dir: &Path) -> Result<WebpOptimizeReport> 
         write_raw_sidecar(workspace_dir, &raw)?;
     }
 
+    let (updated_files, _) = if !ref_replacements.is_empty() {
+        rewrite_asset_refs_in_workspace(workspace_dir, &ref_replacements)?
+    } else {
+        (Vec::new(), 0)
+    };
+
     Ok(WebpOptimizeReport {
         scanned: assets.len(),
         converted,
         saved_bytes,
         details,
+        updated_files,
     })
 }
 
@@ -468,7 +488,7 @@ pub fn rename_workspace_asset(
     workspace_dir: &Path,
     rel_path: &str,
     new_stem: &str,
-) -> Result<String> {
+) -> Result<AssetRenameReport> {
     if rel_path.contains("..") || !rel_path.starts_with("assets/") {
         return Err(UifumiError::Format("잘못된 에셋 경로입니다.".into()));
     }
@@ -482,6 +502,11 @@ pub fn rename_workspace_asset(
             "에셋 파일을 찾을 수 없습니다: {rel_path}"
         )));
     }
+    let old_stem = old_full
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
     let ext = old_full
         .extension()
         .and_then(|s| s.to_str())
@@ -518,7 +543,28 @@ pub fn rename_workspace_asset(
     if updated {
         write_raw_sidecar(workspace_dir, &raw)?;
     }
-    Ok(new_rel)
+
+    let (updated_files, occurrences) = if old_stem != clean || rel_path != new_rel {
+        rewrite_asset_refs_in_workspace(
+            workspace_dir,
+            &[AssetRefReplacement {
+                old_stem: old_stem.clone(),
+                new_stem: clean.clone(),
+                old_filename: format!("{old_stem}.{ext}"),
+                new_filename: format!("{clean}.{ext}"),
+                old_rel: rel_path.to_string(),
+                new_rel: new_rel.clone(),
+            }],
+        )?
+    } else {
+        (Vec::new(), 0)
+    };
+
+    Ok(AssetRenameReport {
+        path: new_rel,
+        updated_files,
+        occurrences,
+    })
 }
 
 pub fn delete_workspace_asset(workspace_dir: &Path, rel_path: &str) -> Result<()> {
