@@ -92,7 +92,7 @@ export function App() {
     () => localStorage.getItem(ONBOARDED_KEY) !== '1',
   );
   const [appInfo, setAppInfo] = useState<{ version: string; cli_path: string; home_dir: string }>({
-    version: '0.1.1',
+    version: '0.2.0',
     cli_path: '',
     home_dir: '',
   });
