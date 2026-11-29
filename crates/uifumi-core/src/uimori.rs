@@ -12,7 +12,10 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
-use ureq::Agent;
+use ureq::{
+    tls::{RootCerts, TlsConfig, TlsProvider},
+    Agent,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,7 +176,12 @@ impl UimoriClient {
     fn new(base_url: &str) -> Result<Self> {
         let base = base_url.trim().trim_end_matches('/').to_string();
         let origin = extract_origin(&base)?;
+        let tls_config = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
         let config = Agent::config_builder()
+            .tls_config(tls_config)
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(120)))
@@ -1113,5 +1121,29 @@ mod tests {
         let link = get_uimori_link(dst_dir).expect("uimori link must be recorded");
         assert_eq!(link.target_id, "bot_9");
         assert_eq!(link.last_revision, Some(3));
+    }
+
+    #[test]
+    fn https_request_uses_native_tls_without_panicking() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+
+        let err = list_uimori_library(&format!("https://{addr}"), None).unwrap_err();
+        handle.join().unwrap();
+
+        match err {
+            UifumiError::Format(msg) => {
+                assert!(
+                    msg.contains("Uimori 서버에 연결하지 못했습니다"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected Format error, got: {other:?}"),
+        }
     }
 }
