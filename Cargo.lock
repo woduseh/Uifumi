@@ -4853,10 +4853,12 @@ version = "0.1.1"
 dependencies = [
  "notify",
  "rfd",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "uifumi-core",
+ "uuid",
 ]
 
 [[package]]
@@ -4864,6 +4866,7 @@ name = "uifumi-cli"
 version = "0.1.1"
 dependencies = [
  "clap",
+ "notify",
  "serde_json",
  "tiny_http",
  "uifumi-core",

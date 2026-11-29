@@ -12,6 +12,7 @@ import type {
   RoundtripReport,
   SimulateRequest,
   SimulateResult,
+  UimoriDeepLink,
   UimoriLibraryItem,
   UimoriLinkState,
   UimoriPullRequest,
@@ -119,6 +120,20 @@ export function pullFromUimori(request: UimoriPullRequest, targetDir: string) {
 
 export function getUimoriLink(workspaceDir: string) {
   return callBackend<UimoriLinkState | null>('get_uimori_link', { workspaceDir });
+}
+
+export function findLinkedWorkspace(
+  searchRoots: string[],
+  baseUrl: string,
+  resourceKind: string,
+  targetId: string,
+) {
+  return callBackend<string | null>('find_linked_workspace', {
+    searchRoots,
+    baseUrl,
+    resourceKind,
+    targetId,
+  });
 }
 
 export function doctorTarget(targetPath: string) {
@@ -328,5 +343,25 @@ export async function subscribeExternalChanges(
       if (ev.payload?.workspaceDir) onChange(ev.payload.workspaceDir, ev.payload.changedPaths);
     },
   );
+  return unlisten;
+}
+
+export async function consumePendingDeepLink(): Promise<UimoriDeepLink | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<UimoriDeepLink | null>('consume_pending_deep_link');
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeDeepLink(
+  onLink: (link: UimoriDeepLink) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlisten = await listen<UimoriDeepLink>('uifumi://deep-link', (ev) => {
+    if (ev.payload?.base_url && ev.payload?.target_id) onLink(ev.payload);
+  });
   return unlisten;
 }

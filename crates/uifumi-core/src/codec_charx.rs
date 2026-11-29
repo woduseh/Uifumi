@@ -684,8 +684,11 @@ pub fn build_charx_bytes(archive: &CharxArchive) -> Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
-fn resolve_local_asset_path(uri: &str) -> Option<String> {
-    if let Some(rest) = uri.strip_prefix("embeded://") {
+pub(crate) fn resolve_local_asset_path(uri: &str) -> Option<String> {
+    if let Some(rest) = uri
+        .strip_prefix("embeded://")
+        .or_else(|| uri.strip_prefix("embedded://"))
+    {
         return Some(normalize_zip_path(rest));
     }
     if uri.starts_with("assets/") {
@@ -694,7 +697,7 @@ fn resolve_local_asset_path(uri: &str) -> Option<String> {
     None
 }
 
-fn reconcile_card_assets(card: &mut Value, assets: &[CharxAsset]) {
+pub(crate) fn reconcile_card_assets(card: &mut Value, assets: &[CharxAsset]) {
     let actual_paths: HashSet<String> = assets.iter().map(|a| normalize_zip_path(&a.path)).collect();
 
     let Some(data) = card.get_mut("data").and_then(|v| v.as_object_mut()) else {

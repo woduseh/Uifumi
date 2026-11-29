@@ -9,10 +9,13 @@ import { UimoriModal } from './components/UimoriModal';
 import { useUimoriSync } from './hooks/useUimoriSync';
 import { useWorkspaceSession } from './hooks/useWorkspaceSession';
 import {
+  consumePendingDeepLink,
+  findLinkedWorkspace,
   getAppInfo,
   importAssetFiles,
   inspectDroppedPath,
   openInOs,
+  subscribeDeepLink,
   subscribeDragDrop,
 } from './lib/api';
 import type {
@@ -21,6 +24,7 @@ import type {
   PreviewMode,
   StudioSection,
   ThemeMode,
+  UimoriDeepLink,
 } from './lib/types';
 
 const CodeEditor = lazy(() =>
@@ -97,6 +101,7 @@ export function App() {
     sourcePath: string;
     targetDir: string;
   } | null>(null);
+  const [prefillPull, setPrefillPull] = useState<UimoriDeepLink | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
@@ -204,6 +209,40 @@ export function App() {
 
   const pushUimoriRef = useRef(uimori.runPushToUimori);
   pushUimoriRef.current = uimori.runPushToUimori;
+  const recentRef = useRef(recent);
+  recentRef.current = recent;
+  const homeDirRef = useRef(appInfo.home_dir);
+  homeDirRef.current = appInfo.home_dir;
+
+  const handleDeepLink = useCallback(
+    async (link: UimoriDeepLink) => {
+      const roots = recentRef.current.map((r) => r.workspace_dir);
+      const home = homeDirRef.current;
+      if (home) {
+        const sep = home.includes('/') && !home.includes('\\') ? '/' : '\\';
+        roots.push(`${home.replace(/[\\/]+$/, '')}${sep}uifumi-workspaces`);
+      }
+      try {
+        const linkedDir = await findLinkedWorkspace(
+          roots,
+          link.base_url,
+          link.resource_kind,
+          link.target_id,
+        );
+        if (linkedDir) {
+          await openWorkspaceDir(linkedDir);
+          showToast(`연결된 로컬 공방을 열었습니다: ${link.title || link.target_id}`);
+          return;
+        }
+      } catch {
+        // fall back to pull form prefill
+      }
+      await closeWorkspace();
+      setPrefillPull(link);
+      showToast(`Uimori 항목 '${link.title || link.target_id}'을(를) 가져올 준비가 되었습니다.`);
+    },
+    [closeWorkspace, openWorkspaceDir, showToast],
+  );
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -212,9 +251,26 @@ export function App() {
 
   useEffect(() => {
     void getAppInfo()
-      .then(setAppInfo)
+      .then((info) => {
+        homeDirRef.current = info.home_dir;
+        setAppInfo(info);
+        return consumePendingDeepLink();
+      })
+      .then((pending) => {
+        if (pending) void handleDeepLink(pending);
+      })
       .catch(() => {});
-  }, []);
+  }, [handleDeepLink]);
+
+  useEffect(() => {
+    let cleanup = () => {};
+    void subscribeDeepLink((link) => {
+      void handleDeepLink(link);
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => cleanup();
+  }, [handleDeepLink]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -444,6 +500,7 @@ export function App() {
             uimoriConfig={uimori.uimoriConfig}
             showFirstRunBanner={showFirstRunBanner}
             prefillUnpack={prefillUnpack}
+            prefillPull={prefillPull}
             busy={busy}
             onOpenFolder={(dir) => void openWorkspaceDir(dir)}
             onUnpackArchive={(s, t) => void handleUnpack(s, t)}

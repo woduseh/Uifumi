@@ -71,10 +71,11 @@ my-bot/
 # Rename a variable across variables.txt, CBS, and Lua
 .\target\release\uifumi.exe rename-var .\my-bot hp health
 
-# List, pull, and push (in-place sync or import) with a local or remote HTTPS Uimori server
+# List, pull, and push (in-place incremental sync including changed images, or --watch live sync)
 .\target\release\uifumi.exe list-uimori --url http://127.0.0.1:4310
 .\target\release\uifumi.exe pull-uimori .\my-bot --id <target_id> --kind content --url https://your-uimori.example
 .\target\release\uifumi.exe push-uimori .\my-bot
+.\target\release\uifumi.exe push-uimori .\my-bot --watch
 
 # Pack a workspace back into its archive format
 .\target\release\uifumi.exe pack .\my-bot .\character-out.charx

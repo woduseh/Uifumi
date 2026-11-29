@@ -33,6 +33,7 @@ export type {
   SimulateResult,
   TagValidation,
   TriggerTrace,
+  UimoriDeepLink,
   UimoriLibraryItem,
   UimoriLinkState,
   UimoriPullRequest,

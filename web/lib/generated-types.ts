@@ -227,6 +227,13 @@ export interface TriggerTrace {
   reason: string;
 }
 
+export interface UimoriDeepLink {
+  base_url: string;
+  resource_kind: string;
+  target_id: string;
+  title?: string | null;
+}
+
 export interface UimoriLibraryItem {
   resource_kind: string;
   artifact_kind: ArtifactKind;

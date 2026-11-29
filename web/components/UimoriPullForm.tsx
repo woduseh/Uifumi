@@ -160,28 +160,45 @@ export function UimoriPullForm({
               </button>
             ))}
           </div>
-
-          <div className="field-row">
-            <label htmlFor="pull-target-dir">해체할 로컬 공방 폴더 경로</label>
-            <div className="field-inline">
-              <input
-                id="pull-target-dir"
-                className="text-input mono"
-                value={pullDir}
-                onChange={(e) => onChangePullDir(e.target.value)}
-                placeholder="예: D:\Projects\pulled-bot"
-              />
-              {nativeDialog && (
-                <button type="button" className="btn-subtle" onClick={onBrowseDir}>
-                  찾아보기
-                </button>
-              )}
-            </div>
-          </div>
         </>
       )}
 
-      {!libLoading && !libError && libItems.length === 0 && (
+      {libItems.length === 0 && selectedItem && (
+        <div className="diag-item" style={{ cursor: 'default' }}>
+          <div className="diag-head">
+            <span style={{ fontWeight: 600 }}>{selectedItem.title}</span>
+            <span className="diag-file">
+              {selectedItem.resource_kind} · {selectedItem.id}
+            </span>
+          </div>
+          <span style={{ fontSize: 'var(--text-sm)', color: 'var(--ink-muted)' }}>
+            Uimori에서 전달된 대상입니다. 원격 서버라면 접속 토큰을 입력한 뒤 바로 가져올 수
+            있습니다.
+          </span>
+        </div>
+      )}
+
+      {(libItems.length > 0 || selectedItem !== null) && (
+        <div className="field-row">
+          <label htmlFor="pull-target-dir">해체할 로컬 공방 폴더 경로</label>
+          <div className="field-inline">
+            <input
+              id="pull-target-dir"
+              className="text-input mono"
+              value={pullDir}
+              onChange={(e) => onChangePullDir(e.target.value)}
+              placeholder="예: D:\Projects\pulled-bot"
+            />
+            {nativeDialog && (
+              <button type="button" className="btn-subtle" onClick={onBrowseDir}>
+                찾아보기
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!libLoading && !libError && libItems.length === 0 && !selectedItem && (
         <p style={{ margin: 0, color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
           [서재 불러오기]를 누르면 실행 중인 Uimori의 봇·모듈·프리셋을 가져와 Live Link가 연결된
           공방으로 바로 열 수 있습니다.

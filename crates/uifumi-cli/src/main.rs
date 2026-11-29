@@ -2,8 +2,16 @@ mod mcp;
 mod serve;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::PathBuf, process::ExitCode};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
+};
 use uifumi_core::{
     diagnose::diagnose_workspace,
     diff::{diff_targets, format_diff_report_text},
@@ -205,6 +213,9 @@ enum Commands {
         /// 푸시 후 테스트 채팅방 자동 생성 생략
         #[arg(long)]
         no_chat: bool,
+        /// 폴더 변경을 감시하며 저장할 때마다 자동으로 증분 푸시
+        #[arg(long)]
+        watch: bool,
     },
     /// Uimori 서재의 콘텐츠 및 프리셋 목록을 조회합니다.
     ListUimori {
@@ -293,6 +304,87 @@ fn collect_doctor_targets(raw_targets: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn is_watch_ignored_path(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    norm.is_empty()
+        || norm == ".uifumi"
+        || norm.starts_with(".uifumi/")
+        || norm.contains("/.uifumi/")
+        || norm == ".git"
+        || norm.starts_with(".git/")
+        || norm.contains("/.git/")
+        || norm.ends_with(".tmp")
+}
+
+fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<(), String> {
+    let initial = push_to_uimori(workspace_dir, req).map_err(|e| e.to_string())?;
+    if let Ok(line) = serde_json::to_string(&initial) {
+        println!("{line}");
+    }
+
+    let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let (tx, rx) = mpsc::channel::<()>();
+    let root_cb = root.clone();
+    let mut watcher = RecommendedWatcher::new(
+        move |res: notify::Result<notify::Event>| {
+            let Ok(event) = res else { return };
+            if matches!(
+                event.kind,
+                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+            ) && event
+                .paths
+                .iter()
+                .any(|p| !is_watch_ignored_path(&root_cb, p))
+            {
+                let _ = tx.send(());
+            }
+        },
+        notify::Config::default(),
+    )
+    .map_err(|e| format!("폴더 감시 시작 실패: {e}"))?;
+
+    watcher
+        .watch(&root, RecursiveMode::Recursive)
+        .map_err(|e| format!("폴더 감시 등록 실패: {e}"))?;
+
+    eprintln!(
+        "실시간 감시 시작: {} -> {} (종료하려면 Ctrl+C)",
+        workspace_dir.display(),
+        req.base_url
+    );
+
+    let follow_req = UimoriPushRequest {
+        base_url: req.base_url.clone(),
+        access_token: req.access_token.clone(),
+        create_chat: false,
+    };
+
+    loop {
+        if rx.recv().is_err() {
+            break;
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(()) => continue,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+        match push_to_uimori(workspace_dir, &follow_req) {
+            Ok(out) => {
+                if let Ok(line) = serde_json::to_string(&out) {
+                    println!("{line}");
+                }
+            }
+            Err(err) => {
+                eprintln!("[경고] 동기화 실패 (감시 유지): {err}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -470,20 +562,23 @@ fn main() -> ExitCode {
             url,
             token_env,
             no_chat,
+            watch,
         } => {
             let token = std::env::var(&token_env)
                 .ok()
                 .filter(|s| !s.trim().is_empty());
-            push_to_uimori(
-                &workspace_dir,
-                &UimoriPushRequest {
-                    base_url: url,
-                    access_token: token,
-                    create_chat: !no_chat,
-                },
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|out| print_json!(&out))
+            let req = UimoriPushRequest {
+                base_url: url,
+                access_token: token,
+                create_chat: !no_chat,
+            };
+            if watch {
+                run_watch_push_uimori(&workspace_dir, &req)
+            } else {
+                push_to_uimori(&workspace_dir, &req)
+                    .map_err(|e| e.to_string())
+                    .and_then(|out| print_json!(&out))
+            }
         }
         Commands::ListUimori { url, token_env } => {
             let token = std::env::var(&token_env)
@@ -590,5 +685,26 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["uifumi", "init", "./ws", "--kind", "invalid"]).is_err());
+
+        let watch_cmd = Cli::try_parse_from([
+            "uifumi",
+            "push-uimori",
+            "./ws",
+            "--url",
+            "http://127.0.0.1:4310",
+            "--watch",
+            "--no-chat",
+        ])
+        .unwrap();
+        match watch_cmd.command {
+            Commands::PushUimori { watch, no_chat, .. } => {
+                assert!(watch);
+                assert!(no_chat);
+            }
+            _ => panic!("expected push-uimori command"),
+        }
+        assert!(is_watch_ignored_path(Path::new("ws"), Path::new("ws/.uifumi/uimori-link.json")));
+        assert!(is_watch_ignored_path(Path::new("ws"), Path::new("ws/.git/HEAD")));
+        assert!(!is_watch_ignored_path(Path::new("ws"), Path::new("ws/lorebook/test.md")));
     }
 }

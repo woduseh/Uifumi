@@ -15,8 +15,10 @@ tauri-build = { version = "2.2", features = [] }
 uifumi-core = { path = "../crates/uifumi-core" }
 tauri = { version = "2.5", features = ["protocol-asset"] }
 rfd = "0.17"
+serde.workspace = true
 serde_json.workspace = true
 notify.workspace = true
+uuid.workspace = true
 
 [features]
 default = ["custom-protocol"]

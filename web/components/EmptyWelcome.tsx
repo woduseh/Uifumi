@@ -2,7 +2,13 @@ import { BookOpen, Download, FolderOpen, PackageOpen, Plus, X } from 'lucide-rea
 import { useEffect, useState } from 'react';
 import { isTauriRuntime, pickPath } from '../lib/api';
 import { maskUserPath } from '../lib/format';
-import type { ArtifactKind, RecentWorkspace, UimoriConfig, UimoriLibraryItem } from '../lib/types';
+import type {
+  ArtifactKind,
+  RecentWorkspace,
+  UimoriConfig,
+  UimoriDeepLink,
+  UimoriLibraryItem,
+} from '../lib/types';
 import { UimoriPullForm } from './UimoriPullForm';
 
 interface EmptyWelcomeProps {
@@ -11,6 +17,7 @@ interface EmptyWelcomeProps {
   uimoriConfig: UimoriConfig;
   showFirstRunBanner: boolean;
   prefillUnpack?: { sourcePath: string; targetDir: string } | null;
+  prefillPull?: UimoriDeepLink | null;
   busy: boolean;
   onOpenFolder: (dir: string) => void;
   onUnpackArchive: (sourcePath: string, targetDir: string) => void;
@@ -29,6 +36,7 @@ export function EmptyWelcome({
   uimoriConfig,
   showFirstRunBanner,
   prefillUnpack,
+  prefillPull,
   busy,
   onOpenFolder,
   onUnpackArchive,
@@ -59,6 +67,28 @@ export function EmptyWelcome({
     setSourcePath(prefillUnpack.sourcePath);
     setTargetDir(prefillUnpack.targetDir);
   }, [prefillUnpack]);
+
+  useEffect(() => {
+    if (!prefillPull) return;
+    setMode('uimori');
+    setUimoriUrl(prefillPull.base_url);
+    const title = prefillPull.title?.trim() || prefillPull.target_id;
+    const item: UimoriLibraryItem = {
+      resource_kind: prefillPull.resource_kind,
+      artifact_kind: prefillPull.resource_kind === 'prompt-preset' ? 'risup' : 'charx',
+      id: prefillPull.target_id,
+      revision: 1,
+      title,
+      subtitle: prefillPull.resource_kind === 'prompt-preset' ? 'preset' : 'content',
+    };
+    setSelectedItem(item);
+    if (homeDir) {
+      const safe = title.replace(/[\\/:*?"<>|]/g, '_').trim() || item.id;
+      const sep = homeDir.includes('/') && !homeDir.includes('\\') ? '/' : '\\';
+      const base = homeDir.replace(/[\\/]+$/, '');
+      setPullDir(`${base}${sep}uifumi-workspaces${sep}${safe}`);
+    }
+  }, [homeDir, prefillPull]);
 
   const handleBrowse = async (
     directory: boolean,

@@ -68,10 +68,11 @@ my-bot/
 # 공방 전체 변수명 일괄 변경 (variables.txt · CBS · Lua 동시 갱신)
 .\target\release\uifumi.exe rename-var .\my-bot hp health
 
-# 로컬 또는 원격 HTTPS Uimori 서재 목록 조회, 가져오기(Pull), 인플레이스 반영(Push)
+# 로컬 또는 원격 HTTPS Uimori 서재 목록 조회, 가져오기(Pull), 증분 인플레이스 반영(Push / --watch 실시간 감시)
 .\target\release\uifumi.exe list-uimori --url http://127.0.0.1:4310
 .\target\release\uifumi.exe pull-uimori .\my-bot --id <target_id> --kind content --url https://your-uimori.example
 .\target\release\uifumi.exe push-uimori .\my-bot
+.\target\release\uifumi.exe push-uimori .\my-bot --watch
 
 # 평문 공방 폴더를 다시 아카이브로 제본
 .\target\release\uifumi.exe pack .\my-bot .\character-out.charx

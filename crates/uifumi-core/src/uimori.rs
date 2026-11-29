@@ -1,4 +1,7 @@
 use crate::{
+    codec_charx::{
+        normalize_zip_path, reconcile_card_assets, resolve_local_asset_path, CharxAsset,
+    },
     codec_risup::strip_sensitive_keys,
     sha256_hex,
     workspace::{
@@ -11,12 +14,19 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use ureq::{
     tls::{RootCerts, TlsConfig, TlsProvider},
     Agent,
 };
 use uuid::Uuid;
+
+const MAX_UIMORI_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -97,6 +107,201 @@ pub struct UimoriPullResult {
     pub revision: Option<i64>,
     #[cfg_attr(test, ts(type = "number"))]
     pub byte_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UimoriDeepLink {
+    pub base_url: String,
+    pub resource_kind: String,
+    pub target_id: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub title: Option<String>,
+}
+
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub fn parse_uifumi_uri(raw: &str) -> Option<UimoriDeepLink> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("uifumi://")
+        .or_else(|| trimmed.strip_prefix("UIFUMI://"))?;
+    let (action_part, query) = rest.split_once('?')?;
+    if !action_part.trim_end_matches('/').eq_ignore_ascii_case("open") {
+        return None;
+    }
+
+    let mut url: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut title: Option<String> = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded = percent_decode(v)?;
+        match k {
+            "url" => url = Some(decoded),
+            "kind" => kind = Some(decoded),
+            "id" => id = Some(decoded),
+            "title" => {
+                let t = decoded.trim().to_string();
+                if !t.is_empty() {
+                    title = Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let base_url = extract_origin(url.as_deref()?).ok()?;
+    let resource_kind = kind?;
+    if resource_kind != "content" && resource_kind != "prompt-preset" {
+        return None;
+    }
+    let target_id = id?;
+    validate_path_segment(&target_id, "Uimori 대상").ok()?;
+
+    Some(UimoriDeepLink {
+        base_url,
+        resource_kind,
+        target_id,
+        title,
+    })
+}
+
+pub fn find_linked_workspace(
+    search_roots: &[PathBuf],
+    base_url: &str,
+    resource_kind: &str,
+    target_id: &str,
+) -> Option<PathBuf> {
+    let norm_base = base_url.trim().trim_end_matches('/');
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for root in search_roots {
+        if root.join("uifumi.yaml").is_file() {
+            if seen.insert(root.clone()) {
+                candidates.push(root.clone());
+            }
+        } else if root.is_dir() {
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if child.join("uifumi.yaml").is_file() && seen.insert(child.clone()) {
+                        candidates.push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    for dir in candidates {
+        if let Some(link) = get_uimori_link(&dir) {
+            if link.base_url.trim().trim_end_matches('/') == norm_base
+                && link.resource_kind == resource_kind
+                && link.target_id == target_id
+            {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+fn detect_supported_uimori_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() || bytes.len() > MAX_UIMORI_IMAGE_BYTES {
+        return None;
+    }
+    if bytes.len() >= 8 && bytes[..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 4
+        && bytes[0] == 255
+        && bytes[1] == 216
+        && bytes[bytes.len() - 2] == 255
+        && bytes[bytes.len() - 1] == 217
+    {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 20 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let chunk = &bytes[12..16];
+        if riff_len + 8 == bytes.len() && (chunk == b"VP8 " || chunk == b"VP8L" || chunk == b"VP8X")
+        {
+            return Some("image/webp");
+        }
+    }
+    if bytes.len() >= 14
+        && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a")
+        && *bytes.last().unwrap_or(&0) == 0x3b
+    {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 24 && &bytes[4..8] == b"ftyp" {
+        let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        if (24..=bytes.len()).contains(&box_size) {
+            let major = &bytes[8..12];
+            if major == b"avif" || major == b"avis" {
+                return Some("image/avif");
+            }
+            let compat_count = (box_size - 16) / 4;
+            for idx in 0..compat_count {
+                let start = 16 + idx * 4;
+                let brand = &bytes[start..start + 4];
+                if brand == b"avif" || brand == b"avis" {
+                    return Some("image/avif");
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mime_to_ext(mime: &str) -> &str {
+    if mime == "image/jpeg" {
+        "jpg"
+    } else {
+        mime.strip_prefix("image/").unwrap_or("webp")
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn is_embedded_module_uri(uri: &str) -> bool {
+    uri.starts_with("embeded://__risu_module__/") || uri.starts_with("embedded://__risu_module__/")
 }
 
 fn extract_origin(base_url: &str) -> Result<String> {
@@ -506,6 +711,327 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     })
 }
 
+struct ExistingAssetRef {
+    name: String,
+    uri: String,
+    image_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_content_assets_in_place(
+    client: &mut UimoriClient,
+    workspace_dir: &Path,
+    doc: &crate::workspace::WorkspaceDocument,
+    raw: &crate::workspace::RawSidecar,
+    link: &UimoriLinkState,
+    current_hashes: &BTreeMap<String, String>,
+    pkg: &mut Value,
+    card_full: Option<&mut Value>,
+    next_mod_inner: &mut Value,
+) -> Result<Option<()>> {
+    let existing_images: HashMap<String, Value> = pkg
+        .get("images")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|img| {
+                    let id = img.get("id").and_then(|v| v.as_str())?;
+                    Some((id.to_string(), img.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let existing_portrait = pkg
+        .get("portraitImageId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let existing_native_assets: Vec<ExistingAssetRef> = pkg
+        .pointer("/nativeRisu/assets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some(ExistingAssetRef {
+                        name: item.get("name")?.as_str()?.to_string(),
+                        uri: item.get("uri")?.as_str()?.to_string(),
+                        image_id: item.get("imageId")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut by_local_path: HashMap<String, ExistingAssetRef> = HashMap::new();
+    let mut by_name: HashMap<String, ExistingAssetRef> = HashMap::new();
+    let mut preserved_embedded: Vec<ExistingAssetRef> = Vec::new();
+
+    for entry in existing_native_assets {
+        if is_embedded_module_uri(&entry.uri) {
+            preserved_embedded.push(entry);
+            continue;
+        }
+        if let Some(local_path) = resolve_local_asset_path(&entry.uri) {
+            by_local_path.entry(local_path).or_insert_with(|| ExistingAssetRef {
+                name: entry.name.clone(),
+                uri: entry.uri.clone(),
+                image_id: entry.image_id.clone(),
+            });
+        }
+        by_name.entry(entry.name.clone()).or_insert(entry);
+    }
+
+    let risum_path_map: HashMap<String, (&str, &str)> = raw
+        .risum_asset_map
+        .iter()
+        .map(|rec| (normalize_zip_path(&rec.file_path), (rec.name.as_str(), rec.uri.as_str())))
+        .collect();
+
+    let mut pending_reads: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+    for asset in &doc.assets {
+        let norm_path = normalize_zip_path(&asset.path);
+        let unchanged = link.asset_hashes.contains_key(&asset.path)
+            && link.asset_hashes.get(&asset.path) == current_hashes.get(&asset.path);
+        let matched = if doc.kind == ArtifactKind::Charx {
+            by_local_path.get(&norm_path)
+        } else {
+            risum_path_map
+                .get(&norm_path)
+                .and_then(|(name, _)| by_name.get(*name))
+                .or_else(|| by_name.get(&asset.name))
+        };
+        if unchanged && matched.is_some_and(|m| existing_images.contains_key(&m.image_id)) {
+            continue;
+        }
+        let full = workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes = fs::read(&full)?;
+        if detect_supported_uimori_image_mime(&bytes).is_none() {
+            return Ok(None);
+        }
+        let sha = sha256_hex(&bytes);
+        pending_reads.insert(asset.path.clone(), (sha, bytes));
+    }
+
+    let mut uploaded_blobs: HashMap<String, (String, String)> = HashMap::new();
+    for (sha, bytes) in pending_reads.values() {
+        if uploaded_blobs.contains_key(sha) {
+            continue;
+        }
+        let resp = client.post_json(
+            "/api/package-image-blobs",
+            &json!({ "base64": B64.encode(bytes) }),
+        )?;
+        if resp.status == 400 {
+            return Ok(None);
+        }
+        let parsed = parse_json_or_err(&resp, "에셋 이미지 업로드")?;
+        let hash = parsed
+            .get("hash")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| UifumiError::Format("Uimori 이미지 업로드 응답에 hash가 없습니다.".into()))?
+            .to_string();
+        let mime = parsed
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("image/webp")
+            .to_string();
+        uploaded_blobs.insert(sha.clone(), (hash, mime));
+    }
+
+    let mut next_images: Vec<Value> = Vec::new();
+    let mut next_native_assets: Vec<Value> = Vec::new();
+    let mut used_image_ids: HashSet<String> = HashSet::new();
+    let mut risum_tuples: Vec<Value> = Vec::new();
+    let mut portrait_candidates: Vec<(bool, String)> = Vec::new();
+
+    if doc.kind == ArtifactKind::Charx {
+        for emb in preserved_embedded {
+            if let Some(img) = existing_images.get(&emb.image_id) {
+                if used_image_ids.insert(emb.image_id.clone()) {
+                    next_images.push(img.clone());
+                }
+                next_native_assets.push(json!({
+                    "name": emb.name,
+                    "uri": emb.uri,
+                    "imageId": emb.image_id,
+                }));
+            }
+        }
+    }
+
+    let mut has_main_icon = false;
+    for asset in &doc.assets {
+        let norm_path = normalize_zip_path(&asset.path);
+        let unchanged = link.asset_hashes.contains_key(&asset.path)
+            && link.asset_hashes.get(&asset.path) == current_hashes.get(&asset.path);
+        let matched = if doc.kind == ArtifactKind::Charx {
+            by_local_path.get(&norm_path)
+        } else {
+            risum_path_map
+                .get(&norm_path)
+                .and_then(|(name, _)| by_name.get(*name))
+                .or_else(|| by_name.get(&asset.name))
+        };
+
+        if unchanged {
+            if let Some(m) = matched {
+                if let Some(existing_img) = existing_images.get(&m.image_id) {
+                    if used_image_ids.insert(m.image_id.clone()) {
+                        next_images.push(existing_img.clone());
+                    }
+                    let is_icon = norm_path.starts_with("assets/icon/");
+                    if is_icon && m.name == "main" {
+                        has_main_icon = true;
+                    }
+                    let allowed_use = existing_img
+                        .get("allowedUse")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("both");
+                    if allowed_use != "inline" && (is_icon || m.name == "main") {
+                        portrait_candidates.push((is_icon && m.name == "main", m.image_id.clone()));
+                    }
+                    next_native_assets.push(json!({
+                        "name": m.name,
+                        "uri": m.uri,
+                        "imageId": m.image_id,
+                    }));
+                    if doc.kind == ArtifactKind::Risum {
+                        let ext = existing_img
+                            .get("mime")
+                            .and_then(|v| v.as_str())
+                            .map(mime_to_ext)
+                            .unwrap_or(if asset.ext.is_empty() { "webp" } else { &asset.ext });
+                        risum_tuples.push(json!([m.name, m.uri, ext]));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let (sha, _) = pending_reads
+            .get(&asset.path)
+            .ok_or_else(|| UifumiError::Format(format!("에셋 읽기 실패: {}", asset.path)))?;
+        let (server_hash, server_mime) = uploaded_blobs
+            .get(sha)
+            .ok_or_else(|| UifumiError::Format(format!("에셋 업로드 결과 누락: {}", asset.path)))?;
+
+        let image_id = match matched {
+            Some(m) if !used_image_ids.contains(&m.image_id) => m.image_id.clone(),
+            _ => format!("img-{}", &Uuid::new_v4().simple().to_string()[..16]),
+        };
+        used_image_ids.insert(image_id.clone());
+
+        let prev_img = existing_images.get(&image_id);
+        let ext = mime_to_ext(server_mime);
+        let is_icon = norm_path.starts_with("assets/icon/");
+        let asset_name = if let Some(m) = matched {
+            m.name.clone()
+        } else if doc.kind == ArtifactKind::Charx && is_icon && !has_main_icon {
+            has_main_icon = true;
+            "main".to_string()
+        } else {
+            asset.name.clone()
+        };
+        if is_icon && asset_name == "main" {
+            has_main_icon = true;
+        }
+
+        let uri = if doc.kind == ArtifactKind::Charx {
+            matched
+                .map(|m| m.uri.clone())
+                .unwrap_or_else(|| format!("embeded://{norm_path}"))
+        } else {
+            matched
+                .filter(|m| m.uri.starts_with("embeded://module-assets/"))
+                .map(|m| m.uri.clone())
+                .unwrap_or_else(|| format!("embeded://module-assets/{image_id}.{ext}"))
+        };
+
+        let allowed_use = prev_img
+            .and_then(|v| v.get("allowedUse"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("both");
+        let description = prev_img
+            .and_then(|v| v.get("description"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let title_raw = if asset_name.trim().is_empty() {
+            "image"
+        } else {
+            asset_name.trim()
+        };
+
+        next_images.push(json!({
+            "id": image_id,
+            "title": truncate_chars(title_raw, 200),
+            "description": description,
+            "blobHash": server_hash,
+            "mime": server_mime,
+            "allowedUse": allowed_use,
+        }));
+        if allowed_use != "inline" && (is_icon || asset_name == "main") {
+            portrait_candidates.push((is_icon && asset_name == "main", image_id.clone()));
+        }
+        next_native_assets.push(json!({
+            "name": asset_name,
+            "uri": uri,
+            "imageId": image_id,
+        }));
+        if doc.kind == ArtifactKind::Risum {
+            risum_tuples.push(json!([asset_name, uri, ext]));
+        }
+    }
+
+    if doc.kind == ArtifactKind::Charx {
+        if let Some(card) = card_full {
+            let stubs: Vec<CharxAsset> = doc
+                .assets
+                .iter()
+                .map(|a| CharxAsset {
+                    path: a.path.clone(),
+                    data: Vec::new(),
+                })
+                .collect();
+            reconcile_card_assets(card, &stubs);
+        }
+    } else if let Some(obj) = next_mod_inner.as_object_mut() {
+        obj.insert("assets".into(), Value::Array(risum_tuples));
+    }
+
+    let valid_portrait_ids: HashSet<String> = next_images
+        .iter()
+        .filter(|img| img.get("allowedUse").and_then(|v| v.as_str()) != Some("inline"))
+        .filter_map(|img| img.get("id").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+
+    let next_portrait = existing_portrait
+        .filter(|id| valid_portrait_ids.contains(id))
+        .or_else(|| {
+            portrait_candidates
+                .iter()
+                .find(|(primary, _)| *primary)
+                .or_else(|| portrait_candidates.first())
+                .map(|(_, id)| id.clone())
+        });
+
+    if let Some(pkg_obj) = pkg.as_object_mut() {
+        pkg_obj.insert("images".into(), Value::Array(next_images));
+        match next_portrait {
+            Some(pid) => {
+                pkg_obj.insert("portraitImageId".into(), Value::String(pid));
+            }
+            None => {
+                pkg_obj.remove("portraitImageId");
+            }
+        }
+    }
+    if let Some(native_obj) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
+        native_obj.insert("assets".into(), Value::Array(next_native_assets));
+    }
+    Ok(Some(()))
+}
+
 fn try_in_place_sync(
     client: &mut UimoriClient,
     workspace_dir: &Path,
@@ -592,7 +1118,7 @@ fn try_in_place_sync(
             }))
         }
         ArtifactKind::Charx | ArtifactKind::Risum => {
-            if link.resource_kind != "content" || current_hashes != &link.asset_hashes {
+            if link.resource_kind != "content" {
                 return Ok(None);
             }
             let get_resp = client.get_bytes(&format!("/api/resources/content/{}", link.target_id))?;
@@ -621,30 +1147,20 @@ fn try_in_place_sync(
                 .unwrap_or_else(|| json!([]));
             let mut pkg = existing.get("package").cloned().unwrap_or_else(|| json!({}));
 
-            let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) else {
+            if !pkg.get("nativeRisu").is_some_and(Value::is_object) {
                 return Ok(None);
-            };
+            }
+
+            let assets_changed = current_hashes != &link.asset_hashes;
 
             if doc.kind == ArtifactKind::Charx {
-                let (card_full, mod_full) = build_charx_doc_values(&doc, &raw);
-                let existing_card_assets = native
-                    .get("card")
-                    .and_then(|c| c.get("assets"))
+                let (mut card_full, mod_full) = build_charx_doc_values(&doc, &raw);
+                let existing_card_assets = pkg
+                    .pointer("/nativeRisu/card/assets")
                     .cloned();
-                let existing_mod_assets = native
-                    .get("module")
-                    .and_then(|m| m.get("assets"))
+                let existing_mod_assets = pkg
+                    .pointer("/nativeRisu/module/assets")
                     .cloned();
-
-                let mut next_card_data = card_full
-                    .get("data")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                if let (Some(obj), Some(assets_val)) =
-                    (next_card_data.as_object_mut(), existing_card_assets)
-                {
-                    obj.insert("assets".into(), assets_val);
-                }
 
                 let mut next_mod_inner = mod_full
                     .get("module")
@@ -656,28 +1172,82 @@ fn try_in_place_sync(
                     obj.insert("assets".into(), assets_val);
                 }
 
-                native.insert("card".into(), next_card_data);
-                native.insert("module".into(), next_mod_inner);
+                if assets_changed {
+                    if let (Some(data_obj), Some(assets_val)) = (
+                        card_full.get_mut("data").and_then(|v| v.as_object_mut()),
+                        existing_card_assets,
+                    ) {
+                        data_obj.insert("assets".into(), assets_val);
+                    }
+                    if sync_content_assets_in_place(
+                        client,
+                        workspace_dir,
+                        &doc,
+                        &raw,
+                        link,
+                        current_hashes,
+                        &mut pkg,
+                        Some(&mut card_full),
+                        &mut next_mod_inner,
+                    )?
+                    .is_none()
+                    {
+                        return Ok(None);
+                    }
+                } else if let (Some(data_obj), Some(assets_val)) = (
+                    card_full.get_mut("data").and_then(|v| v.as_object_mut()),
+                    existing_card_assets,
+                ) {
+                    data_obj.insert("assets".into(), assets_val);
+                }
+
+                let next_card_data = card_full
+                    .get("data")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
+                    native.insert("card".into(), next_card_data);
+                    native.insert("module".into(), next_mod_inner);
+                }
             } else {
                 let mod_full = build_risum_doc_value(&doc, &raw);
-                let existing_mod_assets = native
-                    .get("module")
-                    .and_then(|m| m.get("assets"))
+                let existing_mod_assets = pkg
+                    .pointer("/nativeRisu/module/assets")
                     .cloned();
                 let mut next_mod_inner = mod_full
                     .get("module")
                     .cloned()
                     .unwrap_or(mod_full);
-                if let (Some(obj), Some(assets_val)) =
+                if assets_changed {
+                    if sync_content_assets_in_place(
+                        client,
+                        workspace_dir,
+                        &doc,
+                        &raw,
+                        link,
+                        current_hashes,
+                        &mut pkg,
+                        None,
+                        &mut next_mod_inner,
+                    )?
+                    .is_none()
+                    {
+                        return Ok(None);
+                    }
+                } else if let (Some(obj), Some(assets_val)) =
                     (next_mod_inner.as_object_mut(), existing_mod_assets)
                 {
                     obj.insert("assets".into(), assets_val);
                 }
-                native.insert("module".into(), next_mod_inner);
+                if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
+                    native.insert("module".into(), next_mod_inner);
+                }
             }
 
-            let source_bytes = serde_json::to_vec(native)?;
-            native.insert("sourceHash".into(), Value::String(sha256_hex(&source_bytes)));
+            if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
+                let source_bytes = serde_json::to_vec(native)?;
+                native.insert("sourceHash".into(), Value::String(sha256_hex(&source_bytes)));
+            }
 
             let description_summary = if doc.kind == ArtifactKind::Charx {
                 doc.creator_notes.clone()
@@ -1145,5 +1715,231 @@ mod tests {
             }
             other => panic!("expected Format error, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn incremental_asset_sync_uploads_only_changed_blobs_in_place() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "AssetBot").unwrap();
+
+        let png_a: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1];
+        let png_b: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 2];
+        let png_a_v2: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 3];
+        fs::create_dir_all(dir.join("assets").join("icon")).unwrap();
+        fs::create_dir_all(dir.join("assets").join("other")).unwrap();
+        let icon_path = dir.join("assets").join("icon").join("main.png");
+        let extra_path = dir.join("assets").join("other").join("smile.png");
+        fs::write(&icon_path, &png_a).unwrap();
+
+        let initial_hashes = compute_workspace_asset_hashes(dir);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        save_uimori_link(
+            dir,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "content".into(),
+                target_id: "bot_assets_1".into(),
+                title: "AssetBot".into(),
+                last_revision: Some(1),
+                asset_hashes: initial_hashes,
+            },
+        )
+        .unwrap();
+
+        fs::write(&extra_path, &png_b).unwrap();
+
+        let hash_a = "1".repeat(64);
+        let hash_b = "2".repeat(64);
+        let hash_a_v2 = "3".repeat(64);
+        let hash_a_c = hash_a.clone();
+        let hash_b_c = hash_b.clone();
+        let hash_a_v2_c = hash_a_v2.clone();
+
+        let handle = thread::spawn(move || {
+            let mut blob_uploads = 0usize;
+            let mut rev = 1i64;
+            let mut stored_pkg = json!({
+                "version": 2,
+                "id": "bot_assets_1",
+                "revision": 1,
+                "title": "AssetBot",
+                "description": "",
+                "images": [{
+                    "id": "image-0",
+                    "title": "main",
+                    "description": "원본 설명",
+                    "blobHash": hash_a_c,
+                    "mime": "image/webp",
+                    "allowedUse": "both"
+                }],
+                "portraitImageId": "image-0",
+                "lore": [],
+                "nativeRisu": {
+                    "version": 1,
+                    "card": {
+                        "name": "AssetBot",
+                        "assets": [{
+                            "type": "icon",
+                            "uri": "embeded://assets/icon/main.png",
+                            "name": "main",
+                            "ext": "png"
+                        }]
+                    },
+                    "module": { "assets": [] },
+                    "assets": [{
+                        "name": "main",
+                        "uri": "embeded://assets/icon/main.png",
+                        "imageId": "image-0"
+                    }],
+                    "sourceHash": "0".repeat(64)
+                }
+            });
+
+            for _ in 0..8 {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock asset sync server timed out");
+                let url = req.url().to_string();
+                let mut body = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body);
+
+                let resp = match (req.method().as_str(), url.as_str()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    ("GET", "/api/resources/content/bot_assets_1") => {
+                        let doc = json!({
+                            "id": "bot_assets_1",
+                            "revision": rev,
+                            "kind": "bot",
+                            "title": "AssetBot",
+                            "description": "",
+                            "text": "",
+                            "loading": "discoverable",
+                            "relatedIds": [],
+                            "package": stored_pkg,
+                        });
+                        tiny_http::Response::from_string(doc.to_string())
+                    }
+                    ("POST", "/api/package-image-blobs") => {
+                        blob_uploads += 1;
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        let decoded = B64
+                            .decode(parsed["base64"].as_str().unwrap())
+                            .unwrap();
+                        let h = if decoded.last() == Some(&2) {
+                            hash_b_c.clone()
+                        } else {
+                            hash_a_v2_c.clone()
+                        };
+                        tiny_http::Response::from_string(
+                            json!({
+                                "hash": h,
+                                "mime": "image/webp",
+                                "url": format!("/api/package-image-blobs/{h}")
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/api/resources/save") => {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(parsed["id"], "bot_assets_1");
+                        assert_eq!(parsed["expectedRevision"], rev);
+                        stored_pkg = parsed["model"]["package"].clone();
+                        rev += 1;
+                        tiny_http::Response::from_string(
+                            json!({ "saved": { "id": "bot_assets_1", "revision": rev }, "created": false })
+                                .to_string(),
+                        )
+                    }
+                    other => panic!("Unexpected request during incremental sync: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+            (blob_uploads, stored_pkg)
+        });
+
+        let add_res = push_to_uimori(
+            dir,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                create_chat: false,
+            },
+        )
+        .unwrap();
+        assert!(add_res.synced_in_place);
+        assert_eq!(add_res.target_id, "bot_assets_1");
+        assert_eq!(add_res.revision, Some(2));
+
+        fs::write(&icon_path, &png_a_v2).unwrap();
+        fs::remove_file(&extra_path).unwrap();
+
+        let mod_del_res = push_to_uimori(
+            dir,
+            &UimoriPushRequest {
+                base_url,
+                access_token: None,
+                create_chat: false,
+            },
+        )
+        .unwrap();
+        let (blob_uploads, final_pkg) = handle.join().unwrap();
+
+        assert!(mod_del_res.synced_in_place);
+        assert_eq!(mod_del_res.target_id, "bot_assets_1");
+        assert_eq!(mod_del_res.revision, Some(3));
+        assert_eq!(blob_uploads, 2);
+        assert_eq!(final_pkg["portraitImageId"], "image-0");
+        let final_imgs = final_pkg["images"].as_array().unwrap();
+        assert_eq!(final_imgs.len(), 1);
+        assert_eq!(final_imgs[0]["id"], "image-0");
+        assert_eq!(final_imgs[0]["blobHash"], hash_a_v2);
+        assert_eq!(final_imgs[0]["description"], "원본 설명");
+    }
+
+    #[test]
+    fn parses_uifumi_deep_link_and_finds_linked_workspace() {
+        let parsed = parse_uifumi_uri(
+            "uifumi://open?url=https%3A%2F%2Fuimori.example.ts.net%2F&kind=content&id=bot_42&title=%EA%B3%A0%EC%84%9C%EA%B4%80&token=ignored",
+        )
+        .unwrap();
+        assert_eq!(parsed.base_url, "https://uimori.example.ts.net");
+        assert_eq!(parsed.resource_kind, "content");
+        assert_eq!(parsed.target_id, "bot_42");
+        assert_eq!(parsed.title.as_deref(), Some("고서관"));
+
+        assert!(parse_uifumi_uri("http://open?url=http://127.0.0.1:4310&kind=content&id=a").is_none());
+        assert!(parse_uifumi_uri("uifumi://open?url=http://127.0.0.1:4310&kind=evil&id=a").is_none());
+        assert!(parse_uifumi_uri("uifumi://open?url=http://127.0.0.1:4310&kind=content&id=../bad").is_none());
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("my-bot");
+        init_workspace(&ws, ArtifactKind::Charx, "고서관").unwrap();
+        save_uimori_link(
+            &ws,
+            &UimoriLinkState {
+                base_url: "https://uimori.example.ts.net".into(),
+                resource_kind: "content".into(),
+                target_id: "bot_42".into(),
+                title: "고서관".into(),
+                last_revision: Some(5),
+                asset_hashes: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let found = find_linked_workspace(
+            &[root.path().to_path_buf()],
+            "https://uimori.example.ts.net/",
+            "content",
+            "bot_42",
+        );
+        assert_eq!(found.as_deref(), Some(ws.as_path()));
     }
 }

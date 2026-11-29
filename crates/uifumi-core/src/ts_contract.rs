@@ -12,7 +12,7 @@ use crate::{
     refactor::{AssetRenameReport, VarRenameReport},
     simulate::{ActivatedLore, SimulateRequest, SimulateResult},
     uimori::{
-        UimoriLibraryItem, UimoriLinkState, UimoriPullRequest, UimoriPullResult,
+        UimoriDeepLink, UimoriLibraryItem, UimoriLinkState, UimoriPullRequest, UimoriPullResult,
         UimoriPushRequest, UimoriPushResult,
     },
     workspace::{
@@ -121,6 +121,7 @@ fn render_generated_types() -> String {
     push_decl::<SimulateResult>(&mut entries);
     push_decl::<TagValidation>(&mut entries);
     push_decl::<TriggerTrace>(&mut entries);
+    push_decl::<UimoriDeepLink>(&mut entries);
     push_decl::<UimoriLibraryItem>(&mut entries);
     push_decl::<UimoriLinkState>(&mut entries);
     push_decl::<UimoriPullRequest>(&mut entries);

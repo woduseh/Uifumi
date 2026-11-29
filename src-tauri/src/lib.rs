@@ -1,8 +1,11 @@
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, RecvTimeoutError},
@@ -12,7 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use uifumi_core::session::StudioSession;
+use uifumi_core::{
+    session::StudioSession,
+    uimori::{parse_uifumi_uri, UimoriDeepLink},
+};
+use uuid::Uuid;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
 const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(1500);
@@ -123,15 +130,23 @@ struct WatcherState {
     watcher: Mutex<Option<ActiveWatcher>>,
     session: Arc<StudioSession>,
     self_writes: Arc<Mutex<SelfWriteTracker>>,
+    pending_deep_link: Mutex<Option<UimoriDeepLink>>,
 }
 
-impl Default for WatcherState {
-    fn default() -> Self {
+impl WatcherState {
+    fn with_initial_deep_link(link: Option<UimoriDeepLink>) -> Self {
         Self {
             watcher: Mutex::new(None),
             session: Arc::new(StudioSession::new()),
             self_writes: Arc::new(Mutex::new(SelfWriteTracker::default())),
+            pending_deep_link: Mutex::new(link),
         }
+    }
+}
+
+impl Default for WatcherState {
+    fn default() -> Self {
+        Self::with_initial_deep_link(None)
     }
 }
 
@@ -466,17 +481,232 @@ async fn pick_asset_files_cmd(window: WebviewWindow) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StudioInstanceInfo {
+    pid: u32,
+    port: u16,
+    nonce: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StudioForwardPayload {
+    nonce: String,
+    deep_link: Option<UimoriDeepLink>,
+}
+
+fn instance_info_path() -> Option<PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("Uifumi").join("studio-instance.json"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".uifumi").join("studio-instance.json"))
+}
+
+fn try_forward_to_existing_instance(deep_link: Option<&UimoriDeepLink>) -> bool {
+    let Some(path) = instance_info_path() else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<StudioInstanceInfo>(&raw) else {
+        return false;
+    };
+    let addr = format!("127.0.0.1:{}", info.port);
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &addr.parse().expect("valid loopback addr"),
+        Duration::from_millis(250),
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let payload = StudioForwardPayload {
+        nonce: info.nonce,
+        deep_link: deep_link.cloned(),
+    };
+    let Ok(line) = serde_json::to_string(&payload) else {
+        return false;
+    };
+    if stream.write_all(format!("{line}\n").as_bytes()).is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+    let mut reply = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut reply).is_ok() && reply.trim() == "OK"
+}
+
+fn start_single_instance_listener(app: AppHandle) {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return;
+    };
+    let nonce = Uuid::new_v4().simple().to_string();
+    if let Some(path) = instance_info_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let info = StudioInstanceInfo {
+            pid: std::process::id(),
+            port: addr.port(),
+            nonce: nonce.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&info) {
+            let _ = fs::write(&path, bytes);
+        }
+    }
+
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else {
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut line = String::new();
+            let read_ok = {
+                let mut reader = BufReader::new(&stream);
+                reader.read_line(&mut line).is_ok()
+            };
+            if !read_ok {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<StudioForwardPayload>(line.trim()) else {
+                continue;
+            };
+            if msg.nonce != nonce {
+                continue;
+            }
+            let _ = stream.write_all(b"OK\n");
+            let _ = stream.flush();
+
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            if let Some(link) = msg.deep_link {
+                let _ = app.emit("uifumi://deep-link", link);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn ensure_windows_protocol_registered() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_name = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !exe_name.starts_with("uifumi-studio") {
+        return;
+    }
+    let expected_cmd = format!("\"{}\" \"%1\"", exe.display());
+
+    let existing = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Classes\uifumi\shell\open\command",
+            "/ve",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .and_then(|out| out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()));
+
+    if existing
+        .as_deref()
+        .is_some_and(|stdout| stdout.contains(&expected_cmd))
+    {
+        return;
+    }
+
+    let _ = Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKCU\Software\Classes\uifumi",
+            "/ve",
+            "/d",
+            "URL:Uifumi Protocol",
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKCU\Software\Classes\uifumi",
+            "/v",
+            "URL Protocol",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "",
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKCU\Software\Classes\uifumi\shell\open\command",
+            "/ve",
+            "/d",
+            &expected_cmd,
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[tauri::command]
+fn consume_pending_deep_link(state: State<'_, WatcherState>) -> Option<UimoriDeepLink> {
+    state
+        .pending_deep_link
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
 pub fn run() {
+    let initial_deep_link = std::env::args()
+        .skip(1)
+        .find_map(|arg| parse_uifumi_uri(&arg));
+
+    if initial_deep_link.is_some() && try_forward_to_existing_instance(initial_deep_link.as_ref()) {
+        return;
+    }
+
+    #[cfg(windows)]
+    ensure_windows_protocol_registered();
+
     tauri::Builder::default()
-        .manage(WatcherState::default())
+        .manage(WatcherState::with_initial_deep_link(initial_deep_link))
         .setup(|app| {
             let _ = app.get_webview_window("main");
+            start_single_instance_listener(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             rpc_dispatch,
             pick_path_cmd,
             pick_asset_files_cmd,
+            consume_pending_deep_link,
         ])
         .run(tauri::generate_context!())
         .expect("Uifumi 데스크톱 실행 중 오류가 발생했습니다.");

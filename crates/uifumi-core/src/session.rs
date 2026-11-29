@@ -12,8 +12,8 @@ use crate::{
     refactor::rename_workspace_variable,
     simulate::{simulate_document, simulate_single_regex, simulate_workspace, SimulateRequest},
     uimori::{
-        get_uimori_link, list_uimori_library, pull_from_uimori, push_to_uimori, UimoriPullRequest,
-        UimoriPushRequest,
+        find_linked_workspace, get_uimori_link, list_uimori_library, pull_from_uimori,
+        push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
     workspace::{
         init_workspace, load_workspace, materialize_workspace_files, pack_from_dir,
@@ -121,6 +121,19 @@ struct UimoriPullParams {
     target_dir: String,
     #[serde(default)]
     request: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FindLinkedWorkspaceParams {
+    #[serde(default, alias = "search_roots")]
+    search_roots: Vec<String>,
+    #[serde(alias = "base_url")]
+    base_url: String,
+    #[serde(alias = "resource_kind")]
+    resource_kind: String,
+    #[serde(alias = "target_id")]
+    target_id: String,
 }
 
 #[derive(Deserialize)]
@@ -512,6 +525,16 @@ impl StudioSession {
                 let link = get_uimori_link(Path::new(&p.workspace_dir));
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(link).map_err(|e| e.to_string())?,
+                ))
+            }
+            "find_linked_workspace" => {
+                let p: FindLinkedWorkspaceParams = parse_params(params)?;
+                let roots: Vec<PathBuf> = p.search_roots.into_iter().map(PathBuf::from).collect();
+                let found =
+                    find_linked_workspace(&roots, &p.base_url, &p.resource_kind, &p.target_id)
+                        .map(|path| path.to_string_lossy().to_string());
+                Ok(DispatchOutcome::ok(
+                    serde_json::to_value(found).map_err(|e| e.to_string())?,
                 ))
             }
             "doctor_target" => {
