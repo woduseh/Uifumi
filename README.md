@@ -88,7 +88,7 @@ my-bot/
 
 ## MCP Server Setup (Antigravity / Claude Code / Codex)
 
-Uifumi leaves file reading, writing, and search to the agent's built-in file tools and exposes only 6 focused domain tools over stdio MCP: `risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_simulate`, `risu_assets`, and `danbooru_tag`.
+Uifumi leaves file reading, writing, and search to the agent's built-in file tools and exposes only 6 focused domain tools over stdio MCP (`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_simulate`, `risu_assets`, and `danbooru_tag`)—supporting workspace `init` and direct Uimori `list`/`pull`/`push`, multi-core batch diagnostics/round-trip/`diff`, `.risup` prompt-block and multi-case toggle simulation, single-pass batch asset renames with parallel WebP optimization, and batch/fuzzy Danbooru tag lookup.
 
 ```json
 {

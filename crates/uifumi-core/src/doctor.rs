@@ -524,6 +524,19 @@ pub fn verify_workspace_roundtrip(workspace_dir: &Path) -> Result<RoundtripRepor
     )
 }
 
+pub fn verify_targets_roundtrip_parallel(
+    targets: &[ std::path::PathBuf ],
+) -> Vec<(std::path::PathBuf, Result<RoundtripReport>)> {
+    crate::diagnose::parallel_map(targets, |target| {
+        let res = if target.is_dir() {
+            verify_workspace_roundtrip(target)
+        } else {
+            verify_archive_roundtrip(target)
+        };
+        (target.clone(), res)
+    })
+}
+
 pub fn format_roundtrip_report_text(report: &RoundtripReport) -> String {
     let status = if report.ok { "PASS" } else { "FAIL" };
     let mut out = format!(

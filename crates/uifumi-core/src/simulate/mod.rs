@@ -5,7 +5,7 @@ pub use cbs_eval::eval_cbs_text;
 use crate::{
     codec_charx::normalize_regex_type,
     lua_eval::{run_sandboxed_lua, TriggerTrace},
-    workspace::{load_workspace, LorebookItem, RegexItem, WorkspaceDocument},
+    workspace::{load_workspace, ArtifactKind, LorebookItem, RegexItem, WorkspaceDocument},
     Result,
 };
 use cbs_eval::eval_cbs_text_with_temp;
@@ -35,6 +35,9 @@ pub struct SimulateRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub input_text: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub prompt_id: Option<String>,
     #[serde(default = "default_true")]
     pub run_lua: bool,
     #[serde(default)]
@@ -51,6 +54,7 @@ impl Default for SimulateRequest {
             variables: BTreeMap::new(),
             toggles: BTreeMap::new(),
             input_text: None,
+            prompt_id: None,
             run_lua: true,
             lua_event: None,
         }
@@ -78,8 +82,53 @@ pub struct ActivatedLore {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SimulatedPromptBlock {
+    pub id: String,
+    pub file_path: String,
+    #[serde(rename = "type")]
+    pub block_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub name: Option<String>,
+    pub active: bool,
+    pub rendered_text: String,
+    pub estimated_tokens: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SimulateCaseOverride {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub user_name: Option<String>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
+    #[serde(default)]
+    pub toggles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub input_text: Option<String>,
+    #[serde(default)]
+    pub prompt_id: Option<String>,
+    #[serde(default)]
+    pub run_lua: Option<bool>,
+    #[serde(default)]
+    pub lua_event: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct SimulateResult {
     pub active_lore: Vec<ActivatedLore>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub prompt_blocks: Vec<SimulatedPromptBlock>,
     pub before_text: String,
     pub after_lua: String,
     pub after_cbs: String,
@@ -434,6 +483,73 @@ pub fn simulate_workspace(workspace_dir: &Path, req: &SimulateRequest) -> Result
     Ok(simulate_document(&doc, req))
 }
 
+pub fn simulate_workspace_batch(
+    workspace_dir: &Path,
+    base_req: &SimulateRequest,
+    cases: &[SimulateCaseOverride],
+) -> Result<Vec<(String, SimulateResult)>> {
+    let doc = load_workspace(workspace_dir)?;
+    Ok(simulate_document_batch(&doc, base_req, cases))
+}
+
+pub fn simulate_document_batch(
+    doc: &WorkspaceDocument,
+    base_req: &SimulateRequest,
+    cases: &[SimulateCaseOverride],
+) -> Vec<(String, SimulateResult)> {
+    cases
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let mut variables = base_req.variables.clone();
+            for (k, v) in &c.variables {
+                variables.insert(k.clone(), v.clone());
+            }
+            let mut toggles = base_req.toggles.clone();
+            for (k, v) in &c.toggles {
+                toggles.insert(k.clone(), v.clone());
+            }
+            let merged = SimulateRequest {
+                message: c.message.clone().unwrap_or_else(|| base_req.message.clone()),
+                mode: c.mode.clone().unwrap_or_else(|| base_req.mode.clone()),
+                user_name: c
+                    .user_name
+                    .clone()
+                    .unwrap_or_else(|| base_req.user_name.clone()),
+                variables,
+                toggles,
+                input_text: c
+                    .input_text
+                    .clone()
+                    .or_else(|| base_req.input_text.clone()),
+                prompt_id: c
+                    .prompt_id
+                    .clone()
+                    .or_else(|| base_req.prompt_id.clone()),
+                run_lua: c.run_lua.unwrap_or(base_req.run_lua),
+                lua_event: c.lua_event.clone().or_else(|| base_req.lua_event.clone()),
+            };
+            let label = if c.label.trim().is_empty() {
+                format!("case_{}", idx + 1)
+            } else {
+                c.label.clone()
+            };
+            (label, simulate_document(doc, &merged))
+        })
+        .collect()
+}
+
+fn matches_prompt_filter(block: &crate::workspace::PromptBlockItem, filter: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return true;
+    }
+    block.id == f
+        || block.file_path == f
+        || block.file_path.ends_with(f)
+        || block.name.as_deref() == Some(f)
+}
+
 pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> SimulateResult {
     let mut vars = parse_default_vars(&doc.variables);
     for (k, v) in &req.variables {
@@ -446,13 +562,46 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         toggles.insert(k.clone(), v.clone());
     }
 
-    let before_text = req.input_text.clone().unwrap_or_else(|| {
-        if !doc.first_message.is_empty() {
-            doc.first_message.clone()
-        } else {
-            req.message.clone()
-        }
-    });
+    let use_risup_prompts = doc.kind == ArtifactKind::Risup
+        && req.input_text.is_none()
+        && !doc.prompts.is_empty();
+
+    let before_text = if let Some(ref explicit) = req.input_text {
+        explicit.clone()
+    } else if use_risup_prompts {
+        let pid = req.prompt_id.as_deref().unwrap_or("");
+        doc.prompts
+            .iter()
+            .filter(|p| matches_prompt_filter(p, pid))
+            .filter_map(|p| {
+                if !p.text.is_empty() {
+                    Some(p.text.as_str())
+                } else {
+                    p.inner_format.as_deref().filter(|s| !s.is_empty())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else if doc.kind == ArtifactKind::Risup {
+        [
+            doc.description.as_str(),
+            doc.global_note.as_str(),
+            doc.first_message.as_str(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    } else if !doc.first_message.is_empty() {
+        doc.first_message.clone()
+    } else if doc.kind == ArtifactKind::Risum
+        && req.message.is_empty()
+        && !doc.background_html.is_empty()
+    {
+        doc.background_html.clone()
+    } else {
+        req.message.clone()
+    };
 
     let (after_lua, lua_logs, trigger_traces, lua_error) =
         if req.run_lua && (!doc.lua_triggers.is_empty() || !doc.trigger_scripts.is_empty()) {
@@ -532,14 +681,72 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         }
     }
 
-    let after_cbs = eval_cbs_text_with_temp(
-        &after_lua,
-        &doc.manifest.name,
-        &req.user_name,
-        &mut vars,
-        &mut temp_vars,
-        &toggles,
-    );
+    let mut prompt_blocks = Vec::new();
+    let after_cbs = if use_risup_prompts && after_lua == before_text {
+        let pid = req.prompt_id.as_deref().unwrap_or("");
+        let mut rendered_chunks = Vec::new();
+        for p in doc
+            .prompts
+            .iter()
+            .filter(|p| matches_prompt_filter(p, pid))
+        {
+            let raw_src = if !p.text.is_empty() {
+                Some(p.text.as_str())
+            } else {
+                p.inner_format.as_deref().filter(|s| !s.is_empty())
+            };
+            if let Some(src) = raw_src {
+                let rendered = eval_cbs_text_with_temp(
+                    src,
+                    &doc.manifest.name,
+                    &req.user_name,
+                    &mut vars,
+                    &mut temp_vars,
+                    &toggles,
+                );
+                let active = !rendered.trim().is_empty();
+                let tok = if active {
+                    estimate_tokens(&rendered)
+                } else {
+                    0
+                };
+                if active {
+                    rendered_chunks.push(rendered.clone());
+                }
+                prompt_blocks.push(SimulatedPromptBlock {
+                    id: p.id.clone(),
+                    file_path: p.file_path.clone(),
+                    block_type: p.block_type.clone(),
+                    role: p.role.clone(),
+                    name: p.name.clone(),
+                    active,
+                    rendered_text: rendered,
+                    estimated_tokens: tok,
+                });
+            } else {
+                prompt_blocks.push(SimulatedPromptBlock {
+                    id: p.id.clone(),
+                    file_path: p.file_path.clone(),
+                    block_type: p.block_type.clone(),
+                    role: p.role.clone(),
+                    name: p.name.clone(),
+                    active: true,
+                    rendered_text: String::new(),
+                    estimated_tokens: 0,
+                });
+            }
+        }
+        rendered_chunks.join("\n\n")
+    } else {
+        eval_cbs_text_with_temp(
+            &after_lua,
+            &doc.manifest.name,
+            &req.user_name,
+            &mut vars,
+            &mut temp_vars,
+            &toggles,
+        )
+    };
 
     let mut current = after_cbs.clone();
     let mut applied_regex = Vec::new();
@@ -586,6 +793,7 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
 
     SimulateResult {
         active_lore,
+        prompt_blocks,
         before_text,
         after_lua,
         after_cbs,
@@ -800,5 +1008,70 @@ mod tests {
             res.resolved_variables.get("hp").map(String::as_str),
             Some("90")
         );
+    }
+
+    #[test]
+    fn evaluates_risup_prompt_blocks_and_batch_toggle_cases() {
+        use crate::workspace::PromptBlockItem;
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Risup,
+            manifest: WorkspaceManifest {
+                name: "Pheme".into(),
+                ..Default::default()
+            },
+            toggles: "cot=추론=select=끄기,켜기\n".into(),
+            prompts: vec![
+                PromptBlockItem {
+                    id: "p_core".into(),
+                    file_path: "prompts/01-core.md".into(),
+                    block_type: "plain".into(),
+                    name: Some("Core".into()),
+                    text: "{{settempvar::ver::6}}Core v{{gettempvar::ver}}".into(),
+                    ..Default::default()
+                },
+                PromptBlockItem {
+                    id: "p_cot".into(),
+                    file_path: "prompts/02-cot.md".into(),
+                    block_type: "cot".into(),
+                    name: Some("CoT".into()),
+                    text: "{{#when::cot::tis::1}}Think step by step (v{{gettempvar::ver}}){{/when}}".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut on_toggles = BTreeMap::new();
+        on_toggles.insert("cot".into(), "1".into());
+        let batch = simulate_document_batch(
+            &doc,
+            &SimulateRequest::default(),
+            &[
+                SimulateCaseOverride {
+                    label: "cot_off".into(),
+                    ..Default::default()
+                },
+                SimulateCaseOverride {
+                    label: "cot_on".into(),
+                    toggles: on_toggles,
+                    ..Default::default()
+                },
+            ],
+        );
+
+        assert_eq!(batch.len(), 2);
+        let (_, off_res) = &batch[0];
+        assert_eq!(off_res.prompt_blocks.len(), 2);
+        assert!(off_res.prompt_blocks[0].active);
+        assert!(!off_res.prompt_blocks[1].active);
+        assert_eq!(off_res.after_cbs, "Core v6");
+
+        let (_, on_res) = &batch[1];
+        assert!(on_res.prompt_blocks[1].active);
+        assert_eq!(
+            on_res.after_cbs,
+            "Core v6\n\nThink step by step (v6)"
+        );
+        assert!(on_res.estimated_tokens > off_res.estimated_tokens);
     }
 }

@@ -1,7 +1,7 @@
 use crate::{
     cbs::{analyze_cbs, Severity},
     codec_charx::normalize_regex_type,
-    lua_analysis::analyze_lua,
+    lua_analysis::{analyze_lua_detailed, LuaVarWritePattern},
     simulate::{compile_fancy_regex, parse_default_toggles, parse_default_vars},
     workspace::{load_workspace, ArtifactKind, WorkspaceDocument},
     Result,
@@ -10,8 +10,12 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    path::Path,
-    sync::OnceLock,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,8 +98,199 @@ pub fn diagnose_workspace(workspace_dir: &Path) -> Result<DiagnosisReport> {
     Ok(diagnose_document(&doc))
 }
 
+pub(crate) fn parallel_map<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if items.len() == 1 {
+        return vec![f(&items[0])];
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(items.len());
+
+    let next_idx = AtomicUsize::new(0);
+    let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    let slots_mutex = std::sync::Mutex::new(&mut slots);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                let val = f(&items[idx]);
+                if let Ok(mut guard) = slots_mutex.lock() {
+                    guard[idx] = Some(val);
+                }
+            });
+        }
+    });
+
+    slots.into_iter().map(|opt| opt.expect("worker slot filled")).collect()
+}
+
+pub fn discover_workspaces(root_dir: &Path) -> Result<Vec<PathBuf>> {
+    if root_dir.join("uifumi.yaml").is_file() {
+        return Ok(vec![root_dir.to_path_buf()]);
+    }
+    let mut out = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        if dir.join("uifumi.yaml").is_file() {
+            out.push(dir.to_path_buf());
+            return Ok(());
+        }
+        let mut children: Vec<PathBuf> = fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|ent| ent.path()))
+            .filter(|p| {
+                if !p.is_dir() {
+                    return false;
+                }
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                    return false;
+                };
+                !name.starts_with('.')
+                    && !matches!(name, "node_modules" | "target" | "dist")
+            })
+            .collect();
+        children.sort();
+        for child in children {
+            walk(&child, out)?;
+        }
+        Ok(())
+    }
+    if root_dir.is_dir() {
+        walk(root_dir, &mut out)?;
+    }
+    Ok(out)
+}
+
+pub fn diagnose_workspaces_parallel(dirs: &[PathBuf]) -> Vec<(PathBuf, Result<DiagnosisReport>)> {
+    parallel_map(dirs, |dir| (dir.clone(), diagnose_workspace(dir)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextCheckMode {
+    Markdown,
+    Html,
+    RegexOut,
+}
+
+fn mask_markdown_code_preserving_lines(text: &str) -> String {
+    if !text.contains('`') && !text.contains("~~~") {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = active_fence {
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run >= fence_len && trimmed[run * fence_ch.len_utf8()..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if let Some(first_ch) = trimmed.chars().next() {
+            if first_ch == '`' || first_ch == '~' {
+                let run = trimmed.chars().take_while(|&c| c == first_ch).count();
+                if run >= 3 {
+                    let rest = &trimmed[run..];
+                    if first_ch != '`' || !rest.contains('`') {
+                        active_fence = Some((first_ch, run));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if !line.contains('`') {
+            out.push_str(line);
+            continue;
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let mut tick_len = 1usize;
+                while i + tick_len < bytes.len() && bytes[i + tick_len] == b'`' {
+                    tick_len += 1;
+                }
+                let content_start = i + tick_len;
+                let mut j = content_start;
+                let mut closed_at = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let mut close_len = 1usize;
+                        while j + close_len < bytes.len() && bytes[j + close_len] == b'`' {
+                            close_len += 1;
+                        }
+                        if close_len == tick_len {
+                            closed_at = Some(j + close_len);
+                            break;
+                        }
+                        j += close_len;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if let Some(end_pos) = closed_at {
+                    for _ in i..end_pos {
+                        out.push(' ');
+                    }
+                    i = end_pos;
+                    continue;
+                }
+                for _ in 0..tick_len {
+                    out.push('`');
+                }
+                i = content_start;
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    out
+}
+
+fn is_placeholder_or_dynamic_asset_ref(raw: &str, mode: TextCheckMode) -> bool {
+    if mode == TextCheckMode::RegexOut && raw.contains('$') {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix('$') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    (raw.contains('{') && raw.contains('}'))
+        || (raw.contains('<') && raw.contains('>'))
+        || raw.contains("...")
+        || raw.contains('…')
+        || raw.contains('*')
+}
+
 struct DiagnoseAccum {
     defined_chat_vars: HashSet<String>,
+    dynamic_chat_writes: Vec<LuaVarWritePattern>,
     defined_temp_vars: HashSet<String>,
     var_refs: BTreeMap<String, Vec<VarLocation>>,
     findings: Vec<DiagnosticFinding>,
@@ -104,6 +299,7 @@ struct DiagnoseAccum {
 fn check_text_block(
     file: String,
     text: &str,
+    mode: TextCheckMode,
     asset_keys: &HashSet<String>,
     acc: &mut DiagnoseAccum,
 ) {
@@ -138,7 +334,15 @@ fn check_text_block(
         });
     }
 
-    for (idx, line) in text.lines().enumerate() {
+    let masked_owned;
+    let asset_scan_text = if mode == TextCheckMode::Markdown {
+        masked_owned = mask_markdown_code_preserving_lines(text);
+        masked_owned.as_str()
+    } else {
+        text
+    };
+
+    for (idx, line) in asset_scan_text.lines().enumerate() {
         for cap in asset_ref_re().captures_iter(line) {
             let raw = cap
                 .get(1)
@@ -157,7 +361,7 @@ fn check_text_block(
                 continue;
             }
             let norm = normalize_asset_ref(raw);
-            if !asset_keys.contains(&norm) {
+            if !asset_keys.contains(&norm) && !is_placeholder_or_dynamic_asset_ref(raw, mode) {
                 acc.findings.push(DiagnosticFinding {
                     section: "assets".into(),
                     code: "assets.missing-reference".into(),
@@ -185,6 +389,7 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
 
     let mut acc = DiagnoseAccum {
         defined_chat_vars,
+        dynamic_chat_writes: Vec::new(),
         defined_temp_vars: HashSet::new(),
         var_refs: BTreeMap::new(),
         findings: Vec::new(),
@@ -206,20 +411,57 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
     }
 
     let (desc_label, first_label) = root_doc_labels(doc.kind);
-    check_text_block(desc_label.into(), &doc.description, &asset_keys, &mut acc);
-    check_text_block(first_label.into(), &doc.first_message, &asset_keys, &mut acc);
-    check_text_block("global-note.md".into(), &doc.global_note, &asset_keys, &mut acc);
-    check_text_block("creator-notes.md".into(), &doc.creator_notes, &asset_keys, &mut acc);
-    check_text_block("example-message.md".into(), &doc.example_message, &asset_keys, &mut acc);
+    check_text_block(
+        desc_label.into(),
+        &doc.description,
+        TextCheckMode::Markdown,
+        &asset_keys,
+        &mut acc,
+    );
+    check_text_block(
+        first_label.into(),
+        &doc.first_message,
+        TextCheckMode::Markdown,
+        &asset_keys,
+        &mut acc,
+    );
+    check_text_block(
+        "global-note.md".into(),
+        &doc.global_note,
+        TextCheckMode::Markdown,
+        &asset_keys,
+        &mut acc,
+    );
+    check_text_block(
+        "creator-notes.md".into(),
+        &doc.creator_notes,
+        TextCheckMode::Markdown,
+        &asset_keys,
+        &mut acc,
+    );
+    check_text_block(
+        "example-message.md".into(),
+        &doc.example_message,
+        TextCheckMode::Markdown,
+        &asset_keys,
+        &mut acc,
+    );
     check_text_block(
         "styles/background.html".into(),
         &doc.background_html,
+        TextCheckMode::Html,
         &asset_keys,
         &mut acc,
     );
 
     for g in &doc.greetings {
-        check_text_block(g.file_path.clone(), &g.content, &asset_keys, &mut acc);
+        check_text_block(
+            g.file_path.clone(),
+            &g.content,
+            TextCheckMode::Markdown,
+            &asset_keys,
+            &mut acc,
+        );
     }
     for lore in &doc.lorebook {
         if lore.mode != "folder" {
@@ -228,7 +470,13 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
             } else {
                 lore.file_path.clone()
             };
-            check_text_block(file.clone(), &lore.content, &asset_keys, &mut acc);
+            check_text_block(
+                file.clone(),
+                &lore.content,
+                TextCheckMode::Markdown,
+                &asset_keys,
+                &mut acc,
+            );
             if lore.use_regex {
                 if !lore.keys.trim().is_empty() {
                     if let Err(err) = compile_fancy_regex(lore.keys.trim(), "i") {
@@ -265,9 +513,15 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
         } else {
             p.file_path.clone()
         };
-        check_text_block(file.clone(), &p.text, &asset_keys, &mut acc);
+        check_text_block(
+            file.clone(),
+            &p.text,
+            TextCheckMode::Markdown,
+            &asset_keys,
+            &mut acc,
+        );
         if let Some(ref inner) = p.inner_format {
-            check_text_block(file, inner, &asset_keys, &mut acc);
+            check_text_block(file, inner, TextCheckMode::Markdown, &asset_keys, &mut acc);
         }
     }
 
@@ -285,9 +539,14 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
             sec.file_path.clone()
         };
         if !sec.content.trim().is_empty() {
-            match analyze_lua(&sec.content) {
-                Ok(hits) => {
-                    for hit in hits {
+            match analyze_lua_detailed(&sec.content) {
+                Ok(report) => {
+                    for pat in report.dynamic_writes {
+                        if !acc.dynamic_chat_writes.contains(&pat) {
+                            acc.dynamic_chat_writes.push(pat);
+                        }
+                    }
+                    for hit in report.hits {
                         if hit.access == "write" {
                             acc.defined_chat_vars.insert(hit.effective_var.clone());
                         }
@@ -376,7 +635,13 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
                 });
             }
         }
-        check_text_block(file, &rule.out_pattern, &asset_keys, &mut acc);
+        check_text_block(
+            file,
+            &rule.out_pattern,
+            TextCheckMode::RegexOut,
+            &asset_keys,
+            &mut acc,
+        );
     }
 
     for trig in &doc.trigger_scripts {
@@ -406,7 +671,12 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
 
     for (var_name, locs) in &acc.var_refs {
         if let Some(first_chat) = locs.iter().find(|l| l.scope == "chat") {
-            if !acc.defined_chat_vars.contains(var_name) {
+            let defined = acc.defined_chat_vars.contains(var_name)
+                || acc
+                    .dynamic_chat_writes
+                    .iter()
+                    .any(|pat| pat.matches(var_name));
+            if !defined {
                 acc.findings.push(DiagnosticFinding {
                     section: "variables".into(),
                     code: "vars.undefined-read".into(),
@@ -551,5 +821,44 @@ mod tests {
             .iter()
             .any(|f| f.code == "regex.invalid-flag"));
         assert!(!rep.findings.iter().any(|f| f.code == "regex.invalid-type"));
+    }
+
+    #[test]
+    fn ignores_markdown_code_examples_regex_backrefs_placeholders_and_dynamic_lua_writes() {
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            global_note: "- Use `<img src=\"{이름}_{복장}_{감정}\">` or `{{img::TAG}}`.\n```html\n<img src=\"example_only.png\">\n```\n<img src=\"real_missing.png\"> {{getvar::cv_riha_desire}} {{getvar::cv_riha_typo}}".into(),
+            lua_triggers: vec![LuaTriggerItem {
+                file_path: "scripts/lua/affection.lua".into(),
+                content: "setChatVar(id, \"cv_\" .. c.key .. \"_desire\", 10)\n".into(),
+                ..Default::default()
+            }],
+            regex_scripts: vec![RegexItem {
+                file_path: "scripts/regex/img.yaml".into(),
+                regex_type: "editdisplay".into(),
+                in_pattern: r"\[IMG:([^\]]+)\]".into(),
+                out_pattern: "<img src=\"$1\"> {{img::$1}}".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rep = diagnose_document(&doc);
+        let asset_warnings: Vec<&DiagnosticFinding> = rep
+            .findings
+            .iter()
+            .filter(|f| f.code == "assets.missing-reference")
+            .collect();
+        assert_eq!(asset_warnings.len(), 1);
+        assert!(asset_warnings[0].message.contains("real_missing.png"));
+        assert_eq!(asset_warnings[0].line, 5);
+
+        let var_warnings: Vec<&DiagnosticFinding> = rep
+            .findings
+            .iter()
+            .filter(|f| f.code == "vars.undefined-read")
+            .collect();
+        assert_eq!(var_warnings.len(), 1);
+        assert!(var_warnings[0].message.contains("cv_riha_typo"));
     }
 }

@@ -1032,6 +1032,60 @@ fn sync_content_assets_in_place(
     Ok(Some(()))
 }
 
+fn reconcile_risup_values(toggles_text: &str, existing_values: &Value) -> Value {
+    let existing_obj = existing_values.as_object();
+    let mut next = serde_json::Map::new();
+
+    for raw_line in toggles_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('=') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('=').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let key = parts[0].trim();
+        if key.is_empty() {
+            continue;
+        }
+        let kind = parts.get(2).map(|s| s.trim()).unwrap_or("check");
+        if matches!(kind, "group" | "groupEnd" | "divider" | "caption") {
+            continue;
+        }
+
+        let prev_str = existing_obj.and_then(|m| m.get(key)).map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => if *b { "1".into() } else { "0".into() },
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        });
+
+        let resolved = match kind {
+            "text" | "textarea" => prev_str.unwrap_or_default(),
+            "select" => {
+                let opt_str = parts.get(3..).map(|s| s.join("=")).unwrap_or_default();
+                let opt_count = if opt_str.is_empty() {
+                    0
+                } else {
+                    opt_str.split(',').count()
+                };
+                match prev_str.as_deref().and_then(|s| s.parse::<usize>().ok()) {
+                    Some(idx) if opt_count > 0 && idx < opt_count => idx.to_string(),
+                    _ => "0".to_string(),
+                }
+            }
+            _ => match prev_str.as_deref() {
+                Some("1" | "true") => "1".to_string(),
+                _ => "0".to_string(),
+            },
+        };
+        next.insert(key.to_string(), Value::String(resolved));
+    }
+
+    Value::Object(next)
+}
+
 fn try_in_place_sync(
     client: &mut UimoriClient,
     workspace_dir: &Path,
@@ -1059,7 +1113,8 @@ fn try_in_place_sync(
                 .unwrap_or("main")
                 .to_string();
             let mut program = existing.get("program").cloned().unwrap_or_else(|| json!({}));
-            let values = existing.get("values").cloned().unwrap_or_else(|| json!({}));
+            let raw_values = existing.get("values").cloned().unwrap_or_else(|| json!({}));
+            let values = reconcile_risup_values(&doc.toggles, &raw_values);
 
             let mut updated_preset = build_risup_doc_value(&doc, &raw);
             strip_sensitive_keys(&mut updated_preset);
@@ -1085,7 +1140,7 @@ fn try_in_place_sync(
             });
             let payload_bytes = serde_json::to_vec(&save_payload)?;
             let save_resp = client.post_bytes("/api/resources/save", "application/json", &payload_bytes)?;
-            if save_resp.status == 400 || save_resp.status == 404 {
+            if save_resp.status == 404 {
                 return Ok(None);
             }
             let saved = parse_json_or_err(&save_resp, "프리셋 인플레이스 반영")?;
@@ -1271,7 +1326,7 @@ fn try_in_place_sync(
             });
             let payload_bytes = serde_json::to_vec(&save_payload)?;
             let save_resp = client.post_bytes("/api/resources/save", "application/json", &payload_bytes)?;
-            if save_resp.status == 400 || save_resp.status == 404 {
+            if save_resp.status == 404 {
                 return Ok(None);
             }
             let saved = parse_json_or_err(&save_resp, "콘텐츠 인플레이스 반영")?;
@@ -1941,5 +1996,85 @@ mod tests {
             "bot_42",
         );
         assert_eq!(found.as_deref(), Some(ws.as_path()));
+    }
+
+    #[test]
+    fn risup_in_place_sync_reconciles_values_and_surfaces_http_400_without_duplicating() {
+        let reconciled = reconcile_risup_values(
+            "=Group=group\nmode=모드=select=RP,소설\ncot=추론=check\nnote=메모=text\n=End=groupEnd\n",
+            &json!({
+                "removed_old_key": "1",
+                "mode": "9",
+                "cot": true,
+                "note": "hello"
+            }),
+        );
+        assert_eq!(
+            reconciled,
+            json!({
+                "mode": "0",
+                "cot": "1",
+                "note": "hello"
+            })
+        );
+
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Risup, "MockPreset").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        save_uimori_link(
+            dir,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "prompt-preset".into(),
+                target_id: "preset_existing".into(),
+                title: "MockPreset".into(),
+                last_revision: Some(1),
+                asset_hashes: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock preset server timed out");
+                let resp = match (req.method().as_str(), req.url()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    ("GET", "/api/resources/prompt-preset/preset_existing") => {
+                        tiny_http::Response::from_string(
+                            r#"{"id":"preset_existing","revision":1,"role":"main","program":{"version":1,"nativeRisuPreset":{"version":1,"preset":{}}},"values":{"stale_key":"1"}}"#,
+                        )
+                    }
+                    ("POST", "/api/resources/save") => tiny_http::Response::from_string(
+                        r#"{"message":"validation failed"}"#,
+                    )
+                    .with_status_code(400),
+                    other => panic!("Unexpected fallback request (should not duplicate!): {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let err = push_to_uimori(
+            dir,
+            &UimoriPushRequest {
+                base_url,
+                access_token: None,
+                create_chat: false,
+            },
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(err.to_string().contains("400"));
+        assert_eq!(get_uimori_link(dir).unwrap().target_id, "preset_existing");
     }
 }

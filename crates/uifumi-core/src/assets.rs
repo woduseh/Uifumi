@@ -67,53 +67,65 @@ pub fn optimize_assets_webp(workspace_dir: &Path) -> Result<WebpOptimizeReport> 
 
     let mut ref_replacements: Vec<AssetRefReplacement> = Vec::new();
 
-    for asset in &assets {
-        // image 0.25 uses pure-Rust image-webp (lossless-only), so only convert lossless inputs.
-        if asset.is_icon || !matches!(asset.ext.as_str(), "png" | "bmp") {
+    let candidates: Vec<&AssetEntry> = assets
+        .iter()
+        .filter(|asset| {
+            // image 0.25 uses pure-Rust image-webp (lossless-only), so only convert lossless inputs.
+            if asset.is_icon || !matches!(asset.ext.as_str(), "png" | "bmp") {
+                return false;
+            }
+            let full_path =
+                workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            !full_path.with_extension("webp").exists()
+        })
+        .collect();
+
+    let encoded_results: Vec<Option<(Vec<u8>, u64)>> =
+        crate::diagnose::parallel_map(&candidates, |asset| {
+            let full_path =
+                workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let orig_bytes = fs::read(&full_path).ok()?;
+            let img = image::load_from_memory(&orig_bytes).ok()?;
+            let mut webp_buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut webp_buf, image::ImageFormat::WebP).ok()?;
+            let new_bytes = webp_buf.into_inner();
+            if new_bytes.len() < orig_bytes.len() {
+                let diff = (orig_bytes.len() - new_bytes.len()) as u64;
+                Some((new_bytes, diff))
+            } else {
+                None
+            }
+        });
+
+    for (asset, encoded) in candidates.into_iter().zip(encoded_results) {
+        let Some((new_bytes, diff)) = encoded else {
             continue;
-        }
+        };
         let full_path = workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
         let new_path = full_path.with_extension("webp");
         if new_path.exists() {
             continue;
         }
-        let Ok(orig_bytes) = fs::read(&full_path) else {
-            continue;
-        };
-        let Ok(img) = image::load_from_memory(&orig_bytes) else {
-            continue;
-        };
-        let mut webp_buf = std::io::Cursor::new(Vec::new());
-        if img
-            .write_to(&mut webp_buf, image::ImageFormat::WebP)
-            .is_err()
-        {
-            continue;
-        }
-        let new_bytes = webp_buf.into_inner();
-        if new_bytes.len() < orig_bytes.len() {
-            write_atomic(&new_path, &new_bytes)?;
-            let _ = fs::remove_file(&full_path);
-            let new_rel = asset
-                .path
-                .rsplit_once('.')
-                .map(|(stem, _)| format!("{stem}.webp"))
-                .unwrap_or_else(|| format!("{}.webp", asset.path));
-            let diff = (orig_bytes.len() - new_bytes.len()) as u64;
-            saved_bytes += diff;
-            converted += 1;
-            details.push(format!("{} -> {} (-{} bytes)", asset.path, new_rel, diff));
-            renamed_paths.push((asset.path.clone(), new_rel.clone()));
-            ref_replacements.push(AssetRefReplacement {
-                old_stem: asset.name.clone(),
-                new_stem: asset.name.clone(),
-                old_filename: format!("{}.{}", asset.name, asset.ext),
-                new_filename: format!("{}.webp", asset.name),
-                old_rel: asset.path.clone(),
-                new_rel: new_rel.clone(),
-            });
-            path_renames.insert(asset.path.clone(), new_rel);
-        }
+        write_atomic(&new_path, &new_bytes)?;
+        let _ = fs::remove_file(&full_path);
+        let new_rel = asset
+            .path
+            .rsplit_once('.')
+            .map(|(stem, _)| format!("{stem}.webp"))
+            .unwrap_or_else(|| format!("{}.webp", asset.path));
+        saved_bytes += diff;
+        converted += 1;
+        details.push(format!("{} -> {} (-{} bytes)", asset.path, new_rel, diff));
+        renamed_paths.push((asset.path.clone(), new_rel.clone()));
+        ref_replacements.push(AssetRefReplacement {
+            old_stem: asset.name.clone(),
+            new_stem: asset.name.clone(),
+            old_filename: format!("{}.{}", asset.name, asset.ext),
+            new_filename: format!("{}.webp", asset.name),
+            old_rel: asset.path.clone(),
+            new_rel: new_rel.clone(),
+        });
+        path_renames.insert(asset.path.clone(), new_rel);
     }
 
     if !path_renames.is_empty() {
@@ -424,6 +436,14 @@ fn write_imported_asset(
     Ok((rel_path, final_ext == "webp" && orig_ext != "webp", saved))
 }
 
+struct PreparedImportAsset {
+    orig_stem: String,
+    final_bytes: Vec<u8>,
+    final_ext: String,
+    did_webp: bool,
+    saved: u64,
+}
+
 pub fn import_asset_files(
     workspace_dir: &Path,
     source_paths: &[String],
@@ -435,23 +455,74 @@ pub fn import_asset_files(
     let mut converted_webp = 0usize;
     let mut saved_bytes = 0u64;
 
-    for src in source_paths {
-        let p = Path::new(src);
-        if !p.is_file() {
-            continue;
+    let valid_paths: Vec<&Path> = source_paths
+        .iter()
+        .map(Path::new)
+        .filter(|p| p.is_file())
+        .collect();
+
+    let prepared: Vec<Result<PreparedImportAsset>> =
+        crate::diagnose::parallel_map(&valid_paths, |p| {
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("asset.png");
+            let bytes = fs::read(p)?;
+            let orig_stem = Path::new(fname)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("asset")
+                .to_string();
+            let orig_ext = Path::new(fname)
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| detect_magic_ext(&bytes).to_string());
+            let (final_bytes, final_ext, saved) =
+                maybe_convert_to_webp(&bytes, &orig_ext, convert_webp);
+            let did_webp = final_ext == "webp" && orig_ext != "webp";
+            Ok(PreparedImportAsset {
+                orig_stem,
+                final_bytes,
+                final_ext,
+                did_webp,
+                saved,
+            })
+        });
+
+    let sub = safe_asset_subdir(subdir);
+    let target_dir = workspace_dir.join("assets").join(sub);
+    if !prepared.is_empty() {
+        fs::create_dir_all(&target_dir)?;
+    }
+
+    for item_res in prepared {
+        let item = item_res?;
+        let clean_stem = sanitize_slug(&item.orig_stem, "asset");
+        let mut candidate_stem = clean_stem.clone();
+        let mut counter = 2usize;
+        let mut dest = target_dir.join(format!("{candidate_stem}.{}", item.final_ext));
+        while dest.exists() {
+            candidate_stem = format!("{clean_stem}_{counter}");
+            dest = target_dir.join(format!("{candidate_stem}.{}", item.final_ext));
+            counter += 1;
         }
-        let fname = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("asset.png");
-        let bytes = fs::read(p)?;
-        let (rel, did_webp, saved) =
-            write_imported_asset(workspace_dir, subdir, fname, &bytes, convert_webp, &mut raw)?;
+        write_atomic(&dest, &item.final_bytes)?;
+        let rel = format!("assets/{sub}/{candidate_stem}.{}", item.final_ext);
+        if matches!(raw.kind, Some(crate::workspace::ArtifactKind::Risum)) {
+            raw.risum_asset_map.push(RisumAssetRecord {
+                name: candidate_stem,
+                ext: item.final_ext,
+                file_path: rel.clone(),
+                uri: String::new(),
+            });
+        }
         imported.push(rel);
-        if did_webp {
+        if item.did_webp {
             converted_webp += 1;
         }
-        saved_bytes += saved;
+        saved_bytes += item.saved;
     }
 
     if !imported.is_empty() && matches!(raw.kind, Some(crate::workspace::ArtifactKind::Risum)) {
@@ -506,117 +577,175 @@ pub fn import_asset_bytes(
     })
 }
 
-pub fn rename_workspace_asset(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchAssetRenameReport {
+    pub renamed: Vec<(String, String)>,
+    pub updated_files: Vec<String>,
+    pub occurrences: usize,
+}
+
+pub fn rename_workspace_assets_batch(
     workspace_dir: &Path,
-    rel_path: &str,
-    new_stem: &str,
-) -> Result<AssetRenameReport> {
-    let norm_rel = sanitize_rel_path(rel_path)?;
-    if !norm_rel.starts_with("assets/") {
-        return Err(UifumiError::Format("잘못된 에셋 경로입니다.".into()));
-    }
-    let clean = sanitize_slug(new_stem, "");
-    if clean.is_empty() {
-        return Err(UifumiError::Format("새 에셋 이름이 비어 있습니다.".into()));
-    }
-    let old_full = workspace_dir.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-    if !old_full.is_file() {
-        return Err(UifumiError::Format(format!(
-            "에셋 파일을 찾을 수 없습니다: {norm_rel}"
-        )));
-    }
-    let old_stem = old_full
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let ext = old_full
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("png")
-        .to_ascii_lowercase();
-    let parent = old_full
-        .parent()
-        .ok_or_else(|| UifumiError::Format("상위 경로를 찾을 수 없습니다.".into()))?;
-    let new_full = parent.join(format!("{clean}.{ext}"));
-    if new_full != old_full {
-        let case_only = old_full
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&new_full.to_string_lossy());
-        if case_only {
-            let tmp = parent.join(format!(".uifumi_case_{}.{ext}", Uuid::new_v4()));
-            fs::rename(&old_full, &tmp)?;
-            if let Err(err) = fs::rename(&tmp, &new_full) {
-                let _ = fs::rename(&tmp, &old_full);
-                return Err(err.into());
-            }
-        } else {
-            if new_full.exists() {
-                return Err(UifumiError::Format(format!(
-                    "같은 이름의 에셋이 이미 존재합니다: {clean}.{ext}"
-                )));
-            }
-            fs::rename(&old_full, &new_full)?;
-        }
-    }
-
-    let parent_rel = norm_rel
-        .rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .unwrap_or("assets/other");
-    let new_rel = format!("{parent_rel}/{clean}.{ext}");
-
+    renames: &[(String, String)],
+) -> Result<BatchAssetRenameReport> {
     let mut raw = read_raw_sidecar(workspace_dir);
-    let mut updated = false;
-    for rec in &mut raw.risum_asset_map {
-        if rec.file_path == norm_rel {
-            rec.name = clean.clone();
-            rec.file_path = new_rel.clone();
-            updated = true;
-        }
-    }
-    if updated {
-        write_raw_sidecar(workspace_dir, &raw)?;
-    }
+    let mut raw_updated = false;
+    let mut renamed = Vec::with_capacity(renames.len());
+    let mut replacements = Vec::with_capacity(renames.len());
 
-    let (updated_files, occurrences) = if old_stem != clean || norm_rel != new_rel {
-        rewrite_asset_refs_in_workspace(
-            workspace_dir,
-            &[AssetRefReplacement {
+    for (rel_path, new_stem_raw) in renames {
+        let norm_rel = sanitize_rel_path(rel_path)?;
+        if !norm_rel.starts_with("assets/") {
+            return Err(UifumiError::Format(format!(
+                "잘못된 에셋 경로입니다: {rel_path}"
+            )));
+        }
+        let stem_input = Path::new(new_stem_raw)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(new_stem_raw.as_str());
+        let clean = sanitize_slug(stem_input, "");
+        if clean.is_empty() {
+            return Err(UifumiError::Format("새 에셋 이름이 비어 있습니다.".into()));
+        }
+        let old_full = workspace_dir.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !old_full.is_file() {
+            return Err(UifumiError::Format(format!(
+                "에셋 파일을 찾을 수 없습니다: {norm_rel}"
+            )));
+        }
+        let old_stem = old_full
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let ext = old_full
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let parent = old_full
+            .parent()
+            .ok_or_else(|| UifumiError::Format("상위 경로를 찾을 수 없습니다.".into()))?;
+        let new_full = parent.join(format!("{clean}.{ext}"));
+        if new_full != old_full {
+            let case_only = old_full
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&new_full.to_string_lossy());
+            if case_only {
+                let tmp = parent.join(format!(".uifumi_case_{}.{ext}", Uuid::new_v4()));
+                fs::rename(&old_full, &tmp)?;
+                if let Err(err) = fs::rename(&tmp, &new_full) {
+                    let _ = fs::rename(&tmp, &old_full);
+                    return Err(err.into());
+                }
+            } else {
+                if new_full.exists() {
+                    return Err(UifumiError::Format(format!(
+                        "같은 이름의 에셋이 이미 존재합니다: {clean}.{ext}"
+                    )));
+                }
+                fs::rename(&old_full, &new_full)?;
+            }
+        }
+
+        let parent_rel = norm_rel
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("assets/other");
+        let new_rel = format!("{parent_rel}/{clean}.{ext}");
+
+        for rec in &mut raw.risum_asset_map {
+            if rec.file_path == norm_rel {
+                rec.name = clean.clone();
+                rec.file_path = new_rel.clone();
+                raw_updated = true;
+            }
+        }
+
+        if old_stem != clean || norm_rel != new_rel {
+            replacements.push(AssetRefReplacement {
                 old_stem: old_stem.clone(),
                 new_stem: clean.clone(),
                 old_filename: format!("{old_stem}.{ext}"),
                 new_filename: format!("{clean}.{ext}"),
-                old_rel: norm_rel,
+                old_rel: norm_rel.clone(),
                 new_rel: new_rel.clone(),
-            }],
-        )?
+            });
+        }
+        renamed.push((norm_rel, new_rel));
+    }
+
+    if raw_updated {
+        write_raw_sidecar(workspace_dir, &raw)?;
+    }
+
+    let (updated_files, occurrences) = if !replacements.is_empty() {
+        rewrite_asset_refs_in_workspace(workspace_dir, &replacements)?
     } else {
         (Vec::new(), 0)
     };
 
-    Ok(AssetRenameReport {
-        path: new_rel,
+    Ok(BatchAssetRenameReport {
+        renamed,
         updated_files,
         occurrences,
     })
 }
 
-pub fn delete_workspace_asset(workspace_dir: &Path, rel_path: &str) -> Result<()> {
-    let norm_rel = sanitize_rel_path(rel_path)?;
-    if !norm_rel.starts_with("assets/") {
-        return Err(UifumiError::Format("잘못된 에셋 경로입니다.".into()));
-    }
-    let full = workspace_dir.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-    if full.is_file() {
-        fs::remove_file(&full)?;
-    }
+pub fn rename_workspace_asset(
+    workspace_dir: &Path,
+    rel_path: &str,
+    new_stem: &str,
+) -> Result<AssetRenameReport> {
+    let batch = rename_workspace_assets_batch(
+        workspace_dir,
+        &[(rel_path.to_string(), new_stem.to_string())],
+    )?;
+    let new_rel = batch
+        .renamed
+        .into_iter()
+        .next()
+        .map(|(_, next)| next)
+        .unwrap_or_default();
+    Ok(AssetRenameReport {
+        path: new_rel,
+        updated_files: batch.updated_files,
+        occurrences: batch.occurrences,
+    })
+}
+
+pub fn delete_workspace_assets_batch(
+    workspace_dir: &Path,
+    rel_paths: &[String],
+) -> Result<Vec<String>> {
     let mut raw = read_raw_sidecar(workspace_dir);
     let prev_len = raw.risum_asset_map.len();
-    raw.risum_asset_map.retain(|r| r.file_path != norm_rel);
+    let mut deleted = Vec::with_capacity(rel_paths.len());
+
+    for rel_path in rel_paths {
+        let norm_rel = sanitize_rel_path(rel_path)?;
+        if !norm_rel.starts_with("assets/") {
+            return Err(UifumiError::Format(format!(
+                "잘못된 에셋 경로입니다: {rel_path}"
+            )));
+        }
+        let full = workspace_dir.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if full.is_file() {
+            fs::remove_file(&full)?;
+        }
+        raw.risum_asset_map.retain(|r| r.file_path != norm_rel);
+        deleted.push(norm_rel);
+    }
+
     if raw.risum_asset_map.len() != prev_len {
         write_raw_sidecar(workspace_dir, &raw)?;
     }
+    Ok(deleted)
+}
+
+pub fn delete_workspace_asset(workspace_dir: &Path, rel_path: &str) -> Result<()> {
+    delete_workspace_assets_batch(workspace_dir, &[rel_path.to_string()])?;
     Ok(())
 }
 

@@ -85,7 +85,7 @@ my-bot/
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
 
-파일 읽기·쓰기·검색은 에이전트의 기본 파일 도구에 맡기고, stdio MCP로는 6개 도메인 도구(`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_simulate`, `risu_assets`, `danbooru_tag`)만 제공합니다.
+파일 읽기·쓰기·검색은 에이전트의 기본 파일 도구에 맡기고, stdio MCP로는 6개 도메인 도구(`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_simulate`, `risu_assets`, `danbooru_tag`)만 제공합니다. 이 6개 도구 안에서 공방 `init`과 Uimori `list`/`pull`/`push` 직결, 멀티코어 병렬 배치 진단·왕복 검증·`diff`, `.risup` 프롬프트 블록 및 다중 토글 `cases` 배치 시뮬레이션, 단일 패스 배치 에셋 리네임·병렬 WebP 최적화, 배치·퍼지 Danbooru 태그 검색을 모두 처리합니다.
 
 ```json
 {

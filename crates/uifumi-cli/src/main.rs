@@ -13,9 +13,11 @@ use std::{
     time::Duration,
 };
 use uifumi_core::{
-    diagnose::diagnose_workspace,
+    diagnose::{diagnose_workspace, diagnose_workspaces_parallel, discover_workspaces},
     diff::{diff_targets, format_diff_report_text},
-    doctor::{format_roundtrip_report_text, verify_archive_roundtrip, verify_workspace_roundtrip},
+    doctor::{
+        format_roundtrip_report_text, verify_targets_roundtrip_parallel,
+    },
     refactor::rename_workspace_variable,
     simulate::{simulate_workspace, SimulateRequest},
     uimori::{
@@ -133,10 +135,11 @@ enum Commands {
         #[arg(long, default_value = "새 작품")]
         name: String,
     },
-    /// 공방 정적 진단(CBS·Lua·정규식·에셋·변수)을 수행합니다. 오류 발견 시 종료 코드 1을 반환합니다.
+    /// 공방 정적 진단(CBS·Lua·정규식·에셋·변수)을 단건 또는 병렬 일괄 수행합니다. 오류 발견 시 종료 코드 1을 반환합니다.
     Diagnose {
-        /// 진단할 공방 폴더 경로
-        workspace_dir: PathBuf,
+        /// 진단할 공방 폴더(또는 상위 폴더) 경로 목록
+        #[arg(required = true)]
+        targets: Vec<PathBuf>,
         /// 결과를 JSON 형식으로 출력
         #[arg(long)]
         json: bool,
@@ -284,19 +287,25 @@ fn collect_doctor_targets(raw_targets: &[PathBuf]) -> Vec<PathBuf> {
         if p.is_dir() {
             if p.join("uifumi.yaml").exists() {
                 out.push(p.clone());
-            } else if let Ok(entries) = fs::read_dir(p) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    let child = entry.path();
-                    if child.is_file() {
-                        let ext = child
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        if matches!(ext.as_str(), "charx" | "risum" | "risup" | "png" | "json") {
-                            out.push(child);
+            } else {
+                if let Ok(entries) = fs::read_dir(p) {
+                    for entry in entries.filter_map(|e| e.ok()) {
+                        let child = entry.path();
+                        if child.is_file() {
+                            let ext = child
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if matches!(ext.as_str(), "charx" | "risum" | "risup" | "png" | "json")
+                            {
+                                out.push(child);
+                            }
                         }
                     }
+                }
+                if let Ok(discovered) = discover_workspaces(p) {
+                    out.extend(discovered);
                 }
             }
         } else {
@@ -406,35 +415,104 @@ fn main() -> ExitCode {
         } => init_workspace(&workspace_dir, kind.into(), &name)
             .map_err(|e| e.to_string())
             .and_then(|doc| print_json!(&uifumi_core::workspace::summarize(&doc))),
-        Commands::Diagnose {
-            workspace_dir,
-            json,
-        } => diagnose_workspace(&workspace_dir)
-            .map_err(|e| e.to_string())
-            .and_then(|report| {
-                if json {
-                    print_json!(&report)?;
-                } else {
-                    println!(
-                        "진단 완료: 오류 {}건, 경고 {}건",
-                        report.error_count, report.warning_count
-                    );
-                    for f in &report.findings {
-                        println!(
-                            "  [{:?}] {}:{}:{} ({}) {}",
-                            f.severity, f.file, f.line, f.column, f.code, f.message
-                        );
+        Commands::Diagnose { targets, json } => {
+            if targets.len() == 1 && targets[0].join("uifumi.yaml").is_file() {
+                diagnose_workspace(&targets[0])
+                    .map_err(|e| e.to_string())
+                    .and_then(|report| {
+                        if json {
+                            print_json!(&report)?;
+                        } else {
+                            println!(
+                                "진단 완료: 오류 {}건, 경고 {}건",
+                                report.error_count, report.warning_count
+                            );
+                            for f in &report.findings {
+                                println!(
+                                    "  [{:?}] {}:{}:{} ({}) {}",
+                                    f.severity, f.file, f.line, f.column, f.code, f.message
+                                );
+                            }
+                        }
+                        if report.error_count > 0 {
+                            Err(format!(
+                                "진단 오류 {}건이 발견되었습니다.",
+                                report.error_count
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    })
+            } else {
+                let mut dirs = Vec::new();
+                for t in &targets {
+                    if t.join("uifumi.yaml").is_file() {
+                        dirs.push(t.clone());
+                    } else {
+                        match discover_workspaces(t) {
+                            Ok(found) if !found.is_empty() => dirs.extend(found),
+                            _ => dirs.push(t.clone()),
+                        }
                     }
                 }
-                if report.error_count > 0 {
-                    Err(format!(
-                        "진단 오류 {}건이 발견되었습니다.",
-                        report.error_count
-                    ))
+                let results = diagnose_workspaces_parallel(&dirs);
+                let mut total_errors = 0usize;
+                let mut json_items = Vec::with_capacity(results.len());
+                for (dir, r) in results {
+                    match r {
+                        Ok(rep) => {
+                            total_errors += rep.error_count;
+                            if json {
+                                json_items.push(json!({
+                                    "workspace_dir": dir.display().to_string(),
+                                    "ok": rep.ok,
+                                    "error_count": rep.error_count,
+                                    "warning_count": rep.warning_count,
+                                    "findings": rep.findings,
+                                }));
+                            } else {
+                                println!(
+                                    "[{}] {} (오류 {}건, 경고 {}건)",
+                                    if rep.ok { "PASS" } else { "FAIL" },
+                                    dir.display(),
+                                    rep.error_count,
+                                    rep.warning_count
+                                );
+                                for f in &rep.findings {
+                                    println!(
+                                        "  [{:?}] {}:{}:{} ({}) {}",
+                                        f.severity, f.file, f.line, f.column, f.code, f.message
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            total_errors += 1;
+                            if json {
+                                json_items.push(json!({
+                                    "workspace_dir": dir.display().to_string(),
+                                    "ok": false,
+                                    "error": err.to_string(),
+                                }));
+                            } else {
+                                eprintln!("[ERROR] {}: {err}", dir.display());
+                            }
+                        }
+                    }
+                }
+                if json {
+                    if let Err(e) = print_json!(&json_items) {
+                        eprintln!("오류: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                if total_errors > 0 {
+                    Err(format!("일괄 진단에서 총 {total_errors}건의 오류가 발견되었습니다."))
                 } else {
                     Ok(())
                 }
-            }),
+            }
+        }
         Commands::Doctor { targets, json } => {
             let expanded = collect_doctor_targets(&targets);
             if expanded.is_empty() {
@@ -442,12 +520,7 @@ fn main() -> ExitCode {
             } else {
                 let mut json_reports: Vec<Value> = Vec::new();
                 let mut any_failed = false;
-                for p in expanded {
-                    let r = if p.is_dir() {
-                        verify_workspace_roundtrip(&p)
-                    } else {
-                        verify_archive_roundtrip(&p)
-                    };
+                for (p, r) in verify_targets_roundtrip_parallel(&expanded) {
                     match r {
                         Ok(rep) => {
                             if !rep.ok {
@@ -516,6 +589,7 @@ fn main() -> ExitCode {
                     variables,
                     toggles,
                     input_text: input,
+                    prompt_id: None,
                     run_lua: !no_lua,
                     lua_event: lua_event.map(|ev| ev.as_str().into()),
                 };

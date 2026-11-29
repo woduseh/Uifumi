@@ -194,12 +194,14 @@ export interface SimulateRequest {
   variables: Record<string, string>;
   toggles: Record<string, string>;
   input_text?: string | null;
+  prompt_id?: string | null;
   run_lua: boolean;
   lua_event?: string | null;
 }
 
 export interface SimulateResult {
   active_lore: Array<ActivatedLore>;
+  prompt_blocks?: Array<SimulatedPromptBlock>;
   before_text: string;
   after_lua: string;
   after_cbs: string;
@@ -209,6 +211,17 @@ export interface SimulateResult {
   lua_error?: string;
   trigger_traces: Array<TriggerTrace>;
   resolved_variables: Record<string, string>;
+  estimated_tokens: number;
+}
+
+export interface SimulatedPromptBlock {
+  id: string;
+  file_path: string;
+  type: string;
+  role?: string;
+  name?: string;
+  active: boolean;
+  rendered_text: string;
   estimated_tokens: number;
 }
 

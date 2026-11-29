@@ -1,7 +1,7 @@
 use full_moon::{
     ast::{
-        Assignment, Call, Expression, FunctionArgs, FunctionCall, FunctionDeclaration, Index,
-        Prefix, Suffix, Var,
+        Assignment, BinOp, Call, Expression, FunctionArgs, FunctionCall, FunctionDeclaration,
+        Index, Prefix, Suffix, Var,
     },
     visitors::Visitor,
 };
@@ -59,9 +59,174 @@ fn unquote_lua_literal(raw_slice: &str) -> Option<(String, &'static str, &'stati
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaVarWritePattern {
+    pub scope: &'static str,
+    pub starts_with_lit: bool,
+    pub ends_with_lit: bool,
+    pub literals: Vec<String>,
+}
+
+impl LuaVarWritePattern {
+    pub fn matches(&self, var_name: &str) -> bool {
+        if self.literals.is_empty() {
+            return false;
+        }
+        let mut rem = var_name;
+        let mut start_idx = 0usize;
+        let mut end_idx = self.literals.len();
+
+        if self.starts_with_lit {
+            let first = &self.literals[0];
+            let Some(stripped) = rem.strip_prefix(first.as_str()) else {
+                return false;
+            };
+            rem = stripped;
+            start_idx = 1;
+            if end_idx == 1 {
+                return !self.ends_with_lit || rem.is_empty();
+            }
+        }
+
+        if self.ends_with_lit && end_idx > start_idx {
+            let last = &self.literals[end_idx - 1];
+            let Some(stripped) = rem.strip_suffix(last.as_str()) else {
+                return false;
+            };
+            rem = stripped;
+            end_idx -= 1;
+        }
+
+        for mid in &self.literals[start_idx..end_idx] {
+            let Some(pos) = rem.find(mid.as_str()) else {
+                return false;
+            };
+            rem = &rem[pos + mid.len()..];
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LuaAnalysisReport {
+    pub hits: Vec<LuaVarHit>,
+    pub dynamic_writes: Vec<LuaVarWritePattern>,
+}
+
+enum ConcatPart {
+    Lit(String),
+    Dyn,
+}
+
+fn collect_concat_parts(source: &str, expr: &Expression, parts: &mut Vec<ConcatPart>) {
+    match expr {
+        Expression::Parentheses { expression, .. } => {
+            collect_concat_parts(source, expression, parts);
+        }
+        Expression::BinaryOperator {
+            lhs,
+            binop: BinOp::TwoDots(_),
+            rhs,
+        } => {
+            collect_concat_parts(source, lhs, parts);
+            collect_concat_parts(source, rhs, parts);
+        }
+        Expression::String(str_tok) => {
+            let tok = str_tok.token();
+            let start = tok.start_position().bytes();
+            let end = tok.end_position().bytes();
+            if start < end && end <= source.len() {
+                if let Some((lit, _, _)) = unquote_lua_literal(&source[start..end]) {
+                    if !lit.is_empty() {
+                        if let Some(ConcatPart::Lit(prev)) = parts.last_mut() {
+                            prev.push_str(&lit);
+                        } else {
+                            parts.push(ConcatPart::Lit(lit));
+                        }
+                    }
+                    return;
+                }
+            }
+            if !matches!(parts.last(), Some(ConcatPart::Dyn)) {
+                parts.push(ConcatPart::Dyn);
+            }
+        }
+        _ => {
+            if !matches!(parts.last(), Some(ConcatPart::Dyn)) {
+                parts.push(ConcatPart::Dyn);
+            }
+        }
+    }
+}
+
+fn extract_dynamic_write_pattern(
+    source: &str,
+    fn_name: &str,
+    expr: &Expression,
+) -> Option<LuaVarWritePattern> {
+    let is_state = match fn_name {
+        "setChatVar" | "setChatVarChanged" => false,
+        "setState" | "setStateChanged" => true,
+        _ => return None,
+    };
+    if matches!(expr, Expression::String(_)) {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    collect_concat_parts(source, expr, &mut parts);
+    if parts.is_empty() {
+        return None;
+    }
+
+    let raw_lit_len: usize = parts
+        .iter()
+        .map(|p| match p {
+            ConcatPart::Lit(s) => s.len(),
+            ConcatPart::Dyn => 0,
+        })
+        .sum();
+    if raw_lit_len < 2 {
+        return None;
+    }
+
+    if is_state {
+        match parts.first_mut() {
+            Some(ConcatPart::Lit(first)) => {
+                *first = format!("__{first}");
+            }
+            _ => {
+                parts.insert(0, ConcatPart::Lit("__".to_string()));
+            }
+        }
+    }
+
+    let starts_with_lit = matches!(parts.first(), Some(ConcatPart::Lit(_)));
+    let ends_with_lit = matches!(parts.last(), Some(ConcatPart::Lit(_)));
+    let literals: Vec<String> = parts
+        .into_iter()
+        .filter_map(|p| match p {
+            ConcatPart::Lit(s) if !s.is_empty() => Some(s),
+            _ => None,
+        })
+        .collect();
+
+    if literals.is_empty() {
+        return None;
+    }
+
+    Some(LuaVarWritePattern {
+        scope: "chat",
+        starts_with_lit,
+        ends_with_lit,
+        literals,
+    })
+}
+
 struct LuaVarCollector<'a> {
     source: &'a str,
     hits: Vec<LuaVarHit>,
+    dynamic_writes: Vec<LuaVarWritePattern>,
 }
 
 impl Visitor for LuaVarCollector<'_> {
@@ -76,7 +241,16 @@ impl Visitor for LuaVarCollector<'_> {
         else {
             return;
         };
-        let Some(Expression::String(str_tok)) = arguments.iter().nth(1) else {
+        let Some(arg_expr) = arguments.iter().nth(1) else {
+            return;
+        };
+
+        let Expression::String(str_tok) = arg_expr else {
+            if let Some(pat) = extract_dynamic_write_pattern(self.source, &fn_name, arg_expr) {
+                if !self.dynamic_writes.contains(&pat) {
+                    self.dynamic_writes.push(pat);
+                }
+            }
             return;
         };
 
@@ -194,13 +368,29 @@ pub fn analyze_lua_vars(code: &str) -> Result<Vec<LuaVarHit>, Vec<full_moon::Err
     let mut collector = LuaVarCollector {
         source: code,
         hits: Vec::new(),
+        dynamic_writes: Vec::new(),
     };
     collector.visit_ast(&ast);
     Ok(collector.hits)
 }
 
+pub fn analyze_lua_detailed(code: &str) -> Result<LuaAnalysisReport, Vec<LuaSyntaxError>> {
+    let ast = full_moon::parse(code)
+        .map_err(|errs| errs.iter().map(lua_error_location).collect::<Vec<_>>())?;
+    let mut collector = LuaVarCollector {
+        source: code,
+        hits: Vec::new(),
+        dynamic_writes: Vec::new(),
+    };
+    collector.visit_ast(&ast);
+    Ok(LuaAnalysisReport {
+        hits: collector.hits,
+        dynamic_writes: collector.dynamic_writes,
+    })
+}
+
 pub fn analyze_lua(code: &str) -> Result<Vec<LuaVarHit>, Vec<LuaSyntaxError>> {
-    analyze_lua_vars(code).map_err(|errs| errs.iter().map(lua_error_location).collect())
+    analyze_lua_detailed(code).map(|r| r.hits)
 }
 
 pub fn rename_lua_var(code: &str, old_name: &str, new_name: &str) -> (String, usize) {

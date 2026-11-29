@@ -10,7 +10,7 @@ use crate::{
     doctor::{RoundtripDrift, RoundtripReport},
     lua_eval::TriggerTrace,
     refactor::{AssetRenameReport, VarRenameReport},
-    simulate::{ActivatedLore, SimulateRequest, SimulateResult},
+    simulate::{ActivatedLore, SimulateRequest, SimulateResult, SimulatedPromptBlock},
     uimori::{
         UimoriDeepLink, UimoriLibraryItem, UimoriLinkState, UimoriPullRequest, UimoriPullResult,
         UimoriPushRequest, UimoriPushResult,
@@ -119,6 +119,7 @@ fn render_generated_types() -> String {
     push_decl::<Severity>(&mut entries);
     push_decl::<SimulateRequest>(&mut entries);
     push_decl::<SimulateResult>(&mut entries);
+    push_decl::<SimulatedPromptBlock>(&mut entries);
     push_decl::<TagValidation>(&mut entries);
     push_decl::<TriggerTrace>(&mut entries);
     push_decl::<UimoriDeepLink>(&mut entries);
