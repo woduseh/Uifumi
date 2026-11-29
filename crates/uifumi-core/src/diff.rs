@@ -1,17 +1,18 @@
 use crate::{
-    workspace::{load_workspace, materialize_workspace_files, scan_assets, unpack_to_dir, ArtifactKind},
+    sha256_hex,
+    workspace::{load_workspace, materialize_workspace_files, unpack_to_dir, ArtifactKind},
     Result, UifumiError,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use similar::{ChangeTag, TextDiff};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum DiffStatus {
     Added,
@@ -20,16 +21,20 @@ pub enum DiffStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DiffFileEntry {
     pub path: String,
     pub status: DiffStatus,
     pub kind: String,
+    #[cfg_attr(test, ts(type = "number"))]
     pub size_delta: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub unified_diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DiffReport {
     pub left_label: String,
     pub right_label: String,
@@ -40,15 +45,6 @@ pub struct DiffReport {
     pub modified_count: usize,
     pub unchanged_count: usize,
     pub files: Vec<DiffFileEntry>,
-}
-
-struct TempStage(Option<PathBuf>);
-impl Drop for TempStage {
-    fn drop(&mut self) {
-        if let Some(ref p) = self.0 {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
 }
 
 struct NormalizedTarget {
@@ -64,25 +60,22 @@ fn load_normalized(target: &Path) -> Result<NormalizedTarget> {
             target.display()
         )));
     }
-    let (workspace_dir, _stage) = if target.is_dir() {
-        (target.to_path_buf(), TempStage(None))
+    let _stage = if target.is_dir() {
+        None
     } else {
-        let tmp = std::env::temp_dir().join(format!("uifumi_diff_{}", Uuid::new_v4()));
-        unpack_to_dir(target, &tmp)?;
-        (tmp.clone(), TempStage(Some(tmp)))
+        let guard = tempfile::Builder::new().prefix("uifumi_diff_").tempdir()?;
+        unpack_to_dir(target, guard.path())?;
+        Some(guard)
     };
+    let workspace_dir = _stage.as_ref().map(|g| g.path()).unwrap_or(target);
 
-    let doc = load_workspace(&workspace_dir)?;
+    let doc = load_workspace(workspace_dir)?;
     let text_files = materialize_workspace_files(&doc)?;
-    let assets = scan_assets(&workspace_dir)?;
     let mut asset_hashes = BTreeMap::new();
-    for a in assets {
+    for a in &doc.assets {
         let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Ok(bytes) = fs::read(&full) {
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
-            let hex = format!("{:x}", hasher.finalize());
-            asset_hashes.insert(a.path, (hex, bytes.len() as u64));
+            asset_hashes.insert(a.path.clone(), (sha256_hex(&bytes), bytes.len() as u64));
         }
     }
     Ok(NormalizedTarget {
@@ -92,148 +85,36 @@ fn load_normalized(target: &Path) -> Result<NormalizedTarget> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EditOp {
-    Equal(usize, usize),
-    Delete(usize),
-    Insert(usize),
-}
-
 fn compute_unified_diff(left_text: &str, right_text: &str, max_lines: usize) -> String {
-    let a: Vec<&str> = left_text.lines().collect();
-    let b: Vec<&str> = right_text.lines().collect();
-
-    // Trim common prefix & suffix to keep LCS table tiny
-    let mut prefix = 0usize;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < (a.len() - prefix)
-        && suffix < (b.len() - prefix)
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let a_mid = &a[prefix..a.len() - suffix];
-    let b_mid = &b[prefix..b.len() - suffix];
-
-    let mut ops: Vec<EditOp> = Vec::new();
-    for idx in 0..prefix {
-        ops.push(EditOp::Equal(idx, idx));
-    }
-
-    if a_mid.len() * b_mid.len() <= 250_000 {
-        let n = a_mid.len();
-        let m = b_mid.len();
-        let mut dp = vec![vec![0u32; m + 1]; n + 1];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                dp[i][j] = if a_mid[i] == b_mid[j] {
-                    dp[i + 1][j + 1] + 1
-                } else {
-                    dp[i + 1][j].max(dp[i][j + 1])
-                };
-            }
-        }
-        let mut i = 0;
-        let mut j = 0;
-        while i < n && j < m {
-            if a_mid[i] == b_mid[j] {
-                ops.push(EditOp::Equal(prefix + i, prefix + j));
-                i += 1;
-                j += 1;
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
-                ops.push(EditOp::Delete(prefix + i));
-                i += 1;
-            } else {
-                ops.push(EditOp::Insert(prefix + j));
-                j += 1;
-            }
-        }
-        while i < n {
-            ops.push(EditOp::Delete(prefix + i));
-            i += 1;
-        }
-        while j < m {
-            ops.push(EditOp::Insert(prefix + j));
-            j += 1;
-        }
-    } else {
-        for i in 0..a_mid.len() {
-            ops.push(EditOp::Delete(prefix + i));
-        }
-        for j in 0..b_mid.len() {
-            ops.push(EditOp::Insert(prefix + j));
-        }
-    }
-
-    for k in 0..suffix {
-        ops.push(EditOp::Equal(a.len() - suffix + k, b.len() - suffix + k));
-    }
-
-    let context = 3usize;
-    let changed_indices: Vec<usize> = ops
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, op)| (!matches!(op, EditOp::Equal(_, _))).then_some(idx))
-        .collect();
-    if changed_indices.is_empty() {
-        return String::new();
-    }
-
-    // Group into hunks with context
-    let mut hunks: Vec<(usize, usize)> = Vec::new();
-    for idx in changed_indices {
-        let start = idx.saturating_sub(context);
-        let end = (idx + context + 1).min(ops.len());
-        if let Some(last) = hunks.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        hunks.push((start, end));
-    }
-
+    let diff = TextDiff::from_lines(left_text, right_text);
     let mut lines: Vec<String> = Vec::new();
-    for (h_start, h_end) in hunks {
-        let slice = &ops[h_start..h_end];
-        let mut a_start = 1usize;
-        let mut b_start = 1usize;
-        if let Some(op) = slice.first() {
-            match *op {
-                EditOp::Equal(ai, bi) => {
-                    a_start = ai + 1;
-                    b_start = bi + 1;
-                }
-                EditOp::Delete(ai) => {
-                    a_start = ai + 1;
-                }
-                EditOp::Insert(bi) => {
-                    b_start = bi + 1;
-                }
-            }
-        }
-        let a_count = slice
-            .iter()
-            .filter(|op| matches!(op, EditOp::Equal(_, _) | EditOp::Delete(_)))
-            .count();
-        let b_count = slice
-            .iter()
-            .filter(|op| matches!(op, EditOp::Equal(_, _) | EditOp::Insert(_)))
-            .count();
+    for group in diff.grouped_ops(3) {
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let Some(last) = group.last() else {
+            continue;
+        };
+        let a_start_0 = first.old_range().start;
+        let a_count = last.old_range().end - a_start_0;
+        let b_start_0 = first.new_range().start;
+        let b_count = last.new_range().end - b_start_0;
+        let a_start = if a_count == 0 { a_start_0 } else { a_start_0 + 1 };
+        let b_start = if b_count == 0 { b_start_0 } else { b_start_0 + 1 };
         lines.push(format!("@@ -{a_start},{a_count} +{b_start},{b_count} @@"));
-        for op in slice {
-            if lines.len() >= max_lines {
-                lines.push("... (diff가 길어 이하 생략되었습니다)".into());
-                return lines.join("\n");
-            }
-            match *op {
-                EditOp::Equal(ai, _) => lines.push(format!(" {}", a[ai])),
-                EditOp::Delete(ai) => lines.push(format!("-{}", a[ai])),
-                EditOp::Insert(bi) => lines.push(format!("+{}", b[bi])),
+        for op in group {
+            for change in diff.iter_changes(&op) {
+                if lines.len() >= max_lines {
+                    lines.push("... (diff가 길어 이하 생략되었습니다)".into());
+                    return lines.join("\n");
+                }
+                let sign = match change.tag() {
+                    ChangeTag::Delete => '-',
+                    ChangeTag::Insert => '+',
+                    ChangeTag::Equal => ' ',
+                };
+                let text = change.value().trim_end_matches(['\r', '\n']);
+                lines.push(format!("{sign}{text}"));
             }
         }
     }
@@ -395,7 +276,8 @@ mod tests {
 
     #[test]
     fn diffs_two_charx_archives_detecting_lore_edit_and_added_asset() {
-        let root = std::env::temp_dir().join(format!("uifumi_diff_test_{}", Uuid::new_v4()));
+        let stage = tempfile::tempdir().unwrap();
+        let root = stage.path();
         let ws = root.join("ws");
         let v1 = root.join("v1.charx");
         let v2 = root.join("v2.charx");
@@ -416,7 +298,6 @@ mod tests {
         save_workspace(&ws, &doc).unwrap();
         pack_from_dir(&ws, &v1).unwrap();
 
-        // Modify lorebook and add an image asset
         doc.lorebook[0].content = "Line A\nLine B updated\n".into();
         save_workspace(&ws, &doc).unwrap();
         fs::create_dir_all(ws.join("assets").join("other")).unwrap();
@@ -441,7 +322,24 @@ mod tests {
             .expect("added asset diff expected");
         assert_eq!(asset_diff.status, DiffStatus::Added);
         assert_eq!(report.added_count, 1);
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn large_file_diff_emits_localized_hunks_without_collapsing() {
+        let mut left_lines: Vec<String> = (1..=650).map(|i| format!("line {i}")).collect();
+        let mut right_lines = left_lines.clone();
+        left_lines[10] = "old early".into();
+        right_lines[10] = "new early".into();
+        right_lines[600] = "changed late".into();
+        let left = left_lines.join("\n") + "\n";
+        let right = right_lines.join("\n") + "\n";
+
+        let ud = compute_unified_diff(&left, &right, 400);
+        let hunks: Vec<&str> = ud.lines().filter(|l| l.starts_with("@@ ")).collect();
+        assert_eq!(hunks.len(), 2, "expected 2 localized hunks, got:\n{ud}");
+        assert!(ud.contains("-old early"));
+        assert!(ud.contains("+new early"));
+        assert!(ud.contains("-line 601"));
+        assert!(ud.contains("+changed late"));
     }
 }

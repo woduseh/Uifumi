@@ -1,15 +1,13 @@
 mod mcp;
 mod serve;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::PathBuf, process::ExitCode};
 use uifumi_core::{
     diagnose::diagnose_workspace,
     diff::{diff_targets, format_diff_report_text},
-    doctor::{
-        format_roundtrip_report_text, verify_archive_roundtrip, verify_workspace_roundtrip,
-        RoundtripReport,
-    },
+    doctor::{format_roundtrip_report_text, verify_archive_roundtrip, verify_workspace_roundtrip},
     refactor::rename_workspace_variable,
     simulate::{simulate_workspace, SimulateRequest},
     uimori::{
@@ -18,8 +16,83 @@ use uifumi_core::{
     workspace::{init_workspace, pack_from_dir, unpack_to_dir, ArtifactKind},
 };
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliArtifactKind {
+    Charx,
+    Risum,
+    Risup,
+}
+
+impl From<CliArtifactKind> for ArtifactKind {
+    fn from(value: CliArtifactKind) -> Self {
+        match value {
+            CliArtifactKind::Charx => ArtifactKind::Charx,
+            CliArtifactKind::Risum => ArtifactKind::Risum,
+            CliArtifactKind::Risup => ArtifactKind::Risup,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRegexMode {
+    Editdisplay,
+    Editoutput,
+    Editinput,
+    Editprocess,
+}
+
+impl CliRegexMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            CliRegexMode::Editdisplay => "editdisplay",
+            CliRegexMode::Editoutput => "editoutput",
+            CliRegexMode::Editinput => "editinput",
+            CliRegexMode::Editprocess => "editprocess",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliLuaEvent {
+    Start,
+    Input,
+    Output,
+    Display,
+}
+
+impl CliLuaEvent {
+    fn as_str(self) -> &'static str {
+        match self {
+            CliLuaEvent::Start => "start",
+            CliLuaEvent::Input => "input",
+            CliLuaEvent::Output => "output",
+            CliLuaEvent::Display => "display",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliUimoriKind {
+    Content,
+    #[value(name = "prompt-preset")]
+    PromptPreset,
+}
+
+impl CliUimoriKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            CliUimoriKind::Content => "content",
+            CliUimoriKind::PromptPreset => "prompt-preset",
+        }
+    }
+}
+
 #[derive(Parser)]
-#[command(name = "uifumi", about = "Uifumi — RisuAI 아티팩트 해체·제본·진단 CLI 및 MCP 서버")]
+#[command(
+    name = "uifumi",
+    version,
+    about = "Uifumi — RisuAI 아티팩트 해체·제본·진단 CLI 및 MCP 서버"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -27,97 +100,171 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 아카이브(.charx/.risum/.risup/PNG/JSON)를 평문 공방 폴더로 해체합니다.
     Unpack {
+        /// 원본 아카이브 파일 경로
         input: PathBuf,
+        /// 해체 결과를 저장할 공방 폴더 경로
         target_dir: PathBuf,
     },
+    /// 평문 공방 폴더를 원본 규격 아카이브로 제본합니다.
     Pack {
+        /// 제본할 공방 폴더 경로
         workspace_dir: PathBuf,
+        /// 출력 아카이브 파일 경로
         output: PathBuf,
     },
+    /// 새 평문 공방 폴더를 초기화합니다.
     Init {
+        /// 생성할 공방 폴더 경로
         workspace_dir: PathBuf,
-        #[arg(long, default_value = "charx")]
-        kind: String,
+        /// 아티팩트 종류
+        #[arg(long, value_enum, default_value_t = CliArtifactKind::Charx)]
+        kind: CliArtifactKind,
+        /// 작품 표시 이름
         #[arg(long, default_value = "새 작품")]
         name: String,
     },
+    /// 공방 정적 진단(CBS·Lua·정규식·에셋·변수)을 수행합니다. 오류 발견 시 종료 코드 1을 반환합니다.
     Diagnose {
+        /// 진단할 공방 폴더 경로
         workspace_dir: PathBuf,
+        /// 결과를 JSON 형식으로 출력
         #[arg(long)]
         json: bool,
     },
+    /// 아카이브 또는 공방 폴더의 무손실 왕복 무결성을 검증합니다.
     Doctor {
+        /// 검증할 아카이브 파일 또는 공방 폴더 경로 목록
         targets: Vec<PathBuf>,
+        /// 결과를 JSON 배열 형식으로 출력
         #[arg(long)]
         json: bool,
     },
+    /// Lua 트리거·로어북·CBS·정규식 파이프라인을 시뮬레이션합니다.
     Simulate {
+        /// 시뮬레이션할 공방 폴더 경로
         workspace_dir: PathBuf,
+        /// 유저 입력 메시지
         #[arg(long, default_value = "")]
         message: String,
-        #[arg(long, default_value = "editdisplay")]
-        mode: String,
+        /// 정규식 적용 모드
+        #[arg(long, value_enum, default_value_t = CliRegexMode::Editdisplay)]
+        mode: CliRegexMode,
+        /// 유저 표시 이름
+        #[arg(long, default_value = "User")]
+        user_name: String,
+        /// 변수 오버라이드 (KEY=VAL, 반복 지정 가능)
+        #[arg(long = "var", value_name = "KEY=VAL")]
+        vars: Vec<String>,
+        /// 토글 오버라이드 (KEY=VAL, 반복 지정 가능)
+        #[arg(long = "toggle", value_name = "KEY=VAL")]
+        toggles: Vec<String>,
+        /// 변환 대상 원문 (생략 시 첫 메시지)
         #[arg(long)]
-        lua_event: Option<String>,
+        input: Option<String>,
+        /// Lua 트리거 이벤트 오버라이드
+        #[arg(long, value_enum)]
+        lua_event: Option<CliLuaEvent>,
+        /// 샌드박스 Lua 트리거 실행 비활성화
         #[arg(long)]
         no_lua: bool,
+        /// 결과를 JSON 형식으로 출력
         #[arg(long)]
         json: bool,
     },
+    /// 공방 전체에서 변수명을 일괄 변경합니다.
     RenameVar {
+        /// 대상 공방 폴더 경로
         workspace_dir: PathBuf,
+        /// 기존 변수명
         old_name: String,
+        /// 새 변수명
         new_name: String,
     },
+    /// 두 아카이브 또는 공방 폴더 간의 구조적 차이를 비교합니다.
     Diff {
+        /// 기준(좌측) 아카이브 또는 공방 폴더 경로
         left: PathBuf,
+        /// 비교(우측) 아카이브 또는 공방 폴더 경로
         right: PathBuf,
+        /// 결과를 JSON 형식으로 출력
         #[arg(long)]
         json: bool,
     },
+    /// 공방 변경 사항을 Uimori 서재로 푸시(신규 등록 또는 인플레이스 동기화)합니다.
     PushUimori {
+        /// 푸시할 공방 폴더 경로
         workspace_dir: PathBuf,
+        /// Uimori 서버 기본 URL
         #[arg(long, default_value = "http://127.0.0.1:4310")]
         url: String,
+        /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
+        /// 푸시 후 테스트 채팅방 자동 생성 생략
         #[arg(long)]
         no_chat: bool,
     },
+    /// Uimori 서재의 콘텐츠 및 프리셋 목록을 조회합니다.
     ListUimori {
+        /// Uimori 서버 기본 URL
         #[arg(long, default_value = "http://127.0.0.1:4310")]
         url: String,
+        /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
     },
+    /// Uimori 서재에서 항목을 내려받아 평문 공방 폴더로 해체합니다.
     PullUimori {
+        /// 해체 결과를 저장할 공방 폴더 경로
         target_dir: PathBuf,
+        /// Uimori 리소스 ID
         #[arg(long)]
         id: String,
-        #[arg(long, default_value = "content")]
-        kind: String,
+        /// Uimori 리소스 종류
+        #[arg(long, value_enum, default_value_t = CliUimoriKind::Content)]
+        kind: CliUimoriKind,
+        /// Uimori 서버 기본 URL
         #[arg(long, default_value = "http://127.0.0.1:4310")]
         url: String,
+        /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
     },
+    /// 6개 도메인 도구를 제공하는 MCP stdio 서버를 실행합니다.
     Mcp,
+    /// 웹 스튜디오 개발용 로컬 루프백 HTTP 브리지를 실행합니다.
     Serve {
+        /// 바인딩할 루프백 포트 번호
         #[arg(long, default_value_t = 4320)]
         port: u16,
     },
 }
 
-fn parse_kind(raw: &str) -> Result<ArtifactKind, String> {
-    match raw.to_ascii_lowercase().as_str() {
-        "charx" => Ok(ArtifactKind::Charx),
-        "risum" => Ok(ArtifactKind::Risum),
-        "risup" => Ok(ArtifactKind::Risup),
-        _ => Err(format!(
-            "지원하지 않는 공방 종류입니다: {raw} (charx | risum | risup)"
-        )),
+macro_rules! print_json {
+    ($val:expr) => {
+        serde_json::to_string_pretty($val)
+            .map(|serialized| println!("{serialized}"))
+            .map_err(|e| e.to_string())
+    };
+}
+
+fn parse_kv_pairs(raw: &[String], flag: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(format!(
+                "{flag} 인자 형식이 올바르지 않습니다 (KEY=VAL 필요): {item}"
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("{flag} 인자의 키가 비어 있습니다: {item}"));
+        }
+        map.insert(key.to_string(), v.to_string());
     }
+    Ok(map)
 }
 
 fn collect_doctor_targets(raw_targets: &[PathBuf]) -> Vec<PathBuf> {
@@ -152,40 +299,29 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let res: Result<(), String> = match cli.command {
         Commands::Unpack { input, target_dir } => unpack_to_dir(&input, &target_dir)
-            .map(|summary| {
-                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
-            })
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())
+            .and_then(|summary| print_json!(&summary)),
         Commands::Pack {
             workspace_dir,
             output,
         } => pack_from_dir(&workspace_dir, &output)
-            .map(|report| {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            })
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())
+            .and_then(|report| print_json!(&report)),
         Commands::Init {
             workspace_dir,
             kind,
             name,
-        } => parse_kind(&kind).and_then(|k| {
-            init_workspace(&workspace_dir, k, &name)
-                .map(|doc| {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&uifumi_core::workspace::summarize(&doc))
-                            .unwrap()
-                    );
-                })
-                .map_err(|e| e.to_string())
-        }),
+        } => init_workspace(&workspace_dir, kind.into(), &name)
+            .map_err(|e| e.to_string())
+            .and_then(|doc| print_json!(&uifumi_core::workspace::summarize(&doc))),
         Commands::Diagnose {
             workspace_dir,
             json,
         } => diagnose_workspace(&workspace_dir)
-            .map(|report| {
+            .map_err(|e| e.to_string())
+            .and_then(|report| {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    print_json!(&report)?;
                 } else {
                     println!(
                         "진단 완료: 오류 {}건, 경고 {}건",
@@ -198,14 +334,21 @@ fn main() -> ExitCode {
                         );
                     }
                 }
-            })
-            .map_err(|e| e.to_string()),
+                if report.error_count > 0 {
+                    Err(format!(
+                        "진단 오류 {}건이 발견되었습니다.",
+                        report.error_count
+                    ))
+                } else {
+                    Ok(())
+                }
+            }),
         Commands::Doctor { targets, json } => {
             let expanded = collect_doctor_targets(&targets);
             if expanded.is_empty() {
                 Err("검증할 아카이브 또는 공방 폴더를 지정해 주세요.".into())
             } else {
-                let mut reports: Vec<RoundtripReport> = Vec::new();
+                let mut json_reports: Vec<Value> = Vec::new();
                 let mut any_failed = false;
                 for p in expanded {
                     let r = if p.is_dir() {
@@ -218,23 +361,40 @@ fn main() -> ExitCode {
                             if !rep.ok {
                                 any_failed = true;
                             }
-                            reports.push(rep);
+                            if json {
+                                match serde_json::to_value(&rep) {
+                                    Ok(v) => json_reports.push(v),
+                                    Err(e) => return {
+                                        eprintln!("오류: {e}");
+                                        ExitCode::FAILURE
+                                    },
+                                }
+                            } else {
+                                print!("{}", format_roundtrip_report_text(&rep));
+                            }
                         }
                         Err(err) => {
                             any_failed = true;
-                            eprintln!("[ERROR] {}: {err}", p.display());
+                            if json {
+                                json_reports.push(json!({
+                                    "ok": false,
+                                    "source_label": p.display().to_string(),
+                                    "error": err.to_string(),
+                                }));
+                            } else {
+                                eprintln!("[ERROR] {}: {err}", p.display());
+                            }
                         }
                     }
                 }
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&reports).unwrap());
-                } else {
-                    for rep in &reports {
-                        print!("{}", format_roundtrip_report_text(rep));
+                    if let Err(e) = print_json!(&json_reports) {
+                        eprintln!("오류: {e}");
+                        return ExitCode::FAILURE;
                     }
                 }
                 if any_failed {
-                    Err("일부 대상에서 무손실 왕복 드리프트가 발견되었습니다.".into())
+                    Err("일부 대상에서 무손실 왕복 드리프트 또는 오류가 발견되었습니다.".into())
                 } else {
                     Ok(())
                 }
@@ -244,66 +404,76 @@ fn main() -> ExitCode {
             workspace_dir,
             message,
             mode,
+            user_name,
+            vars,
+            toggles,
+            input,
             lua_event,
             no_lua,
             json,
-        } => {
-            let req = SimulateRequest {
-                message,
-                mode,
-                user_name: "User".into(),
-                variables: BTreeMap::new(),
-                toggles: BTreeMap::new(),
-                input_text: None,
-                run_lua: !no_lua,
-                lua_event,
-            };
-            simulate_workspace(&workspace_dir, &req)
-                .map(|out| {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                    } else {
-                        println!(
-                            "활성 로어 {}건 / 추정 토큰 {}",
-                            out.active_lore.len(),
-                            out.estimated_tokens
-                        );
-                        if let Some(ref err) = out.lua_error {
-                            println!("[Lua 오류] {err}");
-                        }
-                        for line in &out.lua_logs {
-                            println!("[Lua] {line}");
-                        }
-                        println!("{}", out.after_regex);
+        } => parse_kv_pairs(&vars, "--var")
+            .and_then(|variables| {
+                let parsed_toggles = parse_kv_pairs(&toggles, "--toggle")?;
+                Ok((variables, parsed_toggles))
+            })
+            .and_then(|(variables, toggles)| {
+                let req = SimulateRequest {
+                    message,
+                    mode: mode.as_str().into(),
+                    user_name,
+                    variables,
+                    toggles,
+                    input_text: input,
+                    run_lua: !no_lua,
+                    lua_event: lua_event.map(|ev| ev.as_str().into()),
+                };
+                simulate_workspace(&workspace_dir, &req).map_err(|e| e.to_string())
+            })
+            .and_then(|out| {
+                if json {
+                    print_json!(&out)
+                } else {
+                    println!(
+                        "활성 로어 {}건 / 추정 토큰 {}",
+                        out.active_lore.len(),
+                        out.estimated_tokens
+                    );
+                    if let Some(ref err) = out.lua_error {
+                        println!("[Lua 오류] {err}");
                     }
-                })
-                .map_err(|e| e.to_string())
-        }
+                    for line in &out.lua_logs {
+                        println!("[Lua] {line}");
+                    }
+                    println!("{}", out.after_regex);
+                    Ok(())
+                }
+            }),
         Commands::RenameVar {
             workspace_dir,
             old_name,
             new_name,
         } => rename_workspace_variable(&workspace_dir, &old_name, &new_name)
-            .map(|report| {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            })
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())
+            .and_then(|report| print_json!(&report)),
         Commands::Diff { left, right, json } => diff_targets(&left, &right)
-            .map(|report| {
+            .map_err(|e| e.to_string())
+            .and_then(|report| {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    print_json!(&report)
                 } else {
                     println!("{}", format_diff_report_text(&report));
+                    Ok(())
                 }
-            })
-            .map_err(|e| e.to_string()),
+            }),
         Commands::PushUimori {
             workspace_dir,
             url,
             token_env,
             no_chat,
         } => {
-            let token = std::env::var(&token_env).ok().filter(|s| !s.trim().is_empty());
+            let token = std::env::var(&token_env)
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             push_to_uimori(
                 &workspace_dir,
                 &UimoriPushRequest {
@@ -312,18 +482,16 @@ fn main() -> ExitCode {
                     create_chat: !no_chat,
                 },
             )
-            .map(|out| {
-                println!("{}", serde_json::to_string_pretty(&out).unwrap());
-            })
             .map_err(|e| e.to_string())
+            .and_then(|out| print_json!(&out))
         }
         Commands::ListUimori { url, token_env } => {
-            let token = std::env::var(&token_env).ok().filter(|s| !s.trim().is_empty());
+            let token = std::env::var(&token_env)
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             list_uimori_library(&url, token.as_deref())
-                .map(|items| {
-                    println!("{}", serde_json::to_string_pretty(&items).unwrap());
-                })
                 .map_err(|e| e.to_string())
+                .and_then(|items| print_json!(&items))
         }
         Commands::PullUimori {
             target_dir,
@@ -332,20 +500,20 @@ fn main() -> ExitCode {
             url,
             token_env,
         } => {
-            let token = std::env::var(&token_env).ok().filter(|s| !s.trim().is_empty());
+            let token = std::env::var(&token_env)
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             pull_from_uimori(
                 &UimoriPullRequest {
                     base_url: url,
                     access_token: token,
-                    resource_kind: kind,
+                    resource_kind: kind.as_str().into(),
                     target_id: id,
                 },
                 &target_dir,
             )
-            .map(|out| {
-                println!("{}", serde_json::to_string_pretty(&out).unwrap());
-            })
             .map_err(|e| e.to_string())
+            .and_then(|out| print_json!(&out))
         }
         Commands::Mcp => mcp::run_stdio_server().map_err(|e| e.to_string()),
         Commands::Serve { port } => serve::run_http_bridge(port).map_err(|e| e.to_string()),
@@ -357,5 +525,70 @@ fn main() -> ExitCode {
             eprintln!("오류: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_kv_pairs_accepts_equals_in_value_and_rejects_malformed() {
+        let parsed = parse_kv_pairs(
+            &["hp=100".into(), "expr=a=b".into()],
+            "--var",
+        )
+        .unwrap();
+        assert_eq!(parsed.get("hp").map(String::as_str), Some("100"));
+        assert_eq!(parsed.get("expr").map(String::as_str), Some("a=b"));
+
+        assert!(parse_kv_pairs(&["missing_eq".into()], "--var").is_err());
+        assert!(parse_kv_pairs(&["=empty_key".into()], "--var").is_err());
+    }
+
+    #[test]
+    fn cli_parses_typed_enums_and_simulate_overrides() {
+        let parsed = Cli::try_parse_from([
+            "uifumi",
+            "simulate",
+            "./ws",
+            "--mode",
+            "editoutput",
+            "--lua-event",
+            "display",
+            "--user-name",
+            "Alice",
+            "--var",
+            "hp=50",
+            "--var",
+            "mp=20",
+            "--toggle",
+            "nsfw=1",
+            "--input",
+            "hello",
+        ])
+        .unwrap();
+
+        match parsed.command {
+            Commands::Simulate {
+                mode,
+                user_name,
+                vars,
+                toggles,
+                input,
+                lua_event,
+                ..
+            } => {
+                assert_eq!(mode.as_str(), "editoutput");
+                assert_eq!(user_name, "Alice");
+                assert_eq!(vars.len(), 2);
+                assert_eq!(toggles, vec!["nsfw=1"]);
+                assert_eq!(input.as_deref(), Some("hello"));
+                assert_eq!(lua_event.map(|e| e.as_str()), Some("display"));
+            }
+            _ => panic!("expected simulate command"),
+        }
+
+        assert!(Cli::try_parse_from(["uifumi", "init", "./ws", "--kind", "invalid"]).is_err());
     }
 }

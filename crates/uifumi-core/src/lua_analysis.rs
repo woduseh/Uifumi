@@ -1,5 +1,8 @@
 use full_moon::{
-    ast::{Call, Expression, FunctionArgs, FunctionCall, Prefix, Suffix},
+    ast::{
+        Assignment, Call, Expression, FunctionArgs, FunctionCall, FunctionDeclaration, Index,
+        Prefix, Suffix, Var,
+    },
     visitors::Visitor,
 };
 use regex::{Captures, Regex};
@@ -14,6 +17,22 @@ pub struct LuaVarHit {
     pub line: usize,
     pub token_start: usize,
     pub token_end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaSyntaxError {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+
+pub fn lua_error_location(err: &full_moon::Error) -> LuaSyntaxError {
+    let (start, _) = err.range();
+    LuaSyntaxError {
+        line: start.line().max(1),
+        column: start.character().max(1),
+        message: err.to_string(),
+    }
 }
 
 fn classify_call(fn_name: &str, raw_key: &str) -> Option<(String, &'static str, &'static str)> {
@@ -89,6 +108,87 @@ impl Visitor for LuaVarCollector<'_> {
     }
 }
 
+fn is_risu_callback_name(name: &str) -> bool {
+    matches!(name, "onStart" | "onInput" | "onOutput" | "onButtonClick")
+}
+
+struct LuaCallbackDetector {
+    found: bool,
+}
+
+impl Visitor for LuaCallbackDetector {
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        if self.found {
+            return;
+        }
+        if let Prefix::Name(tok) = call.prefix() {
+            if tok.token().to_string() == "listenEdit" {
+                self.found = true;
+            }
+        }
+    }
+
+    fn visit_function_declaration(&mut self, decl: &FunctionDeclaration) {
+        if self.found {
+            return;
+        }
+        let fname = decl.name();
+        if fname.method_name().is_none() {
+            let names: Vec<String> = fname
+                .names()
+                .iter()
+                .map(|t| t.token().to_string())
+                .collect();
+            if (names.len() == 1 && is_risu_callback_name(&names[0]))
+                || (names.len() == 2 && names[0] == "_G" && is_risu_callback_name(&names[1]))
+            {
+                self.found = true;
+            }
+        }
+    }
+
+    fn visit_assignment(&mut self, assign: &Assignment) {
+        if self.found {
+            return;
+        }
+        for var in assign.variables() {
+            match var {
+                Var::Name(tok) if is_risu_callback_name(&tok.token().to_string()) => {
+                    self.found = true;
+                    return;
+                }
+                Var::Expression(var_expr) => {
+                    if let Prefix::Name(prefix_tok) = var_expr.prefix() {
+                        if prefix_tok.token().to_string() == "_G" {
+                            let mut suffixes = var_expr.suffixes();
+                            if let (
+                                Some(Suffix::Index(Index::Dot { name, .. })),
+                                None,
+                            ) = (suffixes.next(), suffixes.next())
+                            {
+                                if is_risu_callback_name(&name.token().to_string()) {
+                                    self.found = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn registers_lua_callbacks(code: &str) -> bool {
+    let Ok(ast) = full_moon::parse(code) else {
+        return false;
+    };
+    let mut detector = LuaCallbackDetector { found: false };
+    detector.visit_ast(&ast);
+    detector.found
+}
+
 pub fn analyze_lua_vars(code: &str) -> Result<Vec<LuaVarHit>, Vec<full_moon::Error>> {
     let ast = full_moon::parse(code)?;
     let mut collector = LuaVarCollector {
@@ -99,10 +199,17 @@ pub fn analyze_lua_vars(code: &str) -> Result<Vec<LuaVarHit>, Vec<full_moon::Err
     Ok(collector.hits)
 }
 
+pub fn analyze_lua(code: &str) -> Result<Vec<LuaVarHit>, Vec<LuaSyntaxError>> {
+    analyze_lua_vars(code).map_err(|errs| errs.iter().map(lua_error_location).collect())
+}
+
 pub fn rename_lua_var(code: &str, old_name: &str, new_name: &str) -> (String, usize) {
     if code.is_empty() {
         return (String::new(), 0);
     }
+
+    let old_toggle = format!("toggle_{old_name}");
+    let new_toggle = format!("toggle_{new_name}");
 
     if let Ok(hits) = analyze_lua_vars(code) {
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -119,6 +226,21 @@ pub fn rename_lua_var(code: &str, old_name: &str, new_name: &str) -> (String, us
                             hit.token_start,
                             hit.token_end,
                             format!("{open_q}{new_name}{close_q}"),
+                        ));
+                    }
+                }
+                "getGlobalVar" => {
+                    if hit.raw_key == old_name {
+                        edits.push((
+                            hit.token_start,
+                            hit.token_end,
+                            format!("{open_q}{new_name}{close_q}"),
+                        ));
+                    } else if hit.raw_key == old_toggle {
+                        edits.push((
+                            hit.token_start,
+                            hit.token_end,
+                            format!("{open_q}{new_toggle}{close_q}"),
                         ));
                     }
                 }
@@ -152,13 +274,25 @@ pub fn rename_lua_var(code: &str, old_name: &str, new_name: &str) -> (String, us
     let esc = regex::escape(old_name);
     let mut count = 0usize;
     let lua_re = Regex::new(&format!(
-        r#"(\b(?:getChatVar|setChatVar|setChatVarChanged)\s*\([^,)]*,\s*['"]){esc}(['"])"#
+        r#"(\b(?:getChatVar|setChatVar|setChatVarChanged|getGlobalVar)\s*\([^,)]*,\s*['"]){esc}(['"])"#
     ))
     .unwrap();
     let mut out = lua_re
         .replace_all(code, |caps: &Captures| {
             count += 1;
             format!("{}{new_name}{}", &caps[1], &caps[2])
+        })
+        .into_owned();
+
+    let toggle_re = Regex::new(&format!(
+        r#"(\bgetGlobalVar\s*\([^,)]*,\s*['"]){}(['"])"#,
+        regex::escape(&old_toggle)
+    ))
+    .unwrap();
+    out = toggle_re
+        .replace_all(&out, |caps: &Captures| {
+            count += 1;
+            format!("{}{new_toggle}{}", &caps[1], &caps[2])
         })
         .into_owned();
 
@@ -199,5 +333,23 @@ mod tests {
         assert!(renamed.contains("\"setChatVar(id, 'hp', 1)\""));
         assert!(renamed.contains("getChatVar(id, 'health')"));
         assert!(renamed.contains("setChatVar(id, \"health\", cur)"));
+    }
+
+    #[test]
+    fn callback_detection_uses_ast_and_ignores_comments_and_strings() {
+        let commented = "-- function onStart(id) end\nlocal s = \"listenEdit('editDisplay', f)\"\nlocal function onOutput() end\n";
+        assert!(!registers_lua_callbacks(commented));
+        assert!(registers_lua_callbacks("function onStart(id) end"));
+        assert!(registers_lua_callbacks("onOutput = async(function(id, t) end)"));
+        assert!(registers_lua_callbacks("_G.onInput = function(id) end"));
+        assert!(registers_lua_callbacks("listenEdit('editDisplay', function(id, t) return t end)"));
+    }
+
+    #[test]
+    fn syntax_errors_report_actual_line_and_column() {
+        let bad = "local x = 1\nlocal y = 2\nlocal z = (\n";
+        let errs = analyze_lua(bad).unwrap_err();
+        assert!(!errs.is_empty());
+        assert!(errs[0].line >= 3, "expected error at line >= 3, got {:?}", errs[0]);
     }
 }

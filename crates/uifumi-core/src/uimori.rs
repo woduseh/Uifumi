@@ -1,4 +1,6 @@
 use crate::{
+    codec_risup::strip_sensitive_keys,
+    sha256_hex,
     workspace::{
         build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, load_workspace,
         pack_to_bytes, read_raw_sidecar, scan_assets, unpack_bytes_to_dir, write_atomic,
@@ -9,20 +11,16 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 use ureq::Agent;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UimoriPushRequest {
     pub base_url: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
     pub access_token: Option<String>,
     #[serde(default = "default_create_chat")]
     pub create_chat: bool,
@@ -33,54 +31,68 @@ fn default_create_chat() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UimoriPushResult {
     pub artifact_kind: ArtifactKind,
     pub title: String,
     pub target_id: String,
     pub created: bool,
     pub synced_in_place: bool,
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
     pub revision: Option<i64>,
+    #[cfg_attr(test, ts(optional = nullable))]
     pub chat_id: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
     pub byte_size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UimoriLinkState {
     pub base_url: String,
     pub resource_kind: String,
     pub target_id: String,
     pub title: String,
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
     pub last_revision: Option<i64>,
     #[serde(default)]
+    #[cfg_attr(test, ts(type = "Record<string, string>"))]
     pub asset_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UimoriLibraryItem {
     pub resource_kind: String,
     pub artifact_kind: ArtifactKind,
     pub id: String,
+    #[cfg_attr(test, ts(type = "number"))]
     pub revision: i64,
     pub title: String,
     pub subtitle: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UimoriPullRequest {
     pub base_url: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
     pub access_token: Option<String>,
     pub resource_kind: String,
     pub target_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UimoriPullResult {
     pub workspace_dir: String,
     pub artifact_kind: ArtifactKind,
     pub title: String,
     pub target_id: String,
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
     pub revision: Option<i64>,
+    #[cfg_attr(test, ts(type = "number"))]
     pub byte_size: u64,
 }
 
@@ -100,10 +112,22 @@ fn extract_origin(base_url: &str) -> Result<String> {
     Ok(format!("{scheme}://{host}"))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
+fn validate_path_segment(id: &str, label: &str) -> Result<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed != id
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(UifumiError::Format(format!(
+            "유효하지 않은 {label} 식별자입니다: {id}"
+        )));
+    }
+    Ok(())
 }
 
 pub fn compute_workspace_asset_hashes(workspace_dir: &Path) -> BTreeMap<String, String> {
@@ -142,7 +166,7 @@ struct UimoriClient {
     agent: Agent,
     base: String,
     origin: String,
-    session_cookie: Option<String>,
+    cookies: BTreeMap<String, String>,
 }
 
 impl UimoriClient {
@@ -158,7 +182,7 @@ impl UimoriClient {
             agent: config.into(),
             base,
             origin,
-            session_cookie: None,
+            cookies: BTreeMap::new(),
         })
     }
 
@@ -166,13 +190,28 @@ impl UimoriClient {
         for val in resp.headers().get_all("set-cookie") {
             if let Ok(s) = val.to_str() {
                 if let Some(pair) = s.split(';').next() {
-                    let trimmed = pair.trim();
-                    if trimmed.contains('=') {
-                        self.session_cookie = Some(trimmed.to_string());
+                    if let Some((k, v)) = pair.trim().split_once('=') {
+                        let key = k.trim();
+                        if !key.is_empty() {
+                            self.cookies.insert(key.to_string(), v.trim().to_string());
+                        }
                     }
                 }
             }
         }
+    }
+
+    fn cookie_header(&self) -> Option<String> {
+        if self.cookies.is_empty() {
+            return None;
+        }
+        Some(
+            self.cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     }
 
     fn collect_headers(resp: &ureq::http::Response<ureq::Body>) -> BTreeMap<String, String> {
@@ -188,8 +227,8 @@ impl UimoriClient {
     fn get_bytes(&mut self, path: &str) -> Result<HttpBytesResponse> {
         let url = format!("{}{path}", self.base);
         let mut req = self.agent.get(&url).header("Origin", &self.origin);
-        if let Some(ref cookie) = self.session_cookie {
-            req = req.header("Cookie", cookie);
+        if let Some(cookie) = self.cookie_header() {
+            req = req.header("Cookie", &cookie);
         }
         let resp = req.call().map_err(|e| {
             UifumiError::Format(format!("Uimori 서버에 연결하지 못했습니다 ({url}): {e}"))
@@ -222,8 +261,8 @@ impl UimoriClient {
             .post(&url)
             .header("Origin", &self.origin)
             .header("Content-Type", content_type);
-        if let Some(ref cookie) = self.session_cookie {
-            req = req.header("Cookie", cookie);
+        if let Some(cookie) = self.cookie_header() {
+            req = req.header("Cookie", &cookie);
         }
         let resp = req.send(payload).map_err(|e| {
             UifumiError::Format(format!("Uimori 서버에 연결하지 못했습니다 ({url}): {e}"))
@@ -278,14 +317,14 @@ impl UimoriClient {
     }
 }
 
-fn parse_json_or_err(resp: &HttpBytesResponse, step: &str) -> Result<Value> {
-    let body_str = String::from_utf8_lossy(&resp.body);
+fn ensure_ok_status(resp: &HttpBytesResponse, step: &str) -> Result<()> {
     if resp.status == 401 {
         return Err(UifumiError::Format(
             "Uimori 인증이 필요합니다 (401). 연결 설정에서 접속 토큰을 확인해 주세요.".into(),
         ));
     }
     if resp.status < 200 || resp.status >= 300 {
+        let body_str = String::from_utf8_lossy(&resp.body);
         let detail = serde_json::from_str::<Value>(&body_str)
             .ok()
             .and_then(|v| {
@@ -301,6 +340,11 @@ fn parse_json_or_err(resp: &HttpBytesResponse, step: &str) -> Result<Value> {
             resp.status
         )));
     }
+    Ok(())
+}
+
+fn parse_json_or_err(resp: &HttpBytesResponse, step: &str) -> Result<Value> {
+    ensure_ok_status(resp, step)?;
     serde_json::from_slice::<Value>(&resp.body).map_err(Into::into)
 }
 
@@ -404,6 +448,7 @@ fn detect_export_ext(resource_kind: &str, headers: &BTreeMap<String, String>, by
 }
 
 pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<UimoriPullResult> {
+    validate_path_segment(&req.target_id, "Uimori 대상")?;
     let mut client = UimoriClient::new(&req.base_url)?;
     client.ensure_authenticated(req.access_token.as_deref())?;
 
@@ -415,19 +460,7 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     };
 
     let resp = client.get_bytes(&path)?;
-    if resp.status == 401 {
-        return Err(UifumiError::Format(
-            "Uimori 인증이 필요합니다 (401). 연결 설정에서 접속 토큰을 확인해 주세요.".into(),
-        ));
-    }
-    if resp.status < 200 || resp.status >= 300 {
-        let detail = String::from_utf8_lossy(&resp.body);
-        return Err(UifumiError::Format(format!(
-            "Uimori 내보내기 실패 (HTTP {}): {}",
-            resp.status,
-            detail.chars().take(240).collect::<String>()
-        )));
-    }
+    ensure_ok_status(&resp, "내보내기")?;
 
     let revision = resp
         .headers
@@ -465,29 +498,15 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     })
 }
 
-fn strip_preset_sensitive(preset: &mut Value) {
-    if let Some(obj) = preset.as_object_mut() {
-        for key in [
-            "openAIKey",
-            "proxyKey",
-            "claudeKey",
-            "googleKey",
-            "oobaKey",
-            "novelaiKey",
-        ] {
-            obj.remove(key);
-        }
-    }
-}
-
 fn try_in_place_sync(
     client: &mut UimoriClient,
     workspace_dir: &Path,
     link: &UimoriLinkState,
+    current_hashes: &BTreeMap<String, String>,
 ) -> Result<Option<UimoriPushResult>> {
+    validate_path_segment(&link.target_id, "Uimori 링크")?;
     let doc = load_workspace(workspace_dir)?;
     let raw = read_raw_sidecar(workspace_dir);
-    let current_hashes = compute_workspace_asset_hashes(workspace_dir);
 
     match doc.kind {
         ArtifactKind::Risup => {
@@ -509,7 +528,7 @@ fn try_in_place_sync(
             let values = existing.get("values").cloned().unwrap_or_else(|| json!({}));
 
             let mut updated_preset = build_risup_doc_value(&doc, &raw);
-            strip_preset_sensitive(&mut updated_preset);
+            strip_sensitive_keys(&mut updated_preset);
             if let Some(nrp) = program
                 .get_mut("nativeRisuPreset")
                 .and_then(|v| v.as_object_mut())
@@ -549,7 +568,7 @@ fn try_in_place_sync(
                     target_id: link.target_id.clone(),
                     title: doc.manifest.name.clone(),
                     last_revision: next_rev,
-                    asset_hashes: current_hashes,
+                    asset_hashes: current_hashes.clone(),
                 },
             )?;
 
@@ -565,7 +584,7 @@ fn try_in_place_sync(
             }))
         }
         ArtifactKind::Charx | ArtifactKind::Risum => {
-            if link.resource_kind != "content" || current_hashes != link.asset_hashes {
+            if link.resource_kind != "content" || current_hashes != &link.asset_hashes {
                 return Ok(None);
             }
             let get_resp = client.get_bytes(&format!("/api/resources/content/{}", link.target_id))?;
@@ -649,7 +668,7 @@ fn try_in_place_sync(
                 native.insert("module".into(), next_mod_inner);
             }
 
-            let source_bytes = serde_json::to_vec(&Value::Object(native.clone()))?;
+            let source_bytes = serde_json::to_vec(native)?;
             native.insert("sourceHash".into(), Value::String(sha256_hex(&source_bytes)));
 
             let description_summary = if doc.kind == ArtifactKind::Charx {
@@ -691,7 +710,7 @@ fn try_in_place_sync(
                     target_id: link.target_id.clone(),
                     title: doc.manifest.name.clone(),
                     last_revision: next_rev,
-                    asset_hashes: current_hashes,
+                    asset_hashes: current_hashes.clone(),
                 },
             )?;
 
@@ -713,20 +732,20 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
     let mut client = UimoriClient::new(&req.base_url)?;
     client.ensure_authenticated(req.access_token.as_deref())?;
 
+    let asset_hashes = compute_workspace_asset_hashes(workspace_dir);
     let existing_link = get_uimori_link(workspace_dir);
     let same_server_link = existing_link
         .as_ref()
         .filter(|l| l.base_url.trim_end_matches('/') == client.base);
 
     if let Some(link) = same_server_link {
-        if let Some(in_place) = try_in_place_sync(&mut client, workspace_dir, link)? {
+        if let Some(in_place) = try_in_place_sync(&mut client, workspace_dir, link, &asset_hashes)? {
             return Ok(in_place);
         }
     }
 
     let (file_name, kind, bytes) = pack_to_bytes(workspace_dir)?;
     let byte_size = bytes.len() as u64;
-    let asset_hashes = compute_workspace_asset_hashes(workspace_dir);
 
     match kind {
         ArtifactKind::Charx | ArtifactKind::Risum => {
@@ -905,8 +924,9 @@ mod tests {
 
     #[test]
     fn pushes_charx_links_and_syncs_in_place_on_second_save() {
-        let dir = std::env::temp_dir().join(format!("uifumi_push_test_{}", Uuid::new_v4()));
-        init_workspace(&dir, ArtifactKind::Charx, "MockBot").unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "MockBot").unwrap();
 
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
@@ -915,7 +935,10 @@ mod tests {
 
         let handle = thread::spawn(move || {
             for _ in 0..9 {
-                let mut req = server.recv().unwrap();
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock uimori push server timed out");
                 let url = req.url().to_string();
                 let origin_ok = req
                     .headers()
@@ -943,12 +966,21 @@ mod tests {
                             )
                             .unwrap(),
                         )
+                        .with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Set-Cookie"[..],
+                                &b"uimori_csrf=xyz789; Path=/"[..],
+                            )
+                            .unwrap(),
+                        )
                     }
                     ("POST", "/api/uploads") => {
-                        let has_cookie = req.headers().iter().any(|h| {
-                            h.field.equiv("Cookie") && h.value.as_str().contains("uimori_session=")
+                        let has_cookies = req.headers().iter().any(|h| {
+                            h.field.equiv("Cookie")
+                                && h.value.as_str().contains("uimori_session=abc123")
+                                && h.value.as_str().contains("uimori_csrf=xyz789")
                         });
-                        assert!(has_cookie, "Session cookie missing on upload");
+                        assert!(has_cookies, "Merged session cookies missing on upload");
                         tiny_http::Response::from_string(
                             r#"{"uploadId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":100,"sha256":"abc"}"#,
                         )
@@ -982,7 +1014,7 @@ mod tests {
         });
 
         let first = push_to_uimori(
-            &dir,
+            dir,
             &UimoriPushRequest {
                 base_url: base_url.clone(),
                 access_token: Some("secret-test-token".into()),
@@ -992,14 +1024,14 @@ mod tests {
         .unwrap();
         assert_eq!(first.target_id, "bot_123");
         assert!(!first.synced_in_place);
-        assert!(get_uimori_link(&dir).is_some());
+        assert!(get_uimori_link(dir).is_some());
 
-        let mut doc = load_workspace(&dir).unwrap();
+        let mut doc = load_workspace(dir).unwrap();
         doc.first_message = "Updated line!".into();
-        save_workspace(&dir, &doc).unwrap();
+        save_workspace(dir, &doc).unwrap();
 
         let second = push_to_uimori(
-            &dir,
+            dir,
             &UimoriPushRequest {
                 base_url,
                 access_token: Some("secret-test-token".into()),
@@ -1012,15 +1044,16 @@ mod tests {
         assert!(second.synced_in_place);
         assert_eq!(second.target_id, "bot_123");
         assert_eq!(second.revision, Some(2));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn lists_and_pulls_charx_from_mock_uimori_library() {
-        let src_dir = std::env::temp_dir().join(format!("uifumi_pull_src_{}", Uuid::new_v4()));
-        let dst_dir = std::env::temp_dir().join(format!("uifumi_pull_dst_{}", Uuid::new_v4()));
-        init_workspace(&src_dir, ArtifactKind::Charx, "LibraryBot").unwrap();
-        let (_, _, charx_bytes) = pack_to_bytes(&src_dir).unwrap();
+        let src_stage = tempfile::tempdir().unwrap();
+        let dst_stage = tempfile::tempdir().unwrap();
+        let src_dir = src_stage.path();
+        let dst_dir = dst_stage.path();
+        init_workspace(src_dir, ArtifactKind::Charx, "LibraryBot").unwrap();
+        let (_, _, charx_bytes) = pack_to_bytes(src_dir).unwrap();
 
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
@@ -1028,7 +1061,10 @@ mod tests {
 
         let handle = thread::spawn(move || {
             for _ in 0..4 {
-                let req = server.recv().unwrap();
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock uimori library server timed out");
                 let url = req.url().to_string();
                 let resp = match url.as_str() {
                     "/api/session" => tiny_http::Response::from_string(
@@ -1067,18 +1103,15 @@ mod tests {
                 resource_kind: "content".into(),
                 target_id: "bot_9".into(),
             },
-            &dst_dir,
+            dst_dir,
         )
         .unwrap();
         handle.join().unwrap();
 
         assert_eq!(pulled.title, "LibraryBot");
         assert_eq!(pulled.revision, Some(3));
-        let link = get_uimori_link(&dst_dir).expect("uimori link must be recorded");
+        let link = get_uimori_link(dst_dir).expect("uimori link must be recorded");
         assert_eq!(link.target_id, "bot_9");
         assert_eq!(link.last_revision, Some(3));
-
-        let _ = fs::remove_dir_all(&src_dir);
-        let _ = fs::remove_dir_all(&dst_dir);
     }
 }

@@ -199,7 +199,7 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
               </tr>
               <tr>
                 <td className="mono-cell">F5</td>
-                <td>우측 실시간 렌더링 미리보기 토글</td>
+                <td>첫 메시지 전체화면 미리보기 열기 / 닫기</td>
               </tr>
               <tr>
                 <td className="mono-cell">F6</td>

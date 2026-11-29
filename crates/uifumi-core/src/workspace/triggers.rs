@@ -12,6 +12,7 @@ const LUA_EXPLICIT_HEADER_KEY: &str = "__uifumi_lua_explicit_header__";
 const LUA_RAW_HEADER_KEY: &str = "__uifumi_lua_raw_header__";
 const LUA_LEADING_SEP_KEY: &str = "__uifumi_lua_leading_sep__";
 const LUA_AFTER_HEADER_SEP_KEY: &str = "__uifumi_lua_after_header_sep__";
+const LUA_TRAILING_SEP_KEY: &str = "__uifumi_lua_trailing_sep__";
 
 pub(crate) fn extract_triggers_to_lua_and_skeleton(
     triggers: &[Value],
@@ -133,6 +134,9 @@ pub(crate) fn extract_triggers_to_lua_and_skeleton(
                 if let Some(as_) = sec.after_header_sep {
                     item_extra.insert(LUA_AFTER_HEADER_SEP_KEY.into(), Value::String(as_));
                 }
+                if let Some(ts) = sec.trailing_sep {
+                    item_extra.insert(LUA_TRAILING_SEP_KEY.into(), Value::String(ts));
+                }
                 let display_name = if !multi && sec.name == "main" && !sec.explicit_header {
                     if !comment.is_empty() {
                         comment.clone()
@@ -202,7 +206,9 @@ pub fn rebuild_triggers(lua_triggers: &[LuaTriggerItem], skeleton: &[Value]) -> 
             .get(LUA_EXPLICIT_HEADER_KEY)
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let combined_code = if items.len() == 1 && !first_explicit {
+        let first_has_outer_sep = first.extra.contains_key(LUA_LEADING_SEP_KEY)
+            || first.extra.contains_key(LUA_TRAILING_SEP_KEY);
+        let combined_code = if items.len() == 1 && !first_explicit && !first_has_outer_sep {
             first.content.clone()
         } else {
             let secs: Vec<CodeSection> = items
@@ -233,6 +239,11 @@ pub fn rebuild_triggers(lua_triggers: &[LuaTriggerItem], skeleton: &[Value]) -> 
                             .get(LUA_AFTER_HEADER_SEP_KEY)
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string()),
+                        trailing_sep: it
+                            .extra
+                            .get(LUA_TRAILING_SEP_KEY)
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
                     }
                 })
                 .collect();
@@ -256,6 +267,7 @@ pub fn rebuild_triggers(lua_triggers: &[LuaTriggerItem], skeleton: &[Value]) -> 
                     | LUA_RAW_HEADER_KEY
                     | LUA_LEADING_SEP_KEY
                     | LUA_AFTER_HEADER_SEP_KEY
+                    | LUA_TRAILING_SEP_KEY
             ) {
                 continue;
             } else {

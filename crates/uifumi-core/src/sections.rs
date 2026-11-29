@@ -15,6 +15,8 @@ pub struct CodeSection {
     pub leading_sep: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_header_sep: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_sep: Option<String>,
 }
 
 fn lua_inline_re() -> &'static Regex {
@@ -34,7 +36,7 @@ fn split_trimmed_with_margins(body: &str) -> (String, String, String) {
     if trimmed.is_empty() {
         return (body.to_string(), String::new(), String::new());
     }
-    let start = body.find(trimmed).unwrap_or(0);
+    let start = trimmed.as_ptr() as usize - body.as_ptr() as usize;
     let end = start + trimmed.len();
     (
         body[..start].to_string(),
@@ -49,8 +51,7 @@ pub fn parse_lua_sections(code: &str) -> Vec<CodeSection> {
         return Vec::new();
     }
 
-    let trimmed_all = normalized.trim();
-    let lines: Vec<&str> = trimmed_all.split('\n').collect();
+    let lines: Vec<&str> = normalized.split('\n').collect();
 
     struct RawSec<'a> {
         name: String,
@@ -62,18 +63,22 @@ pub fn parse_lua_sections(code: &str) -> Vec<CodeSection> {
     let mut raw_sections: Vec<RawSec<'_>> = Vec::new();
     let mut current: Option<RawSec<'_>> = None;
     let mut prelude_lines: Vec<&str> = Vec::new();
+    let mut leading_blank_prefix = String::new();
 
     for line in lines {
         if let Some(sec_name) = detect_lua_section(line) {
             if let Some(prev) = current.take() {
                 raw_sections.push(prev);
-            } else if !prelude_lines.join("\n").trim().is_empty() {
+            } else if prelude_lines.iter().any(|l| !l.trim().is_empty()) {
                 raw_sections.push(RawSec {
                     name: "main".to_string(),
                     explicit_header: false,
                     raw_header_line: None,
                     lines: std::mem::take(&mut prelude_lines),
                 });
+            } else if !prelude_lines.is_empty() {
+                leading_blank_prefix = format!("{}\n", prelude_lines.join("\n"));
+                prelude_lines.clear();
             }
             current = Some(RawSec {
                 name: sec_name,
@@ -95,11 +100,12 @@ pub fn parse_lua_sections(code: &str) -> Vec<CodeSection> {
     if raw_sections.is_empty() {
         return vec![CodeSection {
             name: "main".to_string(),
-            content: trimmed_all.to_string(),
+            content: normalized,
             explicit_header: false,
             raw_header: None,
             leading_sep: None,
             after_header_sep: None,
+            trailing_sep: None,
         }];
     }
 
@@ -114,7 +120,13 @@ pub fn parse_lua_sections(code: &str) -> Vec<CodeSection> {
         let raw_header = raw.raw_header_line.filter(|h| h != &default_header);
 
         let leading_sep = if idx == 0 {
-            None
+            if !raw.explicit_header {
+                (!lead.is_empty()).then_some(lead.clone())
+            } else if !leading_blank_prefix.is_empty() {
+                Some(std::mem::take(&mut leading_blank_prefix))
+            } else {
+                None
+            }
         } else {
             let sep = format!("{pending_trailing}\n");
             if sep == "\n\n" {
@@ -154,7 +166,14 @@ pub fn parse_lua_sections(code: &str) -> Vec<CodeSection> {
             raw_header,
             leading_sep,
             after_header_sep,
+            trailing_sep: None,
         });
+    }
+
+    if !pending_trailing.is_empty() {
+        if let Some(last) = sections.last_mut() {
+            last.trailing_sep = Some(pending_trailing);
+        }
     }
 
     sections
@@ -164,13 +183,22 @@ pub fn combine_lua_sections(sections: &[CodeSection]) -> String {
     if sections.is_empty() {
         return String::new();
     }
-    if sections.len() == 1 && !sections[0].explicit_header && sections[0].name == "main" {
+    if sections.len() == 1
+        && !sections[0].explicit_header
+        && sections[0].name == "main"
+        && sections[0].leading_sep.is_none()
+        && sections[0].trailing_sep.is_none()
+    {
         return sections[0].content.clone();
     }
 
     let mut out = String::new();
     for (idx, s) in sections.iter().enumerate() {
-        if idx > 0 {
+        if idx == 0 {
+            if let Some(ref lead) = s.leading_sep {
+                out.push_str(lead);
+            }
+        } else {
             let sep = s.leading_sep.as_deref().unwrap_or("\n\n");
             out.push_str(sep);
         }
@@ -183,6 +211,9 @@ pub fn combine_lua_sections(sections: &[CodeSection]) -> String {
             let after = s.after_header_sep.as_deref().unwrap_or("\n");
             out.push_str(after);
             out.push_str(&s.content);
+        }
+        if let Some(ref trail) = s.trailing_sep {
+            out.push_str(trail);
         }
     }
     out
@@ -227,5 +258,12 @@ mod tests {
         assert_eq!(parsed_banner.len(), 1);
         assert!(!parsed_banner[0].explicit_header);
         assert_eq!(combine_lua_sections(&parsed_banner), banner);
+
+        let outer_ws = "\n-- ===== State =====\nlocal x = 1\n\n-- ===== UI =====\nlocal y = 2\n\n";
+        let parsed_outer = parse_lua_sections(outer_ws);
+        assert_eq!(combine_lua_sections(&parsed_outer), outer_ws);
+
+        let single_outer = "\n  local only = 1\n";
+        assert_eq!(combine_lua_sections(&parse_lua_sections(single_outer)), single_outer);
     }
 }

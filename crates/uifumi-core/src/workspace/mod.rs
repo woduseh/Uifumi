@@ -1,25 +1,31 @@
-mod fs_store;
+mod load;
+mod mappers;
+mod materialize;
 mod model;
-mod project;
+mod pack;
+mod residual;
 mod slug;
 mod triggers;
+mod unpack;
 
-pub use fs_store::{
-    load_workspace, materialize_workspace_files, materialize_workspace_with_doc, read_raw_sidecar,
-    save_workspace, save_workspace_incremental, scan_assets, write_raw_sidecar,
+pub use load::{load_workspace, scan_assets};
+pub use materialize::{
+    materialize_workspace_files, materialize_workspace_with_doc, read_raw_sidecar, save_workspace,
+    save_workspace_incremental, write_raw_sidecar,
 };
 pub use model::{
     ArtifactKind, AssetEntry, GreetingItem, IncrementalSaveReport, LorebookItem, LuaTriggerItem,
     PackReport, PromptBlockItem, RawSidecar, RegexItem, RisumAssetRecord, WorkspaceDocument,
     WorkspaceManifest, WorkspaceSummary, RESIDUAL_FORMAT_VERSION, WORKSPACE_FORMAT_VERSION,
 };
-pub use project::{
-    build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, init_workspace,
-    pack_from_dir, pack_to_bytes, summarize, unpack_bytes_to_dir, unpack_to_dir,
+pub use pack::{
+    build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, pack_from_dir,
+    pack_to_bytes, summarize,
 };
 pub use slug::sanitize_slug;
 pub(crate) use slug::write_atomic;
 pub use triggers::rebuild_triggers;
+pub use unpack::{init_workspace, unpack_bytes_to_dir, unpack_to_dir};
 
 #[cfg(test)]
 mod tests {
@@ -27,14 +33,14 @@ mod tests {
     use crate::codec_risum::build_risum;
     use serde_json::{json, Value};
     use std::fs;
-    use uuid::Uuid;
 
     #[test]
     fn incremental_save_preserves_external_agent_edits() {
-        let dir = std::env::temp_dir().join(format!("uifumi_inc_test_{}", Uuid::new_v4()));
-        init_workspace(&dir, ArtifactKind::Charx, "TestBot").unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "TestBot").unwrap();
 
-        let mut doc = load_workspace(&dir).unwrap();
+        let mut doc = load_workspace(dir).unwrap();
         doc.lorebook.push(LorebookItem {
             id: "lore_1".into(),
             comment: "Library".into(),
@@ -46,9 +52,9 @@ mod tests {
             content: "Original lore".into(),
             ..Default::default()
         });
-        save_workspace(&dir, &doc).unwrap();
+        save_workspace(dir, &doc).unwrap();
 
-        let loaded = load_workspace(&dir).unwrap();
+        let loaded = load_workspace(dir).unwrap();
         assert_eq!(loaded.lorebook[0].file_path, "lorebook/Library.md");
         let baseline = materialize_workspace_files(&loaded).unwrap();
 
@@ -67,11 +73,11 @@ mod tests {
 
         let mut gui_doc = loaded.clone();
         gui_doc.first_message = "GUI updated first message".into();
-        let report = save_workspace_incremental(&dir, Some(&baseline), &gui_doc).unwrap();
+        let report = save_workspace_incremental(dir, Some(&baseline), &gui_doc).unwrap();
         assert_eq!(report.written, vec!["first-message.md".to_string()]);
         assert!(report.deleted.is_empty());
 
-        let reloaded = load_workspace(&dir).unwrap();
+        let reloaded = load_workspace(dir).unwrap();
         assert_eq!(reloaded.first_message, "GUI updated first message");
         assert_eq!(reloaded.lorebook.len(), 2);
         assert!(reloaded
@@ -82,16 +88,15 @@ mod tests {
             .lorebook
             .iter()
             .any(|l| l.content.contains("Created by external agent")));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn reordering_items_keeps_stable_filenames_and_only_updates_order_file() {
-        let dir = std::env::temp_dir().join(format!("uifumi_stable_test_{}", Uuid::new_v4()));
-        init_workspace(&dir, ArtifactKind::Charx, "StableBot").unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "StableBot").unwrap();
 
-        let mut doc = load_workspace(&dir).unwrap();
+        let mut doc = load_workspace(dir).unwrap();
         doc.lorebook.push(LorebookItem {
             id: "lore_a".into(),
             comment: "Alpha".into(),
@@ -114,28 +119,27 @@ mod tests {
             content: "Beta body".into(),
             ..Default::default()
         });
-        let first_save = save_workspace_incremental(&dir, None, &doc).unwrap();
+        let first_save = save_workspace_incremental(dir, None, &doc).unwrap();
         let mut reordered = first_save.document.clone();
         assert_eq!(reordered.lorebook[0].file_path, "lorebook/Alpha.md");
         assert_eq!(reordered.lorebook[1].file_path, "lorebook/Beta.md");
 
         reordered.lorebook.swap(0, 1);
         let second_save =
-            save_workspace_incremental(&dir, Some(&first_save.snapshot), &reordered).unwrap();
+            save_workspace_incremental(dir, Some(&first_save.snapshot), &reordered).unwrap();
         assert_eq!(second_save.written, vec!["lorebook/_order.yaml".to_string()]);
         assert!(second_save.deleted.is_empty());
         assert_eq!(second_save.document.lorebook[0].file_path, "lorebook/Beta.md");
         assert_eq!(second_save.document.lorebook[1].file_path, "lorebook/Alpha.md");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn case_insensitive_slug_collisions_preserve_all_prompts_on_windows() {
-        let dir = std::env::temp_dir().join(format!("uifumi_ci_slug_{}", Uuid::new_v4()));
-        init_workspace(&dir, ArtifactKind::Risup, "CaseBot").unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Risup, "CaseBot").unwrap();
 
-        let mut doc = load_workspace(&dir).unwrap();
+        let mut doc = load_workspace(dir).unwrap();
         doc.prompts = vec![
             PromptBlockItem {
                 id: "prompt_001".into(),
@@ -152,9 +156,9 @@ mod tests {
                 ..Default::default()
             },
         ];
-        save_workspace(&dir, &doc).unwrap();
+        save_workspace(dir, &doc).unwrap();
 
-        let loaded = load_workspace(&dir).unwrap();
+        let loaded = load_workspace(dir).unwrap();
         assert_eq!(loaded.prompts.len(), 2);
         assert_ne!(
             loaded.prompts[0].file_path.to_lowercase(),
@@ -162,12 +166,12 @@ mod tests {
         );
         assert_eq!(loaded.prompts[0].text, "FIRST BLOCK");
         assert_eq!(loaded.prompts[1].text, "SECOND BLOCK");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn residual_sidecar_strips_promoted_fields_and_cleared_fields_do_not_resurrect() {
-        let dir = std::env::temp_dir().join(format!("uifumi_residual_{}", Uuid::new_v4()));
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
         let mod_doc = json!({
             "type": "risuModule",
             "module": {
@@ -198,10 +202,9 @@ mod tests {
             }
         });
         let risum_bytes = build_risum(&mod_doc, &[]).unwrap();
-        unpack_bytes_to_dir("risum", "zg", &risum_bytes, &dir).unwrap();
+        unpack_bytes_to_dir("risum", "zg", &risum_bytes, dir).unwrap();
 
-        // Verify raw.json stripped promoted keys and preserved unknownVendorFlag
-        let raw = read_raw_sidecar(&dir);
+        let raw = read_raw_sidecar(dir);
         assert_eq!(raw.residual_version, RESIDUAL_FORMAT_VERSION);
         let residual_mod = raw
             .module_json
@@ -214,15 +217,14 @@ mod tests {
         assert!(!residual_mod.contains_key("backgroundEmbedding"));
         assert_eq!(residual_mod["unknownVendorFlag"]["keep"], 777);
 
-        // Clear toggles & background_html and verify they do NOT resurrect on pack
-        let mut doc = load_workspace(&dir).unwrap();
+        let mut doc = load_workspace(dir).unwrap();
         assert!(doc.lorebook[0].always_active);
         assert_eq!(doc.lorebook[0].id, "uuid-folder-1");
         doc.toggles.clear();
         doc.background_html.clear();
-        save_workspace(&dir, &doc).unwrap();
+        save_workspace(dir, &doc).unwrap();
 
-        let (_, _, repacked) = pack_to_bytes(&dir).unwrap();
+        let (_, _, repacked) = pack_to_bytes(dir).unwrap();
         let reparsed = crate::codec_risum::parse_risum(&repacked).unwrap();
         let m = &reparsed.module_json["module"];
         assert_eq!(m["customModuleToggle"], Value::String(String::new()));
@@ -230,8 +232,6 @@ mod tests {
         assert_eq!(m["unknownVendorFlag"]["keep"], 777);
         assert_eq!(m["lorebook"][0]["alwaysActive"], Value::Bool(true));
         assert_eq!(m["lorebook"][0]["id"], "uuid-folder-1");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -246,15 +246,127 @@ mod tests {
         };
 
         let samples = [
-            "일반 한글 텍스트",
+            "일반 한글 텍스트\n",
             "---",
-            "line with trailing space \nsecond line",
+            "line with trailing space \nsecond line\n\n",
             "emoji 🌏🔥 and : colons # hash",
             "",
         ];
 
-        for case in 0..16 {
-            let dir = std::env::temp_dir().join(format!("uifumi_fuzz_{case}_{}", Uuid::new_v4()));
+        for case in 0..2 {
+            let ext_num = (next_u64() % 10_000) as i64;
+            let pick = |n: u64| samples[(n as usize) % samples.len()];
+            let charx_bytes =
+                crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+                    card: json!({
+                        "spec": "chara_card_v3",
+                        "spec_version": "3.0",
+                        "data": {
+                            "name": format!("FuzzCharx_{case}"),
+                            "description": pick(next_u64()),
+                            "first_mes": pick(next_u64()),
+                            "character_book": { "entries": [] },
+                            "extensions": {
+                                "risuai": { "defaultVariables": "hp=10\n" },
+                                "vendorExt": { "seed": ext_num, "note": pick(next_u64()) }
+                            }
+                        }
+                    }),
+                    module_json: Some(json!({
+                        "type": "risuModule",
+                        "module": {
+                            "name": format!("FuzzMod_{case}"),
+                            "description": "",
+                            "id": format!("mod-{case}"),
+                            "lorebook": [{
+                                "id": format!("l_{case}"),
+                                "key": "k1",
+                                "secondkey": "",
+                                "comment": pick(next_u64()),
+                                "content": pick(next_u64()),
+                                "mode": "normal",
+                                "insertorder": 100,
+                                "alwaysActive": false,
+                                "selective": false,
+                                "useRegex": false,
+                                "customSeed": ext_num
+                            }],
+                            "regex": [],
+                            "trigger": [{
+                                "comment": "t",
+                                "type": "start",
+                                "conditions": [],
+                                "effect": [{ "type": "triggerlua", "code": "\nlocal x = 1\n" }],
+                                "lowLevelAccess": false
+                            }],
+                            "assets": []
+                        }
+                    })),
+                    risum_assets: vec![],
+                    assets: vec![crate::codec_charx::CharxAsset {
+                        path: "assets/icon/main.png".into(),
+                        data: vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+                    }],
+                    x_meta: std::collections::BTreeMap::from([(
+                        "fuzz".into(),
+                        json!({ "seed": ext_num }),
+                    )]),
+                    extra_entries: vec![],
+                })
+                .unwrap();
+            let rep = crate::doctor::verify_archive_bytes_roundtrip(
+                "charx",
+                &format!("fuzz_{case}.charx"),
+                &charx_bytes,
+            )
+            .unwrap();
+            assert!(rep.ok, "charx fuzz {case} drifted: {:?}", rep.drifts);
+        }
+
+        let ext_num = (next_u64() % 10_000) as i64;
+        let pick = |n: u64| samples[(n as usize) % samples.len()];
+        let risum_doc = json!({
+            "type": "risuModule",
+            "module": {
+                "name": "FuzzRisum",
+                "description": pick(next_u64()),
+                "id": "mod-fuzz-risum",
+                "lorebook": [{
+                    "id": "lr1",
+                    "key": "alpha",
+                    "secondkey": "",
+                    "comment": "유니코드 🌏",
+                    "content": pick(next_u64()),
+                    "mode": "normal",
+                    "insertorder": 50,
+                    "alwaysActive": true,
+                    "selective": false,
+                    "useRegex": false
+                }],
+                "regex": [],
+                "trigger": [],
+                "assets": [["sprite", "", "png"]],
+                "unknownVendorExt": { "seed": ext_num, "note": pick(next_u64()) }
+            }
+        });
+        let risum_bytes = build_risum(&risum_doc, &[vec![0x89, 0x50, 0x4E, 0x47, 1, 2]]).unwrap();
+        let risum_rep =
+            crate::doctor::verify_archive_bytes_roundtrip("risum", "fuzz.risum", &risum_bytes)
+                .unwrap();
+        assert!(
+            risum_rep.ok,
+            "risum fuzz drifted: {:?} / {:?}",
+            risum_rep.drifts, risum_rep.asset_mismatches
+        );
+
+        for (case, mode) in [
+            crate::codec_risup::RisupCompressionMode::Gzip,
+            crate::codec_risup::RisupCompressionMode::Zlib,
+            crate::codec_risup::RisupCompressionMode::Raw,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let ext_num = (next_u64() % 10_000) as i64;
             let pick = |n: u64| samples[(n as usize) % samples.len()];
             let preset = json!({
@@ -285,7 +397,7 @@ mod tests {
             let risup_bytes = crate::codec_risup::build_risup(&crate::codec_risup::RisupArchive {
                 preset,
                 envelope_extras: serde_json::Map::new(),
-                compression_mode: crate::codec_risup::RisupCompressionMode::Gzip,
+                compression_mode: mode,
             })
             .unwrap();
             let rep = crate::doctor::verify_archive_bytes_roundtrip(
@@ -294,8 +406,104 @@ mod tests {
                 &risup_bytes,
             )
             .unwrap();
-            assert!(rep.ok, "fuzz case {case} drifted: {:?}", rep.drifts);
-            let _ = fs::remove_dir_all(&dir);
+            assert!(
+                rep.ok,
+                "risup fuzz {case} ({mode:?}) drifted: {:?}",
+                rep.drifts
+            );
         }
+    }
+
+    #[test]
+    fn windows_reserved_slugs_numbered_v2_filenames_and_order_errors_are_handled() {
+        assert_eq!(sanitize_slug("CON", "fallback"), "CON_file");
+        assert_eq!(sanitize_slug("nul", "fallback"), "nul_file");
+
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "HygieneBot").unwrap();
+
+        fs::create_dir_all(dir.join("lorebook")).unwrap();
+        fs::write(
+            dir.join("lorebook").join("01_intro.md"),
+            "---\ncomment: 01_intro\nkeys: intro\n---\nLine 1\n\n",
+        )
+        .unwrap();
+        fs::write(dir.join("lorebook").join("agent-notes.txt"), "keep me").unwrap();
+
+        let loaded = load_workspace(dir).unwrap();
+        assert_eq!(loaded.lorebook[0].file_path, "lorebook/01_intro.md");
+        assert_eq!(loaded.lorebook[0].content, "Line 1\n");
+
+        save_workspace(dir, &loaded).unwrap();
+        assert!(dir.join("lorebook").join("01_intro.md").exists());
+        assert!(dir.join("lorebook").join("agent-notes.txt").exists());
+
+        fs::write(dir.join("lorebook").join("_order.yaml"), "order: [unclosed").unwrap();
+        let err = load_workspace(dir).unwrap_err().to_string();
+        assert!(
+            err.contains("lorebook/_order.yaml"),
+            "expected file path in error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn blank_yaml_null_keys_load_as_defaults_and_parse_errors_include_path() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "NullKeyBot").unwrap();
+
+        fs::write(
+            dir.join("uifumi.yaml"),
+            "format_version: 2\nkind: charx\nname: NullKeyBot\ncreator:\nversion:\ntags:\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(dir.join("lorebook")).unwrap();
+        fs::write(
+            dir.join("lorebook").join("BlankKeys.md"),
+            "---\ncomment: Blank Lore\nkeys:\nsecondary_keys:\nmode:\nposition:\ninsert_order:\nprobability:\nalways_active:\n---\nLore body\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(dir.join("scripts").join("regex")).unwrap();
+        fs::write(
+            dir.join("scripts").join("regex").join("BlankRule.yaml"),
+            "comment:\ntype:\nflag:\nable_flag:\nin:\nout:\n",
+        )
+        .unwrap();
+
+        let loaded = load_workspace(dir).unwrap();
+        assert_eq!(loaded.manifest.creator, "");
+        assert!(loaded.manifest.tags.is_empty());
+
+        assert_eq!(loaded.lorebook.len(), 1);
+        let lore = &loaded.lorebook[0];
+        assert_eq!(lore.comment, "Blank Lore");
+        assert_eq!(lore.keys, "");
+        assert_eq!(lore.secondary_keys, "");
+        assert_eq!(lore.mode, "normal");
+        assert_eq!(lore.position, "before_char");
+        assert_eq!(lore.insert_order, 100);
+        assert_eq!(lore.probability, 100);
+        assert!(!lore.always_active);
+        assert_eq!(lore.content, "Lore body");
+
+        assert_eq!(loaded.regex_scripts.len(), 1);
+        let rx = &loaded.regex_scripts[0];
+        assert_eq!(rx.regex_type, "editdisplay");
+        assert_eq!(rx.in_pattern, "");
+        assert_eq!(rx.out_pattern, "");
+
+        fs::write(
+            dir.join("lorebook").join("Broken.md"),
+            "---\ncomment: [unclosed\n---\nBody\n",
+        )
+        .unwrap();
+        let err = load_workspace(dir).unwrap_err().to_string();
+        assert!(
+            err.contains("lorebook/Broken.md"),
+            "expected lorebook/Broken.md in error, got: {err}"
+        );
     }
 }

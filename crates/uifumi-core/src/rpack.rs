@@ -38,7 +38,14 @@ const DECODE_MAP: [u8; 256] = [
 ];
 
 pub fn encode(input: &[u8]) -> Vec<u8> {
-    input.iter().map(|&b| ENCODE_MAP[b as usize]).collect()
+    let mut out = Vec::with_capacity(input.len());
+    encode_into(input, &mut out);
+    out
+}
+
+pub fn encode_into(input: &[u8], out: &mut Vec<u8>) {
+    out.reserve(input.len());
+    out.extend(input.iter().map(|&b| ENCODE_MAP[b as usize]));
 }
 
 pub fn decode(input: &[u8]) -> Vec<u8> {

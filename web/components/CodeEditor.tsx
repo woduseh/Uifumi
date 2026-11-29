@@ -1,210 +1,22 @@
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
-import { css } from '@codemirror/lang-css';
-import { html } from '@codemirror/lang-html';
-import { markdown } from '@codemirror/lang-markdown';
-import { searchKeymap } from '@codemirror/search';
-import { EditorState, type Extension } from '@codemirror/state';
-import { EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { cbsHighlightExtension, extractCbsVariables } from '../lib/cbs-lang';
-import { estimateTokensClient } from '../lib/format';
-import type { VarLocation } from '../lib/types';
+import { Suspense, lazy } from 'react';
+import type { CodeEditorProps } from './CodeEditorInner';
 
-export interface CodeEditorProps {
-  docKey: string;
-  value: string;
-  onChange: (next: string) => void;
-  language?: 'markdown' | 'html' | 'css' | 'lua' | 'plain';
-  prose?: boolean;
-  bordered?: boolean;
-  placeholderText?: string;
-  varReferences?: Record<string, VarLocation[]>;
-  onJumpFile?: (file: string) => void;
-}
+const CodeEditorInner = lazy(() =>
+  import('./CodeEditorInner').then((m) => ({ default: m.CodeEditorInner })),
+);
 
-const CBS_SNIPPETS: Array<{ label: string; snippet: string }> = [
-  { label: '#when', snippet: '{{#when::조건}}\n내용\n{{:else}}\n대체\n{{/}}' },
-  { label: 'getvar', snippet: '{{getvar::변수명}}' },
-  { label: 'setvar', snippet: '{{setvar::변수명::값}}' },
-  { label: '주석', snippet: '{{// 주석 내용 }}' },
-];
+export type { CodeEditorProps };
 
-function EditorSurface({
-  value,
-  onChange,
-  language,
-  prose,
-  placeholderText,
-  viewOutRef,
-}: {
-  value: string;
-  onChange: (next: string) => void;
-  language: 'markdown' | 'html' | 'css' | 'lua' | 'plain';
-  prose: boolean;
-  placeholderText?: string;
-  viewOutRef: React.MutableRefObject<EditorView | null>;
-}) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const initialValueRef = useRef(value);
-  const placeholderRef = useRef(placeholderText);
-  const onChangeRef = useRef(onChange);
-  onChangeRef.current = onChange;
-
-  useEffect(() => {
-    const parent = hostRef.current;
-    if (!parent) return;
-
-    const extensions: Extension[] = [
-      history(),
-      EditorView.lineWrapping,
-      keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
-      EditorView.updateListener.of((update) => {
-        if (update.docChanged) {
-          onChangeRef.current(update.state.doc.toString());
-        }
-      }),
-    ];
-
-    if (!prose) extensions.push(lineNumbers());
-    if (placeholderRef.current) extensions.push(placeholder(placeholderRef.current));
-    if (language === 'markdown') extensions.push(markdown(), cbsHighlightExtension);
-    else if (language === 'html') extensions.push(html(), cbsHighlightExtension);
-    else if (language === 'css') extensions.push(css());
-    else if (language === 'plain') extensions.push(cbsHighlightExtension);
-
-    const state = EditorState.create({ doc: initialValueRef.current, extensions });
-    const view = new EditorView({ state, parent });
-    viewOutRef.current = view;
-
-    return () => {
-      view.destroy();
-      viewOutRef.current = null;
-    };
-  }, [language, prose, viewOutRef]);
-
-  useEffect(() => {
-    const view = viewOutRef.current;
-    if (!view) return;
-    const current = view.state.doc.toString();
-    if (current !== value) {
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: value },
-      });
-    }
-  }, [value, viewOutRef]);
-
-  return <div ref={hostRef} className={`cm-host${prose ? ' prose' : ''}`} />;
-}
-
-export function CodeEditor({
-  docKey,
-  value,
-  onChange,
-  language = 'markdown',
-  prose = false,
-  bordered = false,
-  placeholderText,
-  varReferences,
-  onJumpFile,
-}: CodeEditorProps) {
-  const viewRef = useRef<EditorView | null>(null);
-  const [selectedVar, setSelectedVar] = useState<string | null>(null);
-
-  const supportsCbs = language === 'markdown' || language === 'html';
-  const detectedVars = useMemo(() => {
-    if (language === 'lua' || !varReferences) return [];
-    return extractCbsVariables(value);
-  }, [language, value, varReferences]);
-
-  const activeRefs = selectedVar && varReferences ? (varReferences[selectedVar] ?? []) : [];
-
-  const insertSnippet = (snippet: string) => {
-    const view = viewRef.current;
-    if (!view) return;
-    const sel = view.state.selection.main;
-    view.dispatch({
-      changes: { from: sel.from, to: sel.to, insert: snippet },
-      selection: { anchor: sel.from + snippet.length },
-    });
-    view.focus();
-  };
-
-  const charCount = value.length;
-  const estTokens = estimateTokensClient(value);
-
+export function CodeEditor(props: CodeEditorProps) {
   return (
-    <div className={`editor-wrap${bordered ? ' bordered' : ''}`}>
-      {supportsCbs && !bordered && (
-        <div className="editor-toolbar">
-          <div className="editor-toolbar-group">
-            <span className="var-jump-label">CBS 삽입</span>
-            {CBS_SNIPPETS.map((item) => (
-              <button
-                key={item.label}
-                type="button"
-                className="snippet-btn"
-                onClick={() => insertSnippet(item.snippet)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-          <span className="var-jump-label">
-            {charCount.toLocaleString()}자 / 약 {estTokens.toLocaleString()} 토큰
-          </span>
+    <Suspense
+      fallback={
+        <div className={`editor-wrap${props.bordered ? ' bordered' : ''}`}>
+          <div className="empty-state">편집기를 불러오는 중...</div>
         </div>
-      )}
-
-      <EditorSurface
-        key={`${docKey}:${language}:${prose}`}
-        value={value}
-        onChange={onChange}
-        language={language}
-        prose={prose}
-        placeholderText={placeholderText}
-        viewOutRef={viewRef}
-      />
-
-      {detectedVars.length > 0 && varReferences && (
-        <div className="var-jump-bar">
-          <span className="var-jump-label">참조 변수</span>
-          {detectedVars.map((name) => (
-            <button
-              key={name}
-              type="button"
-              className="var-jump-btn"
-              onClick={() => setSelectedVar((prev) => (prev === name ? null : name))}
-            >
-              {name} ({varReferences[name]?.length ?? 0})
-            </button>
-          ))}
-        </div>
-      )}
-      {selectedVar && activeRefs.length > 0 && onJumpFile && (
-        <div className="var-jump-bar">
-          <span className="var-jump-label">{selectedVar} 사용 위치</span>
-          {activeRefs.map((loc, idx) => (
-            <button
-              key={`${loc.file}-${loc.line}-${idx}`}
-              type="button"
-              className="var-jump-btn"
-              onClick={() => {
-                onJumpFile(loc.file);
-                setSelectedVar(null);
-              }}
-            >
-              {loc.file}:{loc.line} ({loc.access})
-            </button>
-          ))}
-        </div>
-      )}
-      {bordered && (
-        <div className="editor-statusbar">
-          <span>
-            {charCount.toLocaleString()}자 / 약 {estTokens.toLocaleString()} 토큰
-          </span>
-        </div>
-      )}
-    </div>
+      }
+    >
+      <CodeEditorInner {...props} />
+    </Suspense>
   );
 }

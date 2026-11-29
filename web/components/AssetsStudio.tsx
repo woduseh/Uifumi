@@ -1,5 +1,5 @@
-import { Copy, PenSquare, Plus, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Copy, PenSquare, Plus, Sparkles, Trash2, Upload, Wand2 } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
 import {
   analyzeAssetWizard,
   applyAssetWizard,
@@ -11,21 +11,15 @@ import {
   optimizeAssetsWebp,
   pickAssetFiles,
   renameAsset,
-  searchDanbooru,
 } from '../lib/api';
-import type {
-  AssetEntry,
-  AssetWizardAnalysis,
-  DanbooruTagHit,
-  WorkspaceDocument,
-} from '../lib/types';
+import type { AssetEntry, AssetWizardAnalysis, WorkspaceDocument } from '../lib/types';
+import { AssetRenameModal, AssetWizardModal } from './AssetModals';
 
 interface AssetsStudioProps {
   doc: WorkspaceDocument;
   convertWebpOnImport: boolean;
   onChangeConvertWebp: (val: boolean) => void;
-  onApplyDocument: (doc: WorkspaceDocument) => void;
-  onReload: () => Promise<void>;
+  onSyncDocument: (nextDoc?: WorkspaceDocument) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -38,20 +32,19 @@ function formatBytes(n: number): string {
 async function fileToBase64(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
-  let binary = '';
+  const chunks: string[] = [];
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunk)));
   }
-  return btoa(binary);
+  return btoa(chunks.join(''));
 }
 
 export function AssetsStudio({
   doc,
   convertWebpOnImport,
   onChangeConvertWebp,
-  onApplyDocument,
-  onReload,
+  onSyncDocument,
   onNotify,
 }: AssetsStudioProps) {
   const [query, setQuery] = useState('');
@@ -60,10 +53,7 @@ export function AssetsStudio({
   const [dropActive, setDropActive] = useState(false);
   const [wizard, setWizard] = useState<AssetWizardAnalysis | null>(null);
   const [wizardTarget, setWizardTarget] = useState<'global_note' | 'lorebook'>('global_note');
-
   const [renaming, setRenaming] = useState<AssetEntry | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-  const [tagHints, setTagHints] = useState<DanbooruTagHit[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const filtered = useMemo(() => {
@@ -73,39 +63,6 @@ export function AssetsStudio({
     );
   }, [doc.assets, query]);
 
-  useEffect(() => {
-    if (!renaming) {
-      setTagHints([]);
-      return;
-    }
-    const lastSeg =
-      renameDraft
-        .split(/[_\-\s]+/)
-        .pop()
-        ?.trim() ?? '';
-    if (lastSeg.length < 2) {
-      setTagHints([]);
-      return;
-    }
-    let cancelled = false;
-    void searchDanbooru(lastSeg, 6)
-      .then((hits) => {
-        if (!cancelled) setTagHints(hits);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [renaming, renameDraft]);
-
-  const syncFromResponse = async (nextDoc?: WorkspaceDocument) => {
-    if (nextDoc) {
-      onApplyDocument(nextDoc);
-    } else {
-      await onReload();
-    }
-  };
-
   const handleAddFiles = async () => {
     if (isTauriRuntime()) {
       const picked = await pickAssetFiles();
@@ -113,7 +70,7 @@ export function AssetsStudio({
       setBusy(true);
       try {
         const res = await importAssetFiles(doc.workspace_dir, picked, convertWebpOnImport);
-        await syncFromResponse(res.document);
+        await onSyncDocument(res.document);
         onNotify(
           `에셋 ${res.imported.length}개 입고 완료${res.converted_webp > 0 ? ` (WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감)` : ''}`,
         );
@@ -139,7 +96,7 @@ export function AssetsStudio({
         })),
       );
       const res = await importAssetBytes(doc.workspace_dir, items, convertWebpOnImport);
-      await syncFromResponse(res.document);
+      await onSyncDocument(res.document);
       onNotify(
         `에셋 ${res.imported.length}개 입고 완료${res.converted_webp > 0 ? ` (WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감)` : ''}`,
       );
@@ -154,7 +111,7 @@ export function AssetsStudio({
     setBusy(true);
     try {
       const report = await optimizeAssetsWebp(doc.workspace_dir);
-      await syncFromResponse(report.document);
+      await onSyncDocument(report.document);
       const refNote =
         report.updated_files && report.updated_files.length > 0
           ? `, 본문 참조 ${report.updated_files.length}개 파일 갱신`
@@ -179,13 +136,12 @@ export function AssetsStudio({
     }
   };
 
-  const handleConfirmRename = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!renaming || !renameDraft.trim()) return;
+  const handleConfirmRename = async (newName: string) => {
+    if (!renaming) return;
     setBusy(true);
     try {
-      const rep = await renameAsset(doc.workspace_dir, renaming.path, renameDraft.trim());
-      await syncFromResponse(rep.document);
+      const rep = await renameAsset(doc.workspace_dir, renaming.path, newName);
+      await onSyncDocument(rep.document);
       setRenaming(null);
       const refNote =
         rep.occurrences > 0
@@ -203,7 +159,7 @@ export function AssetsStudio({
     setBusy(true);
     try {
       const rep = await deleteAsset(doc.workspace_dir, asset.path);
-      await syncFromResponse(rep.document);
+      await onSyncDocument(rep.document);
       onNotify(`에셋을 삭제했습니다: ${asset.name}.${asset.ext}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
@@ -229,7 +185,7 @@ export function AssetsStudio({
     setBusy(true);
     try {
       const rep = await applyAssetWizard(doc.workspace_dir, wizardTarget, wizard.generated_block);
-      await syncFromResponse(rep.document);
+      await onSyncDocument(rep.document);
       setWizard(null);
       onNotify('에셋 출력 규칙 블록을 반영했습니다.');
     } catch (err) {
@@ -237,12 +193,6 @@ export function AssetsStudio({
     } finally {
       setBusy(false);
     }
-  };
-
-  const appendTagToRename = (tag: string) => {
-    const parts = renameDraft.split('_');
-    parts[parts.length - 1] = tag;
-    setRenameDraft(parts.join('_'));
   };
 
   const allowDomDrop = !isTauriRuntime();
@@ -385,10 +335,7 @@ export function AssetsStudio({
                       className="icon-mini"
                       title="이름 변경"
                       aria-label={`${a.name} 이름 변경`}
-                      onClick={() => {
-                        setRenaming(a);
-                        setRenameDraft(a.name);
-                      }}
+                      onClick={() => setRenaming(a)}
                     >
                       <PenSquare size={13} />
                     </button>
@@ -434,10 +381,7 @@ export function AssetsStudio({
                     className="icon-mini"
                     title="이름 변경"
                     aria-label={`${a.name} 이름 변경`}
-                    onClick={() => {
-                      setRenaming(a);
-                      setRenameDraft(a.name);
-                    }}
+                    onClick={() => setRenaming(a)}
                   >
                     <PenSquare size={14} />
                   </button>
@@ -458,129 +402,23 @@ export function AssetsStudio({
       )}
 
       {renaming && (
-        <div className="modal-backdrop" onClick={() => setRenaming(null)}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>에셋 이름 변경</h2>
-              <button
-                type="button"
-                className="icon-mini"
-                aria-label="닫기"
-                onClick={() => setRenaming(null)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <form onSubmit={handleConfirmRename}>
-              <div className="modal-body">
-                <div className="field-row">
-                  <label htmlFor="asset-rename-input">새 이름 (확장자 .{renaming.ext} 유지)</label>
-                  <input
-                    id="asset-rename-input"
-                    className="text-input mono"
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                  />
-                </div>
-                {tagHints.length > 0 && (
-                  <div className="field-row">
-                    <label>Danbooru 태그 추천 (클릭해 적용)</label>
-                    <div className="danbooru-chips">
-                      {tagHints.map((h) => (
-                        <button
-                          key={h.tag}
-                          type="button"
-                          className="var-jump-btn"
-                          onClick={() => appendTagToRename(h.tag)}
-                        >
-                          {h.tag}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-              <div className="modal-footer">
-                <button type="button" className="btn-ghost" onClick={() => setRenaming(null)}>
-                  취소
-                </button>
-                <button
-                  type="submit"
-                  className="btn-primary"
-                  disabled={busy || !renameDraft.trim()}
-                >
-                  이름 변경
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <AssetRenameModal
+          asset={renaming}
+          busy={busy}
+          onConfirm={handleConfirmRename}
+          onClose={() => setRenaming(null)}
+        />
       )}
 
       {wizard && (
-        <div className="modal-backdrop" onClick={() => setWizard(null)}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>에셋 출력식 마법사</h2>
-              <button
-                type="button"
-                className="icon-mini"
-                aria-label="닫기"
-                onClick={() => setWizard(null)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="modal-body">
-              {wizard.matched_files.length === 0 ? (
-                <p>assets/other/ 경로에 분석 가능한 이미지 파일이 없습니다.</p>
-              ) : (
-                <>
-                  <p style={{ margin: 0, color: 'var(--ink-muted)' }}>
-                    구분자 <strong>{wizard.delimiter || '(없음)'}</strong> 기준으로{' '}
-                    {wizard.matched_files.length}개 에셋을 {wizard.segment_count}개 차원으로
-                    분류했습니다.
-                  </p>
-                  <div className="field-row">
-                    <label htmlFor="wiz-target">삽입 대상</label>
-                    <select
-                      id="wiz-target"
-                      className="select-input"
-                      value={wizardTarget}
-                      onChange={(e) =>
-                        setWizardTarget(e.target.value as 'global_note' | 'lorebook')
-                      }
-                    >
-                      <option value="global_note">글로벌 노트 (global-note.md)</option>
-                      <option value="lorebook">전용 상시 로어북 (에셋 출력 규칙)</option>
-                    </select>
-                  </div>
-                  <div className="field-row">
-                    <label>생성될 출력 규칙 블록</label>
-                    <pre className="regex-output" style={{ maxHeight: 260, overflow: 'auto' }}>
-                      {wizard.generated_block}
-                    </pre>
-                  </div>
-                </>
-              )}
-            </div>
-            <div className="modal-footer">
-              <button type="button" className="btn-ghost" onClick={() => setWizard(null)}>
-                닫기
-              </button>
-              {wizard.matched_files.length > 0 && (
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={busy}
-                  onClick={handleApplyWizard}
-                >
-                  규칙 반영
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        <AssetWizardModal
+          wizard={wizard}
+          target={wizardTarget}
+          busy={busy}
+          onChangeTarget={setWizardTarget}
+          onApply={() => void handleApplyWizard()}
+          onClose={() => setWizard(null)}
+        />
       )}
     </div>
   );

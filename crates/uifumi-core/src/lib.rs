@@ -18,6 +18,10 @@ pub mod simulate;
 pub mod uimori;
 pub mod workspace;
 
+#[cfg(test)]
+mod ts_contract;
+
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -27,7 +31,7 @@ pub enum UifumiError {
     #[error("JSON 처리 오류: {0}")]
     Json(#[from] serde_json::Error),
     #[error("YAML 처리 오류: {0}")]
-    Yaml(#[from] serde_yml::Error),
+    Yaml(String),
     #[error("ZIP 처리 오류: {0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("포맷 오류: {0}")]
@@ -38,4 +42,22 @@ pub enum UifumiError {
     Image(String),
 }
 
+impl From<serde_saphyr::Error> for UifumiError {
+    fn from(err: serde_saphyr::Error) -> Self {
+        Self::Yaml(err.to_string())
+    }
+}
+
+impl From<serde_saphyr::SerializeError> for UifumiError {
+    fn from(err: serde_saphyr::SerializeError) -> Self {
+        Self::Yaml(err.to_string())
+    }
+}
+
 pub type Result<T> = std::result::Result<T, UifumiError>;
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}

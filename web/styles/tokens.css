@@ -8,7 +8,6 @@
 
 :root {
   color-scheme: light;
-  /* Sister Library Light (aligned with Uimori "고서관 (우이)") */
   --bg-page: #f5f2eb;
   --bg-sheet: #faf8f4;
   --bg-raised: #fdfcf9;
@@ -24,7 +23,6 @@
   --accent-hover: #1e2638;
   --accent-ink: #fbf3e4;
   --accent-text: #2c385c;
-  --accent-tint: #e8e2d5;
   --ribbon: #3d528c;
   --ribbon-tint: #e4e9f6;
   --gold-accent: #8a6a32;
@@ -38,6 +36,16 @@
   --warning: #7a4b1e;
   --warning-tint: #fff7c2;
   --ok: #1d5c46;
+
+  --cm-selection: #d5def2;
+  --syn-keyword: #364984;
+  --syn-string: #8a4b2a;
+  --syn-comment: #767470;
+  --syn-number: #1d5c46;
+  --syn-type: #2c5f6b;
+  --syn-prop: #6e4f28;
+  --syn-operator: #585960;
+  --syn-heading: #1e222d;
 
   --font-sans: "Pretendard Variable", "Pretendard", "SUIT Variable", "Segoe UI Variable Text",
     "Malgun Gothic", system-ui, sans-serif;
@@ -60,7 +68,6 @@
 
 [data-theme="dark"] {
   color-scheme: dark;
-  /* Sister Library Dark (aligned with Uimori "고서관 (우이)") */
   --bg-page: #171920;
   --bg-sheet: #20232d;
   --bg-raised: #2a2f3c;
@@ -76,7 +83,6 @@
   --accent-hover: #f5e0be;
   --accent-ink: #181b24;
   --accent-text: #f0d7b0;
-  --accent-tint: #2e2c28;
   --ribbon: #9eb2f0;
   --ribbon-tint: #252c40;
   --gold-accent: #ecd3ad;
@@ -90,6 +96,16 @@
   --warning: #ffca16;
   --warning-tint: #302008;
   --ok: #1fd8a4;
+
+  --cm-selection: #35415e;
+  --syn-keyword: #9eb2f0;
+  --syn-string: #e8b08a;
+  --syn-comment: #8b8882;
+  --syn-number: #6fd8b3;
+  --syn-type: #8ad0d8;
+  --syn-prop: #ecd3ad;
+  --syn-operator: #b5b0a8;
+  --syn-heading: #f0d7b0;
 
   --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
 }

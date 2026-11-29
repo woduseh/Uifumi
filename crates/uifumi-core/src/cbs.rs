@@ -12,6 +12,37 @@ impl Span {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub fn new(text: &str) -> Self {
+        let mut line_starts = vec![0];
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    pub fn line_col(&self, text: &str, byte_offset: usize) -> (usize, usize) {
+        let mut clamped = byte_offset.min(text.len());
+        let line_idx = self
+            .line_starts
+            .partition_point(|&start| start <= clamped)
+            .saturating_sub(1);
+        let line_start = self.line_starts[line_idx];
+        while clamped > line_start && !text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        let col = text[line_start..clamped].chars().count() + 1;
+        (line_idx + 1, col)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacroSegment {
     pub span: Span,
@@ -56,6 +87,7 @@ pub enum CbsNode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
@@ -88,8 +120,38 @@ pub struct CbsTextAnalysis {
     pub usages: Vec<VarUsage>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CbsRefKind {
+    ChatVar,
+    TempVar,
+    GlobalVar,
+    Toggle,
+}
+
+impl CbsRefKind {
+    pub(crate) fn scope_str(self) -> &'static str {
+        match self {
+            CbsRefKind::ChatVar => "chat",
+            CbsRefKind::TempVar => "temp",
+            CbsRefKind::GlobalVar | CbsRefKind::Toggle => "global",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CbsVarSpan<'a> {
+    pub name: &'a str,
+    pub span: Span,
+    pub kind: CbsRefKind,
+    pub access: &'static str,
+}
+
 pub fn line_col(text: &str, byte_offset: usize) -> (usize, usize) {
-    let prefix = &text[..byte_offset.min(text.len())];
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &text[..clamped];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let last_nl = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let col = prefix[last_nl..].chars().count() + 1;
@@ -510,10 +572,10 @@ pub fn find_calc_dollar_vars(text: &str, span: Span) -> Vec<(String, Span)> {
     out
 }
 
-fn collect_when_header_usages(
-    text: &str,
+pub(crate) fn collect_when_header_refs<'a>(
+    text: &'a str,
     segments: &[MacroSegment],
-    usages: &mut Vec<VarUsage>,
+    out: &mut Vec<CbsVarSpan<'a>>,
 ) {
     if segments.len() < 2 {
         return;
@@ -522,37 +584,50 @@ fn collect_when_header_usages(
     let mut idx = 0usize;
     while idx < cond_segs.len() {
         let tok = cond_segs[idx].span.slice(text).trim();
-        if tok.eq_ignore_ascii_case("var") && idx + 1 < cond_segs.len() {
-            let name_seg = &cond_segs[idx + 1];
-            let name_sp = trimmed_subspan(text, name_seg.span);
-            let name = name_sp.slice(text);
-            if segment_is_plain_ident(name_seg) && !name.is_empty() {
-                let (line, column) = line_col(text, name_sp.start);
-                usages.push(VarUsage {
-                    name: name.to_string(),
-                    scope: "chat".into(),
-                    access: "read".into(),
-                    line,
-                    column,
-                });
+        let unary_kind = if tok.eq_ignore_ascii_case("var") {
+            Some(CbsRefKind::ChatVar)
+        } else if tok.eq_ignore_ascii_case("toggle") {
+            Some(CbsRefKind::Toggle)
+        } else {
+            None
+        };
+        if let Some(kind) = unary_kind {
+            if idx + 1 < cond_segs.len() {
+                let name_seg = &cond_segs[idx + 1];
+                let name_sp = trimmed_subspan(text, name_seg.span);
+                let name = name_sp.slice(text);
+                if segment_is_plain_ident(name_seg) && !name.is_empty() {
+                    out.push(CbsVarSpan {
+                        name,
+                        span: name_sp,
+                        kind,
+                        access: "read",
+                    });
+                }
+                idx += 2;
+                continue;
             }
-            idx += 2;
-            continue;
         }
         if idx + 2 < cond_segs.len() {
             let op = cond_segs[idx + 1].span.slice(text).trim();
-            if op.eq_ignore_ascii_case("vis") || op.eq_ignore_ascii_case("visnot") {
+            let binary_kind = if op.eq_ignore_ascii_case("vis") || op.eq_ignore_ascii_case("visnot")
+            {
+                Some(CbsRefKind::ChatVar)
+            } else if op.eq_ignore_ascii_case("tis") || op.eq_ignore_ascii_case("tisnot") {
+                Some(CbsRefKind::Toggle)
+            } else {
+                None
+            };
+            if let Some(kind) = binary_kind {
                 let lhs_seg = &cond_segs[idx];
                 let lhs_sp = trimmed_subspan(text, lhs_seg.span);
                 let name = lhs_sp.slice(text);
                 if segment_is_plain_ident(lhs_seg) && !name.is_empty() {
-                    let (line, column) = line_col(text, lhs_sp.start);
-                    usages.push(VarUsage {
-                        name: name.to_string(),
-                        scope: "chat".into(),
-                        access: "read".into(),
-                        line,
-                        column,
+                    out.push(CbsVarSpan {
+                        name,
+                        span: lhs_sp,
+                        kind,
+                        access: "read",
                     });
                 }
                 idx += 3;
@@ -563,13 +638,131 @@ fn collect_when_header_usages(
     }
 }
 
-fn analyze_nodes(text: &str, nodes: &[CbsNode], out: &mut CbsTextAnalysis) {
+pub(crate) fn collect_macro_var_refs<'a>(
+    text: &'a str,
+    segments: &[MacroSegment],
+    out: &mut Vec<CbsVarSpan<'a>>,
+) {
+    if segments.len() < 2 {
+        return;
+    }
+    let func = normalize_fn(segments[0].span.slice(text));
+    if func == "calc" {
+        for seg in &segments[1..] {
+            for sub in &seg.nodes {
+                if let CbsNode::Text { span: tsp } = sub {
+                    for (_, vsp) in find_calc_dollar_vars(text, *tsp) {
+                        out.push(CbsVarSpan {
+                            name: vsp.slice(text),
+                            span: vsp,
+                            kind: CbsRefKind::ChatVar,
+                            access: "read",
+                        });
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let meta = match func.as_str() {
+        "getvar" | "var" => Some((CbsRefKind::ChatVar, "read")),
+        "setvar" | "setdefaultvar" => Some((CbsRefKind::ChatVar, "write")),
+        "addvar" => Some((CbsRefKind::ChatVar, "update")),
+        "gettempvar" | "tempvar" => Some((CbsRefKind::TempVar, "read")),
+        "settempvar" => Some((CbsRefKind::TempVar, "write")),
+        "getglobalvar" => Some((CbsRefKind::GlobalVar, "read")),
+        _ => None,
+    };
+    if let Some((kind, access)) = meta {
+        let arg1 = &segments[1];
+        let arg_sp = trimmed_subspan(text, arg1.span);
+        let name = arg_sp.slice(text);
+        if segment_is_plain_ident(arg1) && !name.is_empty() {
+            out.push(CbsVarSpan {
+                name,
+                span: arg_sp,
+                kind,
+                access,
+            });
+        }
+    }
+}
+
+pub(crate) fn collect_cbs_var_spans<'a>(
+    text: &'a str,
+    nodes: &[CbsNode],
+    out: &mut Vec<CbsVarSpan<'a>>,
+) {
+    for node in nodes {
+        match node {
+            CbsNode::Text { .. }
+            | CbsNode::Comment { .. }
+            | CbsNode::StrayCloser { .. }
+            | CbsNode::StrayElse { .. } => {}
+            CbsNode::Block {
+                kind,
+                header_segments,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if matches!(kind.as_str(), "when" | "if") {
+                    collect_when_header_refs(text, header_segments, out);
+                }
+                for seg in header_segments {
+                    collect_cbs_var_spans(text, &seg.nodes, out);
+                }
+                collect_cbs_var_spans(text, then_body, out);
+                if let Some(eb) = else_body {
+                    collect_cbs_var_spans(text, eb, out);
+                }
+            }
+            CbsNode::Macro {
+                segments, closed, ..
+            } => {
+                if !closed {
+                    continue;
+                }
+                collect_macro_var_refs(text, segments, out);
+                for seg in segments {
+                    collect_cbs_var_spans(text, &seg.nodes, out);
+                }
+            }
+        }
+    }
+}
+
+fn push_var_usages(
+    text: &str,
+    line_index: &LineIndex,
+    refs: &[CbsVarSpan<'_>],
+    out: &mut Vec<VarUsage>,
+) {
+    for r in refs {
+        let (line, column) = line_index.line_col(text, r.span.start);
+        out.push(VarUsage {
+            name: r.name.to_string(),
+            scope: r.kind.scope_str().into(),
+            access: r.access.into(),
+            line,
+            column,
+        });
+    }
+}
+
+fn analyze_nodes(
+    text: &str,
+    line_index: &LineIndex,
+    nodes: &[CbsNode],
+    out: &mut CbsTextAnalysis,
+) {
+    let mut local_refs = Vec::new();
     for node in nodes {
         match node {
             CbsNode::Text { .. } => {}
             CbsNode::Comment { span, closed } => {
                 if !closed {
-                    let (line, column) = line_col(text, span.start);
+                    let (line, column) = line_index.line_col(text, span.start);
                     out.issues.push(CbsIssue {
                         code: "cbs.unclosed-call".into(),
                         severity: Severity::Error,
@@ -581,7 +774,7 @@ fn analyze_nodes(text: &str, nodes: &[CbsNode], out: &mut CbsTextAnalysis) {
                 }
             }
             CbsNode::StrayCloser { span, inner_span } => {
-                let (line, column) = line_col(text, span.start);
+                let (line, column) = line_index.line_col(text, span.start);
                 out.issues.push(CbsIssue {
                     code: "cbs.stray-closer".into(),
                     severity: Severity::Error,
@@ -592,7 +785,7 @@ fn analyze_nodes(text: &str, nodes: &[CbsNode], out: &mut CbsTextAnalysis) {
                 });
             }
             CbsNode::StrayElse { span } => {
-                let (line, column) = line_col(text, span.start);
+                let (line, column) = line_index.line_col(text, span.start);
                 out.issues.push(CbsIssue {
                     code: "cbs.else-outside-when".into(),
                     severity: Severity::Warning,
@@ -613,7 +806,7 @@ fn analyze_nodes(text: &str, nodes: &[CbsNode], out: &mut CbsTextAnalysis) {
                 ..
             } => {
                 if kind == "if" {
-                    let (line, column) = line_col(text, open_span.start);
+                    let (line, column) = line_index.line_col(text, open_span.start);
                     out.issues.push(CbsIssue {
                         code: "cbs.deprecated-function".into(),
                         severity: Severity::Warning,
@@ -624,17 +817,19 @@ fn analyze_nodes(text: &str, nodes: &[CbsNode], out: &mut CbsTextAnalysis) {
                     });
                 }
                 if matches!(kind.as_str(), "when" | "if") {
-                    collect_when_header_usages(text, header_segments, &mut out.usages);
+                    local_refs.clear();
+                    collect_when_header_refs(text, header_segments, &mut local_refs);
+                    push_var_usages(text, line_index, &local_refs, &mut out.usages);
                 }
                 for seg in header_segments {
-                    analyze_nodes(text, &seg.nodes, out);
+                    analyze_nodes(text, line_index, &seg.nodes, out);
                 }
-                analyze_nodes(text, then_body, out);
+                analyze_nodes(text, line_index, then_body, out);
                 if let Some(eb) = else_body {
-                    analyze_nodes(text, eb, out);
+                    analyze_nodes(text, line_index, eb, out);
                 }
                 if close_span.is_none() {
-                    let (line, column) = line_col(text, open_span.start);
+                    let (line, column) = line_index.line_col(text, open_span.start);
                     out.issues.push(CbsIssue {
                         code: "cbs.unclosed-block".into(),
                         severity: Severity::Error,
@@ -652,7 +847,7 @@ fn analyze_nodes(text: &str, nodes: &[CbsNode], out: &mut CbsTextAnalysis) {
                 ..
             } => {
                 if !closed {
-                    let (line, column) = line_col(text, span.start);
+                    let (line, column) = line_index.line_col(text, span.start);
                     out.issues.push(CbsIssue {
                         code: "cbs.unclosed-call".into(),
                         severity: Severity::Error,
@@ -663,54 +858,11 @@ fn analyze_nodes(text: &str, nodes: &[CbsNode], out: &mut CbsTextAnalysis) {
                     });
                     continue;
                 }
-                if segments.len() >= 2 {
-                    let func = normalize_fn(segments[0].span.slice(text));
-                    if func == "calc" {
-                        for seg in &segments[1..] {
-                            for sub in &seg.nodes {
-                                if let CbsNode::Text { span: tsp } = sub {
-                                    for (vname, vsp) in find_calc_dollar_vars(text, *tsp) {
-                                        let (line, column) = line_col(text, vsp.start);
-                                        out.usages.push(VarUsage {
-                                            name: vname,
-                                            scope: "chat".into(),
-                                            access: "read".into(),
-                                            line,
-                                            column,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let meta = match func.as_str() {
-                            "getvar" | "var" => Some(("chat", "read")),
-                            "setvar" | "setdefaultvar" => Some(("chat", "write")),
-                            "addvar" => Some(("chat", "update")),
-                            "gettempvar" | "tempvar" => Some(("temp", "read")),
-                            "settempvar" => Some(("temp", "write")),
-                            "getglobalvar" => Some(("global", "read")),
-                            _ => None,
-                        };
-                        if let Some((scope, access)) = meta {
-                            let arg1 = &segments[1];
-                            let arg_sp = trimmed_subspan(text, arg1.span);
-                            let name = arg_sp.slice(text);
-                            if segment_is_plain_ident(arg1) && !name.is_empty() {
-                                let (line, column) = line_col(text, arg_sp.start);
-                                out.usages.push(VarUsage {
-                                    name: name.to_string(),
-                                    scope: scope.into(),
-                                    access: access.into(),
-                                    line,
-                                    column,
-                                });
-                            }
-                        }
-                    }
-                }
+                local_refs.clear();
+                collect_macro_var_refs(text, segments, &mut local_refs);
+                push_var_usages(text, line_index, &local_refs, &mut out.usages);
                 for seg in segments {
-                    analyze_nodes(text, &seg.nodes, out);
+                    analyze_nodes(text, line_index, &seg.nodes, out);
                 }
             }
         }
@@ -719,8 +871,9 @@ fn analyze_nodes(text: &str, nodes: &[CbsNode], out: &mut CbsTextAnalysis) {
 
 pub fn analyze_cbs(text: &str) -> CbsTextAnalysis {
     let nodes = parse_cbs_cst(text);
+    let line_index = LineIndex::new(text);
     let mut out = CbsTextAnalysis::default();
-    analyze_nodes(text, &nodes, &mut out);
+    analyze_nodes(text, &line_index, &nodes, &mut out);
     out
 }
 
@@ -749,5 +902,41 @@ mod tests {
             .usages
             .iter()
             .any(|u| u.name == "mp" && u.access == "read"));
+    }
+
+    #[test]
+    fn line_index_matches_linear_line_col_on_multibyte_text() {
+        let text = "첫줄\n둘째 줄 {{getvar::hp}}\n셋째\n";
+        let idx = LineIndex::new(text);
+        for (offset, _) in text.char_indices() {
+            assert_eq!(idx.line_col(text, offset), line_col(text, offset));
+        }
+        assert_eq!(idx.line_col(text, text.len()), line_col(text, text.len()));
+    }
+
+    #[test]
+    fn collects_toggle_and_stray_error_diagnostics() {
+        let src = "{{:else}}\n{{/when}}\n{{#when::hud::tis::1}}{{#when::toggle::bgm}}ok{{/when}}{{/when}}\n{{unclosed";
+        let res = analyze_cbs(src);
+        assert!(res
+            .issues
+            .iter()
+            .any(|i| i.code == "cbs.else-outside-when" && i.line == 1));
+        assert!(res
+            .issues
+            .iter()
+            .any(|i| i.code == "cbs.stray-closer" && i.line == 2));
+        assert!(res
+            .issues
+            .iter()
+            .any(|i| i.code == "cbs.unclosed-call" && i.line == 4));
+        assert!(res
+            .usages
+            .iter()
+            .any(|u| u.name == "hud" && u.scope == "global"));
+        assert!(res
+            .usages
+            .iter()
+            .any(|u| u.name == "bgm" && u.scope == "global"));
     }
 }

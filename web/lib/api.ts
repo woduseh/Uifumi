@@ -1,7 +1,6 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import type {
   ArtifactKind,
-  AssetEntry,
   AssetImportReport,
   AssetRenameReport,
   AssetWizardAnalysis,
@@ -11,12 +10,17 @@ import type {
   PackReport,
   RegexItem,
   RoundtripReport,
+  SimulateRequest,
   SimulateResult,
   UimoriLibraryItem,
   UimoriLinkState,
+  UimoriPullRequest,
   UimoriPullResult,
+  UimoriPushRequest,
   UimoriPushResult,
+  UploadedAssetBytes,
   VarRenameReport,
+  WebpOptimizeReport,
   WorkspaceDocument,
 } from './types';
 
@@ -43,11 +47,26 @@ async function callBackend<T>(command: string, args: Record<string, unknown>): P
     },
     body: JSON.stringify(args),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(typeof data?.error === 'string' ? data.error : `요청 실패 (${res.status})`);
+  const text = await res.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
   }
-  return data as T;
+  if (!res.ok) {
+    const errMsg =
+      parsed && typeof parsed === 'object' && 'error' in parsed && typeof parsed.error === 'string'
+        ? parsed.error
+        : text.trim() || `요청 실패 (${res.status})`;
+    throw new Error(errMsg);
+  }
+  if (parsed === null && text.trim() !== 'null') {
+    throw new Error(`응답 JSON 파싱 실패 (${res.status})`);
+  }
+  return parsed as T;
 }
 
 export function unpackArchive(sourcePath: string, targetDir: string) {
@@ -83,10 +102,7 @@ export function packWorkspace(workspaceDir: string, outputPath: string) {
   return callBackend<PackReport>('pack_workspace', { workspaceDir, outputPath });
 }
 
-export function pushToUimori(
-  workspaceDir: string,
-  request: { base_url: string; access_token?: string; create_chat?: boolean },
-) {
+export function pushToUimori(workspaceDir: string, request: UimoriPushRequest) {
   return callBackend<UimoriPushResult>('push_to_uimori', { workspaceDir, request });
 }
 
@@ -97,15 +113,7 @@ export function listUimoriLibrary(baseUrl: string, accessToken?: string) {
   });
 }
 
-export function pullFromUimori(
-  request: {
-    base_url: string;
-    access_token?: string;
-    resource_kind: 'content' | 'prompt-preset';
-    target_id: string;
-  },
-  targetDir: string,
-) {
+export function pullFromUimori(request: UimoriPullRequest, targetDir: string) {
   return callBackend<UimoriPullResult>('pull_from_uimori', { request, targetDir });
 }
 
@@ -150,16 +158,8 @@ export function diagnoseWorkspace(workspaceDir: string, document?: WorkspaceDocu
 
 export function simulateWorkspace(
   workspaceDir: string,
-  request: {
-    message: string;
-    mode: string;
-    user_name?: string;
-    variables?: Record<string, string>;
-    toggles?: Record<string, string>;
-    input_text?: string;
-    run_lua?: boolean;
-    lua_event?: string;
-  },
+  request: Pick<SimulateRequest, 'message' | 'mode'> &
+    Partial<Omit<SimulateRequest, 'message' | 'mode'>>,
   document?: WorkspaceDocument,
 ) {
   return callBackend<SimulateResult>('simulate_workspace', {
@@ -169,19 +169,11 @@ export function simulateWorkspace(
   });
 }
 
-export function listAssets(workspaceDir: string) {
-  return callBackend<AssetEntry[]>('manage_assets', { workspaceDir, action: 'list' });
-}
-
 export function optimizeAssetsWebp(workspaceDir: string) {
-  return callBackend<{
-    scanned: number;
-    converted: number;
-    saved_bytes: number;
-    details: string[];
-    updated_files?: string[];
-    document?: WorkspaceDocument;
-  }>('manage_assets', { workspaceDir, action: 'optimize_webp' });
+  return callBackend<WebpOptimizeReport>('manage_assets', {
+    workspaceDir,
+    action: 'optimize_webp',
+  });
 }
 
 export function analyzeAssetWizard(workspaceDir: string) {
@@ -221,7 +213,7 @@ export function importAssetFiles(
 
 export function importAssetBytes(
   workspaceDir: string,
-  items: Array<{ filename: string; data_base64: string }>,
+  items: UploadedAssetBytes[],
   convertWebp: boolean,
   subdir = 'other',
 ) {

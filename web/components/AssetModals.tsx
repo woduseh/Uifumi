@@ -1,0 +1,158 @@
+import { useEffect, useState } from 'react';
+import { searchDanbooru } from '../lib/api';
+import type { AssetEntry, AssetWizardAnalysis, DanbooruTagHit } from '../lib/types';
+import { Modal } from './Modal';
+
+interface AssetRenameModalProps {
+  asset: AssetEntry;
+  busy: boolean;
+  onConfirm: (newName: string) => Promise<void>;
+  onClose: () => void;
+}
+
+export function AssetRenameModal({ asset, busy, onConfirm, onClose }: AssetRenameModalProps) {
+  const [draft, setDraft] = useState(asset.name);
+  const [tagHints, setTagHints] = useState<DanbooruTagHit[]>([]);
+
+  useEffect(() => {
+    const lastSeg =
+      draft
+        .split(/[_\-\s]+/)
+        .pop()
+        ?.trim() ?? '';
+    if (lastSeg.length < 2) {
+      setTagHints([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void searchDanbooru(lastSeg, 6)
+        .then((hits) => {
+          if (!cancelled) setTagHints(hits);
+        })
+        .catch(() => {});
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [draft]);
+
+  const appendTagToRename = (tag: string) => {
+    setDraft((prev) => prev.replace(/[^_\-\s]*$/, tag) || tag);
+  };
+
+  return (
+    <Modal
+      title="에셋 이름 변경"
+      onClose={onClose}
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (draft.trim()) void onConfirm(draft.trim());
+      }}
+      footer={
+        <>
+          <button type="button" className="btn-ghost" onClick={onClose}>
+            취소
+          </button>
+          <button type="submit" className="btn-primary" disabled={busy || !draft.trim()}>
+            이름 변경
+          </button>
+        </>
+      }
+    >
+      <div className="field-row">
+        <label htmlFor="asset-rename-input">새 이름 (확장자 .{asset.ext} 유지)</label>
+        <input
+          id="asset-rename-input"
+          className="text-input mono"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+      </div>
+      {tagHints.length > 0 && (
+        <div className="field-row">
+          <label>Danbooru 태그 추천 (클릭해 적용)</label>
+          <div className="danbooru-chips">
+            {tagHints.map((h) => (
+              <button
+                key={`${h.id}-${h.name}`}
+                type="button"
+                className="var-jump-btn"
+                onClick={() => appendTagToRename(h.name)}
+              >
+                {h.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+interface AssetWizardModalProps {
+  wizard: AssetWizardAnalysis;
+  target: 'global_note' | 'lorebook';
+  busy: boolean;
+  onChangeTarget: (target: 'global_note' | 'lorebook') => void;
+  onApply: () => void;
+  onClose: () => void;
+}
+
+export function AssetWizardModal({
+  wizard,
+  target,
+  busy,
+  onChangeTarget,
+  onApply,
+  onClose,
+}: AssetWizardModalProps) {
+  return (
+    <Modal
+      title="에셋 출력식 마법사"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="btn-ghost" onClick={onClose}>
+            닫기
+          </button>
+          {wizard.matched_files.length > 0 && (
+            <button type="button" className="btn-primary" disabled={busy} onClick={onApply}>
+              규칙 반영
+            </button>
+          )}
+        </>
+      }
+    >
+      {wizard.matched_files.length === 0 ? (
+        <p>assets/other/ 경로에 분석 가능한 이미지 파일이 없습니다.</p>
+      ) : (
+        <>
+          <p style={{ margin: 0, color: 'var(--ink-muted)' }}>
+            구분자 <strong>{wizard.delimiter || '(없음)'}</strong> 기준으로{' '}
+            {wizard.matched_files.length}개 에셋을 {wizard.segment_count}개 차원으로 분류했습니다.
+          </p>
+          <div className="field-row">
+            <label htmlFor="wiz-target">삽입 대상</label>
+            <select
+              id="wiz-target"
+              className="select-input"
+              value={target}
+              onChange={(e) => onChangeTarget(e.target.value as 'global_note' | 'lorebook')}
+            >
+              <option value="global_note">글로벌 노트 (global-note.md)</option>
+              <option value="lorebook">전용 상시 로어북 (에셋 출력 규칙)</option>
+            </select>
+          </div>
+          <div className="field-row">
+            <label>생성될 출력 규칙 블록</label>
+            <pre className="regex-output" style={{ maxHeight: 260, overflow: 'auto' }}>
+              {wizard.generated_block}
+            </pre>
+          </div>
+        </>
+      )}
+    </Modal>
+  );
+}

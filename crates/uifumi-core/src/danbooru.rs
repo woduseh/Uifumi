@@ -4,25 +4,48 @@ use std::{collections::HashMap, sync::OnceLock};
 const DANBOORU_CSV: &str = include_str!("../data/danbooru_tags.csv");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DanbooruTag {
+    #[cfg_attr(test, ts(type = "number"))]
     pub id: u64,
     pub name: String,
     pub category: String,
+    #[cfg_attr(test, ts(type = "number"))]
     pub count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct TagValidation {
     pub tag: String,
     pub status: String,
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub count: Option<u64>,
     pub category: Option<String>,
     pub suggestions: Vec<String>,
 }
 
+struct TagEntry {
+    id: u64,
+    name: &'static str,
+    category: &'static str,
+    count: u64,
+}
+
+impl TagEntry {
+    fn to_dto(&self) -> DanbooruTag {
+        DanbooruTag {
+            id: self.id,
+            name: self.name.to_string(),
+            category: self.category.to_string(),
+            count: self.count,
+        }
+    }
+}
+
 struct TagIndex {
-    list: Vec<DanbooruTag>,
-    by_name: HashMap<String, usize>,
+    list: Vec<TagEntry>,
+    by_name: HashMap<&'static str, usize>,
 }
 
 fn category_name(id: u8) -> &'static str {
@@ -41,34 +64,37 @@ fn index() -> &'static TagIndex {
     static INDEX: OnceLock<TagIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
         let mut list = Vec::with_capacity(6600);
-        let mut by_name = HashMap::with_capacity(6600);
         for (i, line) in DANBOORU_CSV.lines().enumerate() {
             if i == 0 || line.trim().is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split(',').collect();
-            if parts.len() < 4 {
-                continue;
-            }
-            let Ok(id) = parts[0].trim().parse::<u64>() else {
+            let mut parts = line.split(',');
+            let (Some(p0), Some(p1), Some(p2), Some(p3)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
                 continue;
             };
-            let name = parts[1].trim().to_string();
-            let cat_id = parts[2].trim().parse::<u8>().unwrap_or(0);
-            let count = parts[3].trim().parse::<u64>().unwrap_or(0);
-            let idx = list.len();
-            by_name.insert(name.to_ascii_lowercase(), idx);
-            list.push(DanbooruTag {
+            let Ok(id) = p0.trim().parse::<u64>() else {
+                continue;
+            };
+            let name = p1.trim();
+            debug_assert!(
+                !name.bytes().any(|b| b.is_ascii_uppercase()),
+                "danbooru_tags.csv tag must be lowercase: {name}"
+            );
+            let cat_id = p2.trim().parse::<u8>().unwrap_or(0);
+            let count = p3.trim().parse::<u64>().unwrap_or(0);
+            list.push(TagEntry {
                 id,
                 name,
-                category: category_name(cat_id).to_string(),
+                category: category_name(cat_id),
                 count,
             });
         }
         list.sort_by_key(|a| std::cmp::Reverse(a.count));
-        by_name.clear();
+        let mut by_name = HashMap::with_capacity(list.len());
         for (idx, tag) in list.iter().enumerate() {
-            by_name.insert(tag.name.to_ascii_lowercase(), idx);
+            by_name.insert(tag.name, idx);
         }
         TagIndex { list, by_name }
     })
@@ -79,8 +105,8 @@ pub fn search_tags(query: &str, category: Option<&str>, limit: usize) -> Vec<Dan
     let cap = limit.clamp(1, 100);
     let idx = index();
 
-    let mut prefix_hits = Vec::new();
-    let mut contains_hits = Vec::new();
+    let mut prefix_hits: Vec<&TagEntry> = Vec::with_capacity(cap);
+    let mut contains_hits: Vec<&TagEntry> = Vec::new();
 
     for tag in &idx.list {
         if let Some(cat) = category {
@@ -88,20 +114,22 @@ pub fn search_tags(query: &str, category: Option<&str>, limit: usize) -> Vec<Dan
                 continue;
             }
         }
-        let lower = tag.name.to_ascii_lowercase();
-        if q.is_empty() || lower.starts_with(&q) {
-            prefix_hits.push(tag.clone());
-        } else if lower.contains(&q) {
-            contains_hits.push(tag.clone());
-        }
-        if prefix_hits.len() >= cap {
-            break;
+        if q.is_empty() || tag.name.starts_with(&q) {
+            prefix_hits.push(tag);
+            if prefix_hits.len() >= cap {
+                break;
+            }
+        } else if contains_hits.len() < cap && tag.name.contains(&q) {
+            contains_hits.push(tag);
         }
     }
 
-    prefix_hits.extend(contains_hits.into_iter().take(cap.saturating_sub(prefix_hits.len())));
-    prefix_hits.truncate(cap);
+    let rem = cap.saturating_sub(prefix_hits.len());
     prefix_hits
+        .into_iter()
+        .chain(contains_hits.into_iter().take(rem))
+        .map(TagEntry::to_dto)
+        .collect()
 }
 
 pub fn validate_tags(tags: &[String]) -> Vec<TagValidation> {
@@ -109,13 +137,13 @@ pub fn validate_tags(tags: &[String]) -> Vec<TagValidation> {
     tags.iter()
         .map(|raw| {
             let norm = raw.trim().to_ascii_lowercase().replace(' ', "_");
-            if let Some(&pos) = idx.by_name.get(&norm) {
+            if let Some(&pos) = idx.by_name.get(norm.as_str()) {
                 let found = &idx.list[pos];
                 TagValidation {
                     tag: raw.clone(),
                     status: "valid".into(),
                     count: Some(found.count),
-                    category: Some(found.category.clone()),
+                    category: Some(found.category.to_string()),
                     suggestions: Vec::new(),
                 }
             } else {

@@ -13,6 +13,7 @@ import type {
   ArtifactKind,
   DiagnosisReport,
   RecentWorkspace,
+  SaveState,
   WorkspaceDocument,
 } from '../lib/types';
 
@@ -35,6 +36,50 @@ function writeRecent(list: RecentWorkspace[]) {
   }
 }
 
+function joinOutputPath(workspaceDir: string, filename: string): string {
+  const sep = workspaceDir.includes('/') && !workspaceDir.includes('\\') ? '/' : '\\';
+  const trimmed = workspaceDir.replace(/[\\/]+$/, '');
+  return `${trimmed}${sep}${filename}`;
+}
+
+function patchResolvedPaths(
+  curr: WorkspaceDocument,
+  resolved: WorkspaceDocument,
+): WorkspaceDocument {
+  if (curr.workspace_dir !== resolved.workspace_dir) return curr;
+  const patchPaths = <T extends { id?: string; file_path: string }>(curArr: T[], resArr: T[]) => {
+    const byId = new Map<string, string>();
+    for (const item of resArr) {
+      if (item.id && item.file_path) byId.set(item.id, item.file_path);
+    }
+    let changed = false;
+    const next = curArr.map((item) => {
+      const resolvedPath = item.id ? byId.get(item.id) : undefined;
+      if (resolvedPath && item.file_path !== resolvedPath) {
+        changed = true;
+        return { ...item, file_path: resolvedPath };
+      }
+      return item;
+    });
+    return changed ? next : curArr;
+  };
+  const greetings = patchPaths(curr.greetings, resolved.greetings);
+  const lorebook = patchPaths(curr.lorebook, resolved.lorebook);
+  const lua_triggers = patchPaths(curr.lua_triggers, resolved.lua_triggers);
+  const regex_scripts = patchPaths(curr.regex_scripts, resolved.regex_scripts);
+  const prompts = patchPaths(curr.prompts, resolved.prompts);
+  if (
+    greetings === curr.greetings &&
+    lorebook === curr.lorebook &&
+    lua_triggers === curr.lua_triggers &&
+    regex_scripts === curr.regex_scripts &&
+    prompts === curr.prompts
+  ) {
+    return curr;
+  }
+  return { ...curr, greetings, lorebook, lua_triggers, regex_scripts, prompts };
+}
+
 interface UseWorkspaceSessionOptions {
   showToast: (text: string) => void;
   showNotice: (text: string, isError?: boolean) => void;
@@ -54,7 +99,7 @@ export function useWorkspaceSession({
 }: UseWorkspaceSessionOptions) {
   const [doc, setDoc] = useState<WorkspaceDocument | null>(null);
   const [diagnosis, setDiagnosis] = useState<DiagnosisReport | null>(null);
-  const [saveState, setSaveState] = useState<'saved' | 'saving' | 'dirty'>('saved');
+  const [saveState, setSaveState] = useState<SaveState>('saved');
   const [busy, setBusy] = useState(false);
   const [recent, setRecent] = useState<RecentWorkspace[]>(readRecent);
   const [packPath, setPackPath] = useState('');
@@ -62,23 +107,141 @@ export function useWorkspaceSession({
   const saveTimerRef = useRef<number | null>(null);
   const docRef = useRef<WorkspaceDocument | null>(null);
   const baseDocRef = useRef<WorkspaceDocument | null>(null);
+  const docRevRef = useRef(0);
+  const savedRevRef = useRef(0);
+  const sessionGenRef = useRef(0);
+  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
+
   const onWorkspaceOpenedRef = useRef(onWorkspaceOpened);
   const onWorkspaceClosedRef = useRef(onWorkspaceClosed);
   const onAfterSaveRef = useRef(onAfterSave);
 
-  docRef.current = doc;
   onWorkspaceOpenedRef.current = onWorkspaceOpened;
   onWorkspaceClosedRef.current = onWorkspaceClosed;
   onAfterSaveRef.current = onAfterSave;
 
-  const refreshDiagnosis = useCallback(async (dir: string, inMemoryDoc?: WorkspaceDocument) => {
-    try {
-      const report = await diagnoseWorkspace(dir, inMemoryDoc);
-      setDiagnosis(report);
-    } catch {
-      // ignore background diagnosis errors
-    }
+  useEffect(() => {
+    return () => {
+      sessionGenRef.current += 1;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
   }, []);
+
+  const refreshDiagnosis = useCallback(
+    async (dir: string, inMemoryDoc?: WorkspaceDocument, expectedGen?: number) => {
+      const gen = expectedGen ?? sessionGenRef.current;
+      try {
+        const report = await diagnoseWorkspace(dir, inMemoryDoc);
+        if (sessionGenRef.current !== gen) return;
+        setDiagnosis(report);
+      } catch {
+        // ignore background diagnosis errors
+      }
+    },
+    [],
+  );
+
+  const flushSave = useCallback(
+    (force = false): Promise<boolean> => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      const queuedGen = sessionGenRef.current;
+      const queuedDir = docRef.current?.workspace_dir;
+      if (!queuedDir) return Promise.resolve(false);
+
+      const run = async (): Promise<boolean> => {
+        if (sessionGenRef.current !== queuedGen) return false;
+        const toSave = docRef.current;
+        if (!toSave || toSave.workspace_dir !== queuedDir) return false;
+        const targetRev = docRevRef.current;
+        if (!force && targetRev === savedRevRef.current) return true;
+
+        setSaveState('saving');
+        try {
+          const res = await saveWorkspace(toSave.workspace_dir, toSave);
+          if (
+            sessionGenRef.current !== queuedGen ||
+            docRef.current?.workspace_dir !== toSave.workspace_dir
+          ) {
+            return false;
+          }
+
+          const savedDoc = res.document ?? toSave;
+          baseDocRef.current = savedDoc;
+          savedRevRef.current = targetRev;
+
+          if (res.document) {
+            const resolved = res.document;
+            const latest = docRef.current;
+            if (latest) {
+              const patched = patchResolvedPaths(latest, resolved);
+              if (patched !== latest) {
+                docRef.current = patched;
+                setDoc(patched);
+              }
+            }
+          }
+
+          if (docRevRef.current === targetRev) {
+            setSaveState('saved');
+            void refreshDiagnosis(toSave.workspace_dir, docRef.current ?? savedDoc, queuedGen);
+            onAfterSaveRef.current?.(toSave.workspace_dir);
+            return true;
+          }
+
+          setSaveState('dirty');
+          if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = window.setTimeout(() => {
+            saveTimerRef.current = null;
+            void flushSave(false);
+          }, 250);
+          return true;
+        } catch (err) {
+          if (sessionGenRef.current === queuedGen) {
+            setSaveState('dirty');
+            showNotice(err instanceof Error ? err.message : String(err), true);
+          }
+          return false;
+        }
+      };
+
+      const nextPromise = saveChainRef.current.then(run, run);
+      saveChainRef.current = nextPromise;
+      return nextPromise;
+    },
+    [refreshDiagnosis, showNotice],
+  );
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (docRef.current && docRevRef.current !== savedRevRef.current) {
+        void flushSave(false);
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === 'hidden' &&
+        docRef.current &&
+        docRevRef.current !== savedRevRef.current
+      ) {
+        void flushSave(false);
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [flushSave]);
 
   const pushRecent = useCallback((loaded: WorkspaceDocument) => {
     setRecent((prev) => {
@@ -106,51 +269,87 @@ export function useWorkspaceSession({
 
   const openWorkspaceDir = useCallback(
     async (dir: string) => {
+      if (docRef.current && docRevRef.current !== savedRevRef.current) {
+        await flushSave(false);
+      }
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const gen = sessionGenRef.current + 1;
+      sessionGenRef.current = gen;
       setBusy(true);
       clearError();
       try {
         const loaded = await loadWorkspace(dir);
+        if (sessionGenRef.current !== gen) return;
         baseDocRef.current = loaded;
+        docRef.current = loaded;
+        docRevRef.current += 1;
+        savedRevRef.current = docRevRef.current;
         setDoc(loaded);
         setSaveState('saved');
-        setPackPath(`${loaded.workspace_dir}\\${loaded.manifest.name || 'output'}.${loaded.kind}`);
+        setPackPath(
+          joinOutputPath(
+            loaded.workspace_dir,
+            `${loaded.manifest.name || 'output'}.${loaded.kind}`,
+          ),
+        );
         pushRecent(loaded);
         onWorkspaceOpenedRef.current?.(loaded);
-        void refreshDiagnosis(loaded.workspace_dir, loaded);
+        void refreshDiagnosis(loaded.workspace_dir, loaded, gen);
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : String(err), true);
+        if (sessionGenRef.current === gen) {
+          showNotice(err instanceof Error ? err.message : String(err), true);
+        }
       } finally {
-        setBusy(false);
+        if (sessionGenRef.current === gen) {
+          setBusy(false);
+        }
       }
     },
-    [clearError, pushRecent, refreshDiagnosis, showNotice],
+    [clearError, flushSave, pushRecent, refreshDiagnosis, showNotice],
   );
 
-  const closeWorkspace = useCallback(() => {
+  const closeWorkspace = useCallback(async () => {
+    if (docRef.current && docRevRef.current !== savedRevRef.current) {
+      await flushSave(false);
+    }
+    sessionGenRef.current += 1;
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    setDoc(null);
+    docRef.current = null;
     baseDocRef.current = null;
+    savedRevRef.current = docRevRef.current;
+    setDoc(null);
     setDiagnosis(null);
     setSaveState('saved');
     onWorkspaceClosedRef.current?.();
-  }, []);
+  }, [flushSave]);
 
   const applyBackendDocument = useCallback(
     (diskDoc: WorkspaceDocument, toastOnExternal = false) => {
+      const gen = sessionGenRef.current;
       const current = docRef.current;
       if (!current || current.workspace_dir !== diskDoc.workspace_dir) {
         baseDocRef.current = diskDoc;
+        docRef.current = diskDoc;
+        docRevRef.current += 1;
+        savedRevRef.current = docRevRef.current;
         setDoc(diskDoc);
-        void refreshDiagnosis(diskDoc.workspace_dir, diskDoc);
+        void refreshDiagnosis(diskDoc.workspace_dir, diskDoc, gen);
         return;
       }
       const res = mergeExternalWorkspace(baseDocRef.current, current, diskDoc);
       baseDocRef.current = diskDoc;
+      docRef.current = res.merged;
+      if (docRevRef.current !== savedRevRef.current && res.updatedLabels.length > 0) {
+        docRevRef.current += 1;
+      }
       setDoc(res.merged);
-      void refreshDiagnosis(diskDoc.workspace_dir, res.merged);
+      void refreshDiagnosis(diskDoc.workspace_dir, res.merged, gen);
       if (toastOnExternal && (res.updatedLabels.length > 0 || res.conflicts.length > 0)) {
         if (res.conflicts.length > 0) {
           showToast(
@@ -165,22 +364,35 @@ export function useWorkspaceSession({
   );
 
   const reloadWorkspaceFromDisk = useCallback(async () => {
+    const gen = sessionGenRef.current;
     const current = docRef.current;
     if (!current) return;
     const fresh = await loadWorkspace(current.workspace_dir);
+    if (sessionGenRef.current !== gen) return;
     applyBackendDocument(fresh, false);
   }, [applyBackendDocument]);
 
-  // 3-way external hot-merge: never clobber user typing, immediately adopt agent edits on other files
+  const syncBackendDocument = useCallback(
+    async (nextDoc?: WorkspaceDocument) => {
+      if (nextDoc) {
+        applyBackendDocument(nextDoc, false);
+      } else {
+        await reloadWorkspaceFromDisk();
+      }
+    },
+    [applyBackendDocument, reloadWorkspaceFromDisk],
+  );
+
   useEffect(() => {
     let active = true;
     let cleanup = () => {};
     subscribeExternalChanges((changedDir) => {
       if (!active || !docRef.current) return;
       if (docRef.current.workspace_dir !== changedDir) return;
+      const gen = sessionGenRef.current;
       void loadWorkspace(changedDir)
         .then((diskDoc) => {
-          if (!active || !docRef.current) return;
+          if (!active || sessionGenRef.current !== gen || !docRef.current) return;
           applyBackendDocument(diskDoc, true);
         })
         .catch(() => {});
@@ -193,82 +405,21 @@ export function useWorkspaceSession({
     };
   }, [applyBackendDocument]);
 
-  const flushSave = useCallback(
-    async (targetDoc?: WorkspaceDocument) => {
-      const toSave = targetDoc ?? docRef.current;
-      if (!toSave) return;
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      setSaveState('saving');
-      try {
-        const res = await saveWorkspace(toSave.workspace_dir, toSave);
-        const savedDoc = res.document ?? toSave;
-        baseDocRef.current = savedDoc;
-        if (res.document) {
-          const resolved = res.document;
-          setDoc((curr) => {
-            if (!curr || curr.workspace_dir !== resolved.workspace_dir) return curr;
-            const patchPaths = <T extends { id?: string; file_path: string }>(
-              curArr: T[],
-              resArr: T[],
-            ) => {
-              const byId = new Map<string, string>();
-              for (const item of resArr) {
-                if (item.id && item.file_path) byId.set(item.id, item.file_path);
-              }
-              let changed = false;
-              const next = curArr.map((item) => {
-                const resolvedPath = item.id ? byId.get(item.id) : undefined;
-                if (!item.file_path && resolvedPath) {
-                  changed = true;
-                  return { ...item, file_path: resolvedPath };
-                }
-                return item;
-              });
-              return changed ? next : curArr;
-            };
-            const greetings = patchPaths(curr.greetings, resolved.greetings);
-            const lorebook = patchPaths(curr.lorebook, resolved.lorebook);
-            const lua_triggers = patchPaths(curr.lua_triggers, resolved.lua_triggers);
-            const regex_scripts = patchPaths(curr.regex_scripts, resolved.regex_scripts);
-            const prompts = patchPaths(curr.prompts, resolved.prompts);
-            if (
-              greetings === curr.greetings &&
-              lorebook === curr.lorebook &&
-              lua_triggers === curr.lua_triggers &&
-              regex_scripts === curr.regex_scripts &&
-              prompts === curr.prompts
-            ) {
-              return curr;
-            }
-            return { ...curr, greetings, lorebook, lua_triggers, regex_scripts, prompts };
-          });
-        }
-        setSaveState('saved');
-        void refreshDiagnosis(toSave.workspace_dir, savedDoc);
-        onAfterSaveRef.current?.(toSave.workspace_dir);
-      } catch (err) {
-        setSaveState('dirty');
-        showNotice(err instanceof Error ? err.message : String(err), true);
-      }
-    },
-    [refreshDiagnosis, showNotice],
-  );
-
   const mutateDoc = useCallback(
     (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => {
-      setDoc((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        setSaveState('dirty');
-        if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = window.setTimeout(() => {
-          void flushSave(next);
-        }, 650);
-        return next;
-      });
+      const current = docRef.current;
+      if (!current) return;
+      const next = updater(current);
+      if (next === current) return;
+      docRef.current = next;
+      docRevRef.current += 1;
+      setDoc(next);
+      setSaveState('dirty');
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        void flushSave(false);
+      }, 650);
     },
     [flushSave],
   );
@@ -319,8 +470,9 @@ export function useWorkspaceSession({
     if (!current || !packPath.trim()) return false;
     setBusy(true);
     try {
-      if (saveState !== 'saved') {
-        await flushSave(current);
+      if (docRevRef.current !== savedRevRef.current) {
+        const saved = await flushSave(false);
+        if (!saved) return false;
       }
       const report = await packWorkspace(current.workspace_dir, packPath.trim());
       showToast(`제본을 마쳤습니다 (${(report.byte_size / 1024).toFixed(1)} KB).`);
@@ -331,7 +483,7 @@ export function useWorkspaceSession({
     } finally {
       setBusy(false);
     }
-  }, [flushSave, packPath, saveState, showNotice, showToast]);
+  }, [flushSave, packPath, showNotice, showToast]);
 
   return {
     doc,
@@ -348,6 +500,7 @@ export function useWorkspaceSession({
     closeWorkspace,
     applyBackendDocument,
     reloadWorkspaceFromDisk,
+    syncBackendDocument,
     removeRecent,
     mutateDoc,
     flushSave,

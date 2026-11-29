@@ -24,20 +24,18 @@ export function GreetingsStudio({
   const safeIdx = selectedIdx >= 0 && selectedIdx < doc.greetings.length ? selectedIdx : -1;
 
   const addGreeting = () => {
-    onChange((prev) => {
-      const nextIndex = prev.greetings.length + 1;
-      const greetings = [
-        ...prev.greetings,
-        {
-          id: `g_${crypto.randomUUID().slice(0, 8)}`,
-          file_path: '',
-          title: `대체 인사말 ${nextIndex}`,
-          content: '',
-        },
-      ];
-      onSelectIdx(greetings.length - 1);
-      return { ...prev, greetings };
-    });
+    const nextIdx = doc.greetings.length;
+    const item = {
+      id: `g_${crypto.randomUUID().slice(0, 8)}`,
+      file_path: '',
+      title: `대체 인사말 ${nextIdx + 1}`,
+      content: '',
+    };
+    onChange((prev) => ({
+      ...prev,
+      greetings: [...prev.greetings, item],
+    }));
+    onSelectIdx(nextIdx);
   };
 
   const moveGreeting = (idx: number, delta: -1 | 1) => {
@@ -49,18 +47,27 @@ export function GreetingsStudio({
       copy.splice(target, 0, item);
       return { ...prev, greetings: copy };
     });
-    onSelectIdx(target);
+    if (safeIdx === idx) onSelectIdx(target);
+    else if (safeIdx === target) onSelectIdx(idx);
   };
 
   const removeGreeting = (idx: number) => {
+    const nextLen = doc.greetings.length - 1;
     onChange((prev) => ({
       ...prev,
       greetings: prev.greetings.filter((_, i) => i !== idx),
     }));
-    onSelectIdx(-1);
+    if (safeIdx === idx) {
+      onSelectIdx(nextLen > 0 ? Math.min(idx, nextLen - 1) : -1);
+    } else if (safeIdx > idx) {
+      onSelectIdx(safeIdx - 1);
+    }
   };
 
   const activeAlt = safeIdx >= 0 ? doc.greetings[safeIdx] : null;
+  const editorKey = activeAlt
+    ? `${doc.workspace_dir}:greeting:${activeAlt.id || activeAlt.file_path}`
+    : `${doc.workspace_dir}:first-message`;
 
   return (
     <div className="master-detail">
@@ -86,7 +93,7 @@ export function GreetingsStudio({
 
           {doc.greetings.map((g, idx) => (
             <div
-              key={`${g.file_path}-${idx}`}
+              key={g.id || g.file_path || `greeting-${idx}`}
               className={`list-item${safeIdx === idx ? ' selected' : ''}`}
               onClick={() => onSelectIdx(idx)}
             >
@@ -142,14 +149,17 @@ export function GreetingsStudio({
         </div>
 
         <CodeEditor
-          docKey={`${doc.workspace_dir}:greeting:${safeIdx}`}
+          docKey={editorKey}
           value={activeAlt ? activeAlt.content : doc.first_message}
           onChange={(val) => {
             if (activeAlt) {
+              const targetId = activeAlt.id;
               onChange((prev) => ({
                 ...prev,
                 greetings: prev.greetings.map((item, i) =>
-                  i === safeIdx ? { ...item, content: val } : item,
+                  (targetId ? item.id === targetId : i === safeIdx)
+                    ? { ...item, content: val }
+                    : item,
                 ),
               }));
             } else {

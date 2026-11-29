@@ -1,18 +1,96 @@
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::{Component, Path},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use uifumi_core::session::StudioSession;
 
-fn is_allowed_loopback_origin(origin: &str) -> bool {
-    let trimmed = origin.trim();
-    for prefix in ["http://127.0.0.1", "http://localhost"] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') {
-                return true;
-            }
+const MAX_CONCURRENT_REQUESTS: usize = 8;
+const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const ASSET_UPLOAD_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+struct ConcurrencyLimiter {
+    active: Mutex<usize>,
+    ready: Condvar,
+    limit: usize,
+}
+
+impl ConcurrencyLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            ready: Condvar::new(),
+            limit,
         }
     }
-    false
+
+    fn acquire(self: &Arc<Self>) -> ConcurrencyPermit {
+        let mut count = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= self.limit {
+            count = self.ready.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+        *count += 1;
+        ConcurrencyPermit {
+            limiter: Arc::clone(self),
+        }
+    }
+}
+
+struct ConcurrencyPermit {
+    limiter: Arc<ConcurrencyLimiter>,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        let mut count = self
+            .limiter
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.limiter.ready.notify_one();
+    }
+}
+
+fn is_valid_port(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u16>().is_ok()
+}
+
+fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+
+    if let Some(after_v6) = rest.strip_prefix("[::1]") {
+        return after_v6.is_empty()
+            || after_v6.strip_prefix(':').is_some_and(is_valid_port);
+    }
+
+    let (host, port) = match rest.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    if !matches!(host, "localhost" | "127.0.0.1") {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => is_valid_port(p),
+    }
 }
 
 fn request_header<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
@@ -51,9 +129,10 @@ fn json_response(
     origin: Option<&str>,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(&value).unwrap_or_default();
-    let resp = Response::from_data(body)
-        .with_status_code(StatusCode(status))
-        .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap());
+    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp = resp.with_header(h);
+    }
     attach_cors(resp, origin)
 }
 
@@ -69,6 +148,16 @@ fn content_type_for_ext(path: &str) -> &'static str {
         "image/gif"
     } else if lower.ends_with(".svg") {
         "image/svg+xml"
+    } else if lower.ends_with(".avif") {
+        "image/avif"
+    } else if lower.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
     } else {
         "application/octet-stream"
     }
@@ -110,6 +199,35 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn is_safe_rel_asset_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') {
+        return false;
+    }
+    let normalized = rel.replace('\\', "/");
+    let mut has_normal = false;
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
+fn read_limited_body<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, u16> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|_| 400u16)?;
+    if buf.len() > max_bytes {
+        return Err(413u16);
+    }
+    Ok(buf)
+}
+
 fn build_cli_app_info() -> Value {
     let cli_path = std::env::current_exe()
         .ok()
@@ -125,132 +243,239 @@ fn build_cli_app_info() -> Value {
     })
 }
 
+fn handle_request(mut req: Request, session: &StudioSession) {
+    let origin = match validate_origin(&req) {
+        Ok(o) => o,
+        Err(()) => {
+            let _ = req.respond(json_response(
+                403,
+                json!({ "error": "허용되지 않은 Origin입니다." }),
+                None,
+            ));
+            return;
+        }
+    };
+    let origin_ref = origin.as_deref();
+    let url = req.url().to_string();
+    let path_only = url.split('?').next().unwrap_or("");
+
+    if req.method() == &Method::Options {
+        let mut resp = Response::empty(204);
+        if let Ok(h) = Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS") {
+            resp = resp.with_header(h);
+        }
+        if let Ok(h) =
+            Header::from_bytes("Access-Control-Allow-Headers", "Content-Type, X-Uifumi-Client")
+        {
+            resp = resp.with_header(h);
+        }
+        let _ = req.respond(attach_cors(resp, origin_ref));
+        return;
+    }
+
+    if path_only == "/api/health" {
+        if req.method() != &Method::Get {
+            let _ = req.respond(json_response(
+                405,
+                json!({ "error": "GET 메서드만 허용됩니다." }),
+                origin_ref,
+            ));
+            return;
+        }
+        let _ = req.respond(json_response(200, json!({ "status": "ok" }), origin_ref));
+        return;
+    }
+
+    if path_only == "/api/asset" {
+        if req.method() != &Method::Get {
+            let _ = req.respond(json_response(
+                405,
+                json!({ "error": "GET 메서드만 허용됩니다." }),
+                origin_ref,
+            ));
+            return;
+        }
+        let ws = parse_query_param(&url, "workspace").unwrap_or_default();
+        let rel = parse_query_param(&url, "path").unwrap_or_default();
+        if ws.is_empty() || !is_safe_rel_asset_path(&rel) {
+            let _ = req.respond(attach_cors(Response::empty(400), origin_ref));
+            return;
+        }
+        let ws_path = Path::new(&ws);
+        let full = ws_path.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !session.is_path_within_opened_root(ws_path, &full) {
+            let _ = req.respond(json_response(
+                403,
+                json!({ "error": "열려 있는 작업 폴더 밖의 에셋에는 접근할 수 없습니다." }),
+                origin_ref,
+            ));
+            return;
+        }
+        match fs::read(&full) {
+            Ok(bytes) => {
+                let mut resp = Response::from_data(bytes);
+                if let Ok(h) = Header::from_bytes("Content-Type", content_type_for_ext(&rel)) {
+                    resp = resp.with_header(h);
+                }
+                let _ = req.respond(attach_cors(resp, origin_ref));
+            }
+            Err(_) => {
+                let _ = req.respond(attach_cors(Response::empty(404), origin_ref));
+            }
+        }
+        return;
+    }
+
+    if let Some(cmd_name) = path_only.strip_prefix("/api/invoke/") {
+        if req.method() != &Method::Post {
+            let _ = req.respond(json_response(
+                405,
+                json!({ "error": "POST 메서드만 허용됩니다." }),
+                origin_ref,
+            ));
+            return;
+        }
+        let client_hdr = request_header(&req, "X-Uifumi-Client");
+        if client_hdr != Some("studio") {
+            let _ = req.respond(json_response(
+                403,
+                json!({ "error": "X-Uifumi-Client 헤더가 필요합니다." }),
+                origin_ref,
+            ));
+            return;
+        }
+
+        let max_bytes = if cmd_name == "manage_assets" {
+            ASSET_UPLOAD_MAX_BODY_BYTES
+        } else {
+            DEFAULT_MAX_BODY_BYTES
+        };
+        let raw_body = match read_limited_body(req.as_reader(), max_bytes) {
+            Ok(bytes) => bytes,
+            Err(413) => {
+                let _ = req.respond(json_response(
+                    413,
+                    json!({ "error": "요청 본문이 허용 크기를 초과했습니다." }),
+                    origin_ref,
+                ));
+                return;
+            }
+            Err(_) => {
+                let _ = req.respond(json_response(
+                    400,
+                    json!({ "error": "요청 본문을 읽을 수 없습니다." }),
+                    origin_ref,
+                ));
+                return;
+            }
+        };
+
+        let payload: Value = if raw_body.iter().all(|b| b.is_ascii_whitespace()) {
+            json!({})
+        } else {
+            match serde_json::from_slice(&raw_body) {
+                Ok(val) => val,
+                Err(err) => {
+                    let _ = req.respond(json_response(
+                        400,
+                        json!({ "error": format!("잘못된 JSON 요청입니다: {err}") }),
+                        origin_ref,
+                    ));
+                    return;
+                }
+            }
+        };
+
+        let result = if cmd_name == "get_app_info" {
+            Ok(build_cli_app_info())
+        } else {
+            session
+                .dispatch_with_meta(cmd_name, payload)
+                .map(|outcome| outcome.value)
+        };
+        match result {
+            Ok(val) => {
+                let _ = req.respond(json_response(200, val, origin_ref));
+            }
+            Err(err) => {
+                let _ = req.respond(json_response(400, json!({ "error": err }), origin_ref));
+            }
+        }
+        return;
+    }
+
+    let _ = req.respond(attach_cors(Response::empty(404), origin_ref));
+}
+
 pub fn run_http_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("127.0.0.1:{port}");
     let server = Server::http(&addr).map_err(|e| e.to_string())?;
-    let session = StudioSession::new();
+    let session = Arc::new(StudioSession::new());
+    let limiter = Arc::new(ConcurrencyLimiter::new(MAX_CONCURRENT_REQUESTS));
     eprintln!("Uifumi 로컬 브리지 서버가 http://{addr} 에서 실행 중입니다.");
 
-    for mut req in server.incoming_requests() {
-        let origin = match validate_origin(&req) {
-            Ok(o) => o,
-            Err(()) => {
-                let _ = req.respond(json_response(
-                    403,
-                    json!({ "error": "허용되지 않은 Origin입니다." }),
-                    None,
-                ));
-                continue;
-            }
-        };
-        let origin_ref = origin.as_deref();
-        let url = req.url().to_string();
-
-        if req.method() == &Method::Options {
-            let resp = Response::empty(204)
-                .with_header(
-                    Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                        .unwrap(),
-                )
-                .with_header(
-                    Header::from_bytes(
-                        "Access-Control-Allow-Headers",
-                        "Content-Type, X-Uifumi-Client",
-                    )
-                    .unwrap(),
-                );
-            let _ = req.respond(attach_cors(resp, origin_ref));
-            continue;
-        }
-
-        if url.starts_with("/api/health") {
-            let _ = req.respond(json_response(200, json!({ "status": "ok" }), origin_ref));
-            continue;
-        }
-
-        if url.starts_with("/api/asset") {
-            let ws = parse_query_param(&url, "workspace").unwrap_or_default();
-            let rel = parse_query_param(&url, "path").unwrap_or_default();
-            if rel.contains("..") || ws.is_empty() {
-                let _ = req.respond(Response::empty(400));
-                continue;
-            }
-            let ws_path = Path::new(&ws);
-            let full = ws_path.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if !session.is_path_within_opened_root(ws_path, &full) {
-                let _ = req.respond(json_response(
-                    403,
-                    json!({ "error": "열려 있는 작업 폴더 밖의 에셋에는 접근할 수 없습니다." }),
-                    origin_ref,
-                ));
-                continue;
-            }
-            match fs::read(&full) {
-                Ok(bytes) => {
-                    let resp = Response::from_data(bytes).with_header(
-                        Header::from_bytes("Content-Type", content_type_for_ext(&rel)).unwrap(),
-                    );
-                    let _ = req.respond(attach_cors(resp, origin_ref));
-                }
-                Err(_) => {
-                    let _ = req.respond(Response::empty(404));
-                }
-            }
-            continue;
-        }
-
-        if let Some(cmd) = url.strip_prefix("/api/invoke/") {
-            let client_hdr = request_header(&req, "X-Uifumi-Client");
-            if client_hdr != Some("studio") {
-                let _ = req.respond(json_response(
-                    403,
-                    json!({ "error": "X-Uifumi-Client 헤더가 필요합니다." }),
-                    origin_ref,
-                ));
-                continue;
-            }
-            let cmd_name = cmd.split('?').next().unwrap_or("");
-            let mut buf = String::new();
-            let _ = req.as_reader().read_to_string(&mut buf);
-            let payload: Value = if buf.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(&buf).unwrap_or_else(|_| json!({}))
-            };
-            let result = if cmd_name == "get_app_info" {
-                Ok(build_cli_app_info())
-            } else {
-                session
-                    .dispatch_with_meta(cmd_name, payload)
-                    .map(|outcome| outcome.value)
-            };
-            match result {
-                Ok(val) => {
-                    let _ = req.respond(json_response(200, val, origin_ref));
-                }
-                Err(err) => {
-                    let _ = req.respond(json_response(400, json!({ "error": err }), origin_ref));
-                }
-            }
-            continue;
-        }
-
-        let _ = req.respond(Response::empty(404));
+    for req in server.incoming_requests() {
+        let permit = limiter.acquire();
+        let session = Arc::clone(&session);
+        thread::spawn(move || {
+            let _permit = permit;
+            handle_request(req, &session);
+        });
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_loopback_origin;
+    use super::{
+        content_type_for_ext, is_allowed_loopback_origin, is_safe_rel_asset_path,
+        read_limited_body,
+    };
 
     #[test]
-    fn loopback_origin_check_rejects_spoofed_subdomains() {
+    fn loopback_origin_check_strictly_validates_host_and_port() {
         assert!(is_allowed_loopback_origin("http://127.0.0.1:5175"));
+        assert!(is_allowed_loopback_origin("http://127.0.0.1"));
         assert!(is_allowed_loopback_origin("http://localhost:5175"));
         assert!(is_allowed_loopback_origin("http://localhost"));
+        assert!(is_allowed_loopback_origin("http://[::1]"));
+        assert!(is_allowed_loopback_origin("http://[::1]:5175"));
+
         assert!(!is_allowed_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_allowed_loopback_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_loopback_origin("http://localhost:80@evil.com"));
+        assert!(!is_allowed_loopback_origin("http://localhost/foo"));
+        assert!(!is_allowed_loopback_origin("http://localhost:"));
+        assert!(!is_allowed_loopback_origin("http://localhost:99999"));
+        assert!(!is_allowed_loopback_origin("https://localhost:5175"));
         assert!(!is_allowed_loopback_origin("https://example.com"));
         assert!(!is_allowed_loopback_origin("null"));
+    }
+
+    #[test]
+    fn safe_rel_asset_path_allows_double_dot_filenames_but_blocks_traversal() {
+        assert!(is_safe_rel_asset_path("assets/other/foo..bar.png"));
+        assert!(is_safe_rel_asset_path("assets/icon/avatar.webp"));
+        assert!(!is_safe_rel_asset_path(""));
+        assert!(!is_safe_rel_asset_path("../secret.txt"));
+        assert!(!is_safe_rel_asset_path("assets/../../secret.txt"));
+        assert!(!is_safe_rel_asset_path("/etc/passwd"));
+        assert!(!is_safe_rel_asset_path(r"C:\Windows\win.ini"));
+    }
+
+    #[test]
+    fn content_type_covers_all_supported_media_formats() {
+        assert_eq!(content_type_for_ext("a.avif"), "image/avif");
+        assert_eq!(content_type_for_ext("a.bmp"), "image/bmp");
+        assert_eq!(content_type_for_ext("a.mp3"), "audio/mpeg");
+        assert_eq!(content_type_for_ext("a.ogg"), "audio/ogg");
+        assert_eq!(content_type_for_ext("a.mp4"), "video/mp4");
+    }
+
+    #[test]
+    fn read_limited_body_enforces_cap() {
+        let ok = read_limited_body(&b"hello"[..], 5).unwrap();
+        assert_eq!(ok, b"hello");
+        assert_eq!(read_limited_body(&b"hello!"[..], 5), Err(413));
     }
 }

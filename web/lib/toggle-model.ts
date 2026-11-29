@@ -3,14 +3,25 @@ export type ToggleItem =
   | { type: 'groupEnd' }
   | { type: 'divider'; value: string }
   | { type: 'caption'; value: string }
-  | { type: 'select'; key: string; label: string; options: string[] }
-  | { type: 'text' | 'textarea' | 'toggle'; key: string; label: string };
+  | {
+      type: 'select';
+      key: string;
+      label: string;
+      options: string[];
+      hasOptionsDelimiter?: boolean;
+    }
+  | { type: 'text' | 'textarea' | 'toggle'; key: string; label: string }
+  | { type: 'raw'; line: string };
 
 export function parseToggleLines(raw: string): ToggleItem[] {
+  if (!raw) return [];
   const items: ToggleItem[] = [];
   for (const rawLine of raw.replace(/\r\n/g, '\n').split('\n')) {
     const line = rawLine.trim();
-    if (!line) continue;
+    if (!line || line.startsWith('#')) {
+      items.push({ type: 'raw', line: rawLine });
+      continue;
+    }
     if (line === '==groupEnd') {
       items.push({ type: 'groupEnd' });
       continue;
@@ -30,7 +41,10 @@ export function parseToggleLines(raw: string): ToggleItem[] {
       }
     }
     const eq = line.indexOf('=');
-    if (eq <= 0) continue;
+    if (eq <= 0) {
+      items.push({ type: 'raw', line: rawLine });
+      continue;
+    }
     const key = line.slice(0, eq);
     const rest = line.slice(eq + 1);
     if (rest.endsWith('=textarea')) {
@@ -41,14 +55,16 @@ export function parseToggleLines(raw: string): ToggleItem[] {
       const selIdx = rest.lastIndexOf('=select');
       if (selIdx >= 0) {
         const after = rest.slice(selIdx + '=select'.length);
-        const opts = after.startsWith('=')
-          ? after
-              .slice(1)
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [];
-        items.push({ type: 'select', key, label: rest.slice(0, selIdx), options: opts });
+        const hasDelim = after.startsWith('=');
+        const rawOpts = hasDelim ? after.slice(1) : '';
+        const opts = rawOpts === '' ? [] : rawOpts.split(',').map((s) => s.trim());
+        items.push({
+          type: 'select',
+          key,
+          label: rest.slice(0, selIdx),
+          options: opts,
+          hasOptionsDelimiter: hasDelim,
+        });
       } else {
         items.push({ type: 'toggle', key, label: rest });
       }
@@ -74,10 +90,28 @@ export function serializeToggleLines(items: ToggleItem[]): string {
         case 'textarea':
           return `${item.key}=${item.label}=textarea`;
         case 'select':
+          if (item.options.length === 0 && item.hasOptionsDelimiter === false) {
+            return `${item.key}=${item.label}=select`;
+          }
           return `${item.key}=${item.label}=select=${item.options.join(',')}`;
         case 'toggle':
           return `${item.key}=${item.label}`;
+        case 'raw':
+          return item.line;
       }
     })
     .join('\n');
+}
+
+export function parseDefaultVars(raw: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const eq = t.indexOf('=');
+    if (eq > 0) {
+      map[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
+    }
+  }
+  return map;
 }

@@ -1,18 +1,18 @@
+mod host_api;
+
 use crate::{
-    sections::{combine_lua_sections, CodeSection},
-    workspace::{LuaTriggerItem, WorkspaceDocument},
+    lua_analysis::registers_lua_callbacks,
+    simulate::cbs_eval::format_number,
+    workspace::{rebuild_triggers, LuaTriggerItem, WorkspaceDocument},
 };
-use mlua::{
-    Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, MultiValue, StdLib, Table,
-    Value as LuaValue, VmState,
-};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value as LuaValue, VmState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc,
     },
 };
 
@@ -21,6 +21,7 @@ const LUA_INSTRUCTION_STEP: u32 = 2_000;
 const LUA_MAX_INSTRUCTIONS: usize = 250_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct TriggerTrace {
     pub name: String,
     pub event: String,
@@ -28,18 +29,19 @@ pub struct TriggerTrace {
     pub reason: String,
 }
 
-struct LuaHostState {
-    char_name: String,
-    user_name: String,
-    description: String,
-    first_message: String,
-    background_html: String,
-    global_note: String,
-    event: String,
-    vars: BTreeMap<String, String>,
-    toggles: BTreeMap<String, String>,
-    messages: Vec<(String, String)>,
-    logs: Vec<String>,
+#[derive(Default)]
+pub(super) struct LuaHostState {
+    pub char_name: String,
+    pub user_name: String,
+    pub description: String,
+    pub first_message: String,
+    pub background_html: String,
+    pub global_note: String,
+    pub event: String,
+    pub vars: BTreeMap<String, String>,
+    pub toggles: BTreeMap<String, String>,
+    pub messages: Vec<(String, String)>,
+    pub logs: Vec<String>,
 }
 
 pub struct LuaRunOutput {
@@ -57,7 +59,7 @@ struct GroupedLuaTrigger {
     code: String,
 }
 
-fn lua_val_to_string(v: &LuaValue) -> String {
+pub(super) fn lua_val_to_string(v: &LuaValue) -> String {
     match v {
         LuaValue::Nil => "nil".into(),
         LuaValue::Boolean(b) => b.to_string(),
@@ -74,6 +76,10 @@ fn lua_val_to_string(v: &LuaValue) -> String {
     }
 }
 
+pub(super) fn is_display_event(ev: &str) -> bool {
+    matches!(ev.trim().to_ascii_lowercase().as_str(), "display" | "editdisplay")
+}
+
 pub(crate) fn event_matches(trigger_event: &str, sim_event: &str) -> bool {
     let t = trigger_event.trim().to_ascii_lowercase();
     let s = sim_event.trim().to_ascii_lowercase();
@@ -88,14 +94,6 @@ pub(crate) fn event_matches(trigger_event: &str, sim_event: &str) -> bool {
         "manual" | "button" => matches!(s.as_str(), "manual" | "button"),
         other => other == s,
     }
-}
-
-fn registers_lua_callbacks(code: &str) -> bool {
-    code.contains("listenEdit")
-        || code.contains("function onStart")
-        || code.contains("function onInput")
-        || code.contains("function onOutput")
-        || code.contains("function onButtonClick")
 }
 
 fn compare_values(lhs: &str, rhs: &str, op: &str) -> bool {
@@ -253,33 +251,14 @@ fn apply_non_lua_triggers(
                         .unwrap_or_default();
                     let op = eo.get("operator").and_then(|v| v.as_str()).unwrap_or("=");
                     match op {
-                        "+=" => {
+                        "+=" | "-=" => {
                             let cur = vars
                                 .get(var_name)
                                 .and_then(|s| s.parse::<f64>().ok())
                                 .unwrap_or(0.0);
                             let delta = val_str.parse::<f64>().unwrap_or(0.0);
-                            let next = cur + delta;
-                            let formatted = if (next.fract()).abs() < 1e-9 {
-                                format!("{}", next.round() as i64)
-                            } else {
-                                next.to_string()
-                            };
-                            vars.insert(var_name.to_string(), formatted);
-                        }
-                        "-=" => {
-                            let cur = vars
-                                .get(var_name)
-                                .and_then(|s| s.parse::<f64>().ok())
-                                .unwrap_or(0.0);
-                            let delta = val_str.parse::<f64>().unwrap_or(0.0);
-                            let next = cur - delta;
-                            let formatted = if (next.fract()).abs() < 1e-9 {
-                                format!("{}", next.round() as i64)
-                            } else {
-                                next.to_string()
-                            };
-                            vars.insert(var_name.to_string(), formatted);
+                            let next = if op == "+=" { cur + delta } else { cur - delta };
+                            vars.insert(var_name.to_string(), format_number(next));
                         }
                         _ => {
                             vars.insert(var_name.to_string(), val_str);
@@ -303,60 +282,53 @@ fn apply_non_lua_triggers(
 }
 
 fn collect_trigger_groups(items: &[LuaTriggerItem]) -> Vec<GroupedLuaTrigger> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Vec<&LuaTriggerItem>> = HashMap::new();
-    for (idx, item) in items.iter().enumerate() {
-        let tid = if !item.trigger_id.is_empty() {
-            item.trigger_id.clone()
-        } else if !item.id.is_empty() {
-            item.id.clone()
-        } else {
-            format!("lua_{idx}")
-        };
-        if !groups.contains_key(&tid) {
-            order.push(tid.clone());
-        }
-        groups.entry(tid).or_default().push(item);
-    }
-
-    let mut out = Vec::new();
-    for tid in order {
-        if let Some(group) = groups.get(&tid) {
-            let first = group[0];
-            let label = if first.name.is_empty() {
-                tid.clone()
-            } else {
-                first.name.clone()
-            };
-            let code = if group.len() == 1 {
-                first.content.clone()
-            } else {
-                let secs: Vec<CodeSection> = group
-                    .iter()
-                    .map(|g| CodeSection {
-                        name: g.name.clone(),
-                        content: g.content.clone(),
-                        explicit_header: false,
-                        ..Default::default()
-                    })
-                    .collect();
-                combine_lua_sections(&secs)
-            };
-            if !code.trim().is_empty() {
-                out.push(GroupedLuaTrigger {
-                    label,
-                    event: if first.event.is_empty() {
-                        "start".into()
-                    } else {
-                        first.event.clone()
-                    },
-                    conditions: first.conditions.clone(),
-                    code,
-                });
+    rebuild_triggers(items, &[])
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, trig)| {
+            let obj = trig.as_object()?;
+            let code = obj
+                .get("effect")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|e| e.get("code"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if code.trim().is_empty() {
+                return None;
             }
-        }
-    }
-    out
+            let label = obj
+                .get("comment")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    if idx == 0 {
+                        "main".into()
+                    } else {
+                        format!("lua_{}", idx + 1)
+                    }
+                });
+            let event = obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("start")
+                .to_string();
+            let conditions = obj
+                .get("conditions")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            Some(GroupedLuaTrigger {
+                label,
+                event,
+                conditions,
+                code,
+            })
+        })
+        .collect()
 }
 
 pub fn run_sandboxed_lua(
@@ -437,7 +409,7 @@ pub fn run_sandboxed_lua(
         };
     }
 
-    let state = Arc::new(Mutex::new(LuaHostState {
+    let state = LuaHostState {
         char_name: doc.manifest.name.clone(),
         user_name: user_name.to_string(),
         description: doc.description.clone(),
@@ -449,28 +421,22 @@ pub fn run_sandboxed_lua(
         toggles: toggles.clone(),
         messages,
         logs: Vec::new(),
-    }));
+    };
 
-    let run_res = execute_vm(
-        &runnable_chunks,
-        event,
-        user_message,
-        input_text,
-        Arc::clone(&state),
-    );
-    let guard = state.lock().unwrap();
+    let (final_state, run_res) =
+        execute_vm(&runnable_chunks, event, user_message, input_text, state);
     match run_res {
         Ok(next_text) => LuaRunOutput {
             text: next_text,
-            vars: guard.vars.clone(),
-            logs: guard.logs.clone(),
+            vars: final_state.vars,
+            logs: final_state.logs,
             traces,
             error: None,
         },
         Err(err) => LuaRunOutput {
             text: input_text.to_string(),
-            vars: guard.vars.clone(),
-            logs: guard.logs.clone(),
+            vars: final_state.vars,
+            logs: final_state.logs,
             traces,
             error: Some(err),
         },
@@ -482,10 +448,13 @@ fn execute_vm(
     event: &str,
     user_message: &str,
     input_text: &str,
-    state: Arc<Mutex<LuaHostState>>,
-) -> Result<String, String> {
+    state: LuaHostState,
+) -> (LuaHostState, Result<String, String>) {
     let stdlib = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
-    let lua = Lua::new_with(stdlib, LuaOptions::default()).map_err(|e| e.to_string())?;
+    let lua = match Lua::new_with(stdlib, LuaOptions::default()) {
+        Ok(vm) => vm,
+        Err(e) => return (state, Err(e.to_string())),
+    };
     let _ = lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES);
 
     let step_counter = Arc::new(AtomicUsize::new(0));
@@ -504,7 +473,21 @@ fn execute_vm(
         },
     );
 
-    register_risu_host_api(&lua, Arc::clone(&state)).map_err(|e| e.to_string())?;
+    lua.set_app_data(state);
+
+    let run_res = run_vm_body(&lua, chunks, event, user_message, input_text);
+    let final_state = lua.remove_app_data::<LuaHostState>().unwrap_or_default();
+    (final_state, run_res)
+}
+
+fn run_vm_body(
+    lua: &Lua,
+    chunks: &[(String, String)],
+    event: &str,
+    user_message: &str,
+    input_text: &str,
+) -> Result<String, String> {
+    host_api::register_risu_host_api(lua).map_err(|e| e.to_string())?;
 
     let prelude = r#"
 __callbacks = { editRequest = {}, editDisplay = {}, editInput = {}, editOutput = {} }
@@ -601,360 +584,6 @@ end
     Ok(current_text)
 }
 
-fn register_risu_host_api(lua: &Lua, state: Arc<Mutex<LuaHostState>>) -> mlua::Result<()> {
-    let globals = lua.globals();
-
-    let json_tbl = lua.create_table()?;
-    json_tbl.set(
-        "encode",
-        lua.create_function(|lua, val: LuaValue| {
-            let jv: JsonValue = lua.from_value(val)?;
-            serde_json::to_string(&jv).map_err(mlua::Error::external)
-        })?,
-    )?;
-    json_tbl.set(
-        "decode",
-        lua.create_function(|lua, text: String| {
-            let jv: JsonValue = serde_json::from_str(&text).map_err(mlua::Error::external)?;
-            lua.to_value(&jv)
-        })?,
-    )?;
-    globals.set("json", json_tbl)?;
-
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getChatVar",
-            lua.create_function(move |_, (_id, key): (LuaValue, String)| {
-                let g = st.lock().unwrap();
-                Ok(g.vars
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| "null".to_string()))
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "setChatVar",
-            lua.create_function(move |_, (_id, key, val): (LuaValue, String, LuaValue)| {
-                let mut g = st.lock().unwrap();
-                g.vars.insert(key, lua_val_to_string(&val));
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "setChatVarChanged",
-            lua.create_function(move |_, (_id, key, val): (LuaValue, String, LuaValue)| {
-                let mut g = st.lock().unwrap();
-                let next = lua_val_to_string(&val);
-                if g.vars.get(&key).map(|s| s.as_str()) == Some(next.as_str()) {
-                    return Ok(LuaValue::Nil);
-                }
-                g.vars.insert(key, next);
-                Ok(LuaValue::Boolean(true))
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getGlobalVar",
-            lua.create_function(move |_, (_id, key): (LuaValue, String)| {
-                let g = st.lock().unwrap();
-                if let Some(stripped) = key.strip_prefix("toggle_") {
-                    if let Some(v) = g.toggles.get(stripped) {
-                        return Ok(v.clone());
-                    }
-                }
-                Ok(g.vars
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| "null".to_string()))
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "cbs",
-            lua.create_function(move |_, text: String| {
-                let mut g = st.lock().unwrap();
-                let char_name = g.char_name.clone();
-                let user_name = g.user_name.clone();
-                let toggles = g.toggles.clone();
-                let out = crate::simulate::eval_cbs_text(
-                    &text,
-                    &char_name,
-                    &user_name,
-                    &mut g.vars,
-                    &toggles,
-                );
-                Ok(out)
-            })?,
-        )?;
-    }
-
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getName",
-            lua.create_function(move |_, _id: LuaValue| Ok(st.lock().unwrap().char_name.clone()))?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getPersonaName",
-            lua.create_function(move |_, _id: LuaValue| Ok(st.lock().unwrap().user_name.clone()))?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getDescription",
-            lua.create_function(move |_, _id: LuaValue| {
-                Ok(st.lock().unwrap().description.clone())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getCharacterFirstMessage",
-            lua.create_function(move |_, _id: LuaValue| {
-                Ok(st.lock().unwrap().first_message.clone())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getBackgroundEmbedding",
-            lua.create_function(move |_, _id: LuaValue| {
-                Ok(st.lock().unwrap().background_html.clone())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getAuthorsNote",
-            lua.create_function(move |_, _id: LuaValue| {
-                Ok(st.lock().unwrap().global_note.clone())
-            })?,
-        )?;
-    }
-
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getChatLength",
-            lua.create_function(move |_, _id: LuaValue| {
-                Ok(st.lock().unwrap().messages.len() as i64)
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getChat",
-            lua.create_function(move |lua, (_id, idx): (LuaValue, i64)| {
-                let g = st.lock().unwrap();
-                let len = g.messages.len() as i64;
-                let resolved = if idx < 0 { len + idx } else { idx };
-                if resolved < 0 || resolved >= len {
-                    return Ok(LuaValue::Nil);
-                }
-                let (role, data) = &g.messages[resolved as usize];
-                let tbl = lua.create_table()?;
-                tbl.set("role", role.as_str())?;
-                tbl.set("data", data.as_str())?;
-                Ok(LuaValue::Table(tbl))
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getChatData",
-            lua.create_function(move |_, (_id, idx): (LuaValue, i64)| {
-                let g = st.lock().unwrap();
-                let len = g.messages.len() as i64;
-                let resolved = if idx < 0 { len + idx } else { idx };
-                if resolved < 0 || resolved >= len {
-                    return Ok(String::new());
-                }
-                Ok(g.messages[resolved as usize].1.clone())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getChatRole",
-            lua.create_function(move |_, (_id, idx): (LuaValue, i64)| {
-                let g = st.lock().unwrap();
-                let len = g.messages.len() as i64;
-                let resolved = if idx < 0 { len + idx } else { idx };
-                if resolved < 0 || resolved >= len {
-                    return Ok(String::new());
-                }
-                Ok(g.messages[resolved as usize].0.clone())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getFullChat",
-            lua.create_function(move |lua, _id: LuaValue| {
-                let g = st.lock().unwrap();
-                let arr = lua.create_table()?;
-                for (i, (role, data)) in g.messages.iter().enumerate() {
-                    let item = lua.create_table()?;
-                    item.set("role", role.as_str())?;
-                    item.set("data", data.as_str())?;
-                    arr.set(i + 1, item)?;
-                }
-                Ok(arr)
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getUserLastMessage",
-            lua.create_function(move |_, _id: LuaValue| {
-                let g = st.lock().unwrap();
-                let found = g
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|(r, _)| r == "user")
-                    .map(|(_, d)| d.clone())
-                    .unwrap_or_default();
-                Ok(found)
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "getCharacterLastMessage",
-            lua.create_function(move |_, _id: LuaValue| {
-                let g = st.lock().unwrap();
-                let found = g
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|(r, _)| r == "char")
-                    .map(|(_, d)| d.clone())
-                    .unwrap_or_else(|| g.first_message.clone());
-                Ok(found)
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "addChat",
-            lua.create_function(move |_, (_id, role, data): (LuaValue, String, String)| {
-                let mut g = st.lock().unwrap();
-                if matches!(g.event.to_ascii_lowercase().as_str(), "display" | "editdisplay") {
-                    return Err(mlua::Error::RuntimeError(
-                        "display 이벤트에서는 채팅을 수정할 수 없습니다.".into(),
-                    ));
-                }
-                let norm_role = if role == "user" { "user" } else { "char" };
-                g.messages.push((norm_role.into(), data));
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "setChat",
-            lua.create_function(move |_, (_id, idx, data): (LuaValue, i64, String)| {
-                let mut g = st.lock().unwrap();
-                if matches!(g.event.to_ascii_lowercase().as_str(), "display" | "editdisplay") {
-                    return Err(mlua::Error::RuntimeError(
-                        "display 이벤트에서는 채팅을 수정할 수 없습니다.".into(),
-                    ));
-                }
-                let len = g.messages.len() as i64;
-                let resolved = if idx < 0 { len + idx } else { idx };
-                if resolved >= 0 && resolved < len {
-                    g.messages[resolved as usize].1 = data;
-                }
-                Ok(())
-            })?,
-        )?;
-    }
-
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "alertNormal",
-            lua.create_function(move |_, (_id, msg): (LuaValue, String)| {
-                st.lock().unwrap().logs.push(format!("[alert] {msg}"));
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "alertError",
-            lua.create_function(move |_, (_id, msg): (LuaValue, String)| {
-                st.lock().unwrap().logs.push(format!("[error] {msg}"));
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        let log_fn = lua.create_function(move |_, args: MultiValue| {
-            let joined = args
-                .iter()
-                .map(lua_val_to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            st.lock().unwrap().logs.push(joined);
-            Ok(())
-        })?;
-        globals.set("log", log_fn.clone())?;
-        globals.set("print", log_fn)?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "reloadDisplay",
-            lua.create_function(move |_, _id: LuaValue| {
-                st.lock().unwrap().logs.push("[effect] reloadDisplay".into());
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let st = Arc::clone(&state);
-        globals.set(
-            "stopChat",
-            lua.create_function(move |_, _id: LuaValue| {
-                st.lock().unwrap().logs.push("[effect] stopChat".into());
-                Ok(())
-            })?,
-        )?;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -979,6 +608,8 @@ function onOutput(id, text)
   local hp = tonumber(getChatVar(id, 'hp')) or 100
   setChatVar(id, 'hp', hp - 15)
   setState(id, 'party', { leader = getName(id), members = 2 })
+  local decoded = json.decode('{"missing":null,"ok":true}')
+  setChatVar(id, 'null_is_nil', tostring(decoded.missing == nil))
   alertNormal(id, 'HP updated: ' .. getChatVar(id, 'hp'))
 end
 listenEdit('editOutput', function(id, text)
@@ -1004,6 +635,7 @@ end)
         );
         assert!(out.error.is_none(), "lua error: {:?}", out.error);
         assert_eq!(out.vars.get("hp").map(String::as_str), Some("85"));
+        assert_eq!(out.vars.get("null_is_nil").map(String::as_str), Some("true"));
         assert!(out
             .vars
             .get("__party")
@@ -1024,7 +656,7 @@ end)
                     name: "start_init".into(),
                     event: "start".into(),
                     conditions: vec![json!({ "type": "var", "var": "ready", "value": "1", "operator": "=" })],
-                    content: "setChatVar('id', 'hp', '999')".into(),
+                    content: "-- function onOutput() end\nsetChatVar('id', 'hp', '999')".into(),
                     ..Default::default()
                 },
                 LuaTriggerItem {
@@ -1051,13 +683,18 @@ end)
         vars.insert("hp".into(), "50".into());
         vars.insert("turn".into(), "2".into());
 
-        let out = run_sandboxed_lua(&doc, "editdisplay", "", "hello", "User", vars, &BTreeMap::new());
+        let out = run_sandboxed_lua(
+            &doc,
+            "editdisplay",
+            "",
+            "hello",
+            "User",
+            vars,
+            &BTreeMap::new(),
+        );
         assert!(out.error.is_none());
-        // Imperative start-only trigger was skipped during display
         assert_eq!(out.vars.get("hp").map(String::as_str), Some("50"));
-        // Non-Lua display trigger incremented turn
         assert_eq!(out.vars.get("turn").map(String::as_str), Some("3"));
-        // Legacy callback-register trigger still ran listenEdit('editDisplay')
         assert_eq!(out.text, "hello [OK]");
         assert!(out
             .traces

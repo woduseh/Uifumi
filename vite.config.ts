@@ -20,13 +20,13 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (
-            id.includes('node_modules/@codemirror/lang-') ||
-            id.includes('node_modules/@codemirror/legacy-modes')
-          ) {
+          if (id.includes('node_modules/@codemirror/lang-')) {
             return 'codemirror-lang';
           }
-          if (id.includes('node_modules/@codemirror') || id.includes('node_modules/@lezer')) {
+          if (id.includes('node_modules/@lezer')) {
+            return 'codemirror-lezer';
+          }
+          if (id.includes('node_modules/@codemirror')) {
             return 'codemirror-core';
           }
           if (id.includes('node_modules/lucide-react')) {

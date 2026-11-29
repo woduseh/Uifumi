@@ -21,9 +21,20 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const backdropDownRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     inputRef.current?.focus();
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
   }, []);
 
   const entries = useMemo<PaletteEntry[]>(() => {
@@ -36,10 +47,11 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
         title: '첫 메시지',
         subtitle: 'first-message.md',
         section: 'greetings',
+        file: 'first-message.md',
       });
       doc.greetings.forEach((g, idx) => {
         list.push({
-          id: `greet-${idx}`,
+          id: `greet-${g.id || idx}`,
           title: `대체 인사말 ${idx + 1}`,
           subtitle: g.file_path,
           section: 'greetings',
@@ -50,7 +62,7 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
     doc.lorebook.forEach((l, idx) => {
       if (l.mode === 'folder') return;
       list.push({
-        id: `lore-${idx}`,
+        id: `lore-${l.id || idx}`,
         title: l.comment || '(제목 없는 로어북)',
         subtitle: l.keys ? `로어북 / ${l.keys}` : `로어북 / ${l.file_path}`,
         section: 'lorebook',
@@ -59,7 +71,7 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
     });
     doc.prompts.forEach((p, idx) => {
       list.push({
-        id: `prompt-${idx}`,
+        id: `prompt-${p.id || idx}`,
         title: p.name || p.type,
         subtitle: `프롬프트 블록 / ${p.type}`,
         section: 'prompts',
@@ -77,10 +89,11 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
     });
     doc.regex_scripts.forEach((r, idx) => {
       list.push({
-        id: `rx-${idx}`,
+        id: `rx-${r.id || idx}`,
         title: r.comment || '(이름 없는 정규식)',
         subtitle: `정규식 / ${r.type}`,
         section: 'scripts',
+        file: r.file_path,
       });
     });
     if (doc.kind === 'risup') {
@@ -116,10 +129,7 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
   }, [entries, query]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowDown') {
       e.preventDefault();
       setCursor((c) => Math.min(c + 1, Math.max(filtered.length - 1, 0)));
     } else if (e.key === 'ArrowUp') {
@@ -133,8 +143,26 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
   };
 
   return (
-    <div className="palette-backdrop" onClick={onClose}>
-      <div className="palette-panel" onClick={(e) => e.stopPropagation()} onKeyDown={handleKeyDown}>
+    <div
+      className="palette-backdrop"
+      onPointerDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropDownRef.current = false;
+      }}
+    >
+      <dialog
+        open
+        aria-modal="true"
+        aria-label="빠른 항목 이동"
+        className="palette-panel"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={handleKeyDown}
+      >
         <div className="palette-input-wrap">
           <Search size={17} style={{ color: 'var(--ink-muted)' }} />
           <input
@@ -185,7 +213,7 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
             ))
           )}
         </div>
-      </div>
+      </dialog>
     </div>
   );
 }

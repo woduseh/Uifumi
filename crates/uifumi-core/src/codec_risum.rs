@@ -21,6 +21,12 @@ pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
             buf[0]
         )));
     }
+    if buf[1] != 0x00 {
+        return Err(UifumiError::Format(format!(
+            "지원하지 않는 RISUM 헤더 버전 바이트입니다: 0x{:02X}",
+            buf[1]
+        )));
+    }
 
     let mut offset = 2;
     let main_len = u32::from_le_bytes(
@@ -30,14 +36,13 @@ pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
     ) as usize;
     offset += 4;
 
-    if offset + main_len > buf.len() {
-        return Err(UifumiError::Format(
-            "RISUM 본문 길이가 파일 크기를 초과합니다.".into(),
-        ));
-    }
+    let main_end = offset
+        .checked_add(main_len)
+        .filter(|&end| end <= buf.len())
+        .ok_or_else(|| UifumiError::Format("RISUM 본문 길이가 파일 크기를 초과합니다.".into()))?;
 
-    let decoded_main = rpack::decode(&buf[offset..offset + main_len]);
-    offset += main_len;
+    let decoded_main = rpack::decode(&buf[offset..main_end]);
+    offset = main_end;
     let module_json: Value = serde_json::from_slice(&decoded_main)?;
 
     let mut assets = Vec::new();
@@ -64,13 +69,14 @@ pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
                 .map_err(|_| UifumiError::Format("RISUM 에셋 길이를 읽을 수 없습니다.".into()))?,
         ) as usize;
         offset += 4;
-        if offset + asset_len > buf.len() {
-            return Err(UifumiError::Format(
-                "RISUM 에셋 데이터가 파일 크기를 초과합니다.".into(),
-            ));
-        }
-        assets.push(rpack::decode(&buf[offset..offset + asset_len]));
-        offset += asset_len;
+        let asset_end = offset
+            .checked_add(asset_len)
+            .filter(|&end| end <= buf.len())
+            .ok_or_else(|| {
+                UifumiError::Format("RISUM 에셋 데이터가 파일 크기를 초과합니다.".into())
+            })?;
+        assets.push(rpack::decode(&buf[offset..asset_end]));
+        offset = asset_end;
     }
 
     Ok(RisumArchive {
@@ -81,25 +87,27 @@ pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
 
 pub fn build_risum(module_json: &Value, assets: &[Vec<u8>]) -> Result<Vec<u8>> {
     let json_bytes = serde_json::to_vec(module_json)?;
-    let encoded_main = rpack::encode(&json_bytes);
+    let main_len = u32::try_from(json_bytes.len())
+        .map_err(|_| UifumiError::Format("RISUM 본문 크기가 4GB 제한을 초과합니다.".into()))?;
 
-    let encoded_assets: Vec<Vec<u8>> = assets.iter().map(|a| rpack::encode(a)).collect();
     let total_len = 2
         + 4
-        + encoded_main.len()
-        + encoded_assets.iter().map(|a| 1 + 4 + a.len()).sum::<usize>()
+        + json_bytes.len()
+        + assets.iter().map(|a| 1 + 4 + a.len()).sum::<usize>()
         + 1;
 
     let mut out = Vec::with_capacity(total_len);
     out.push(RISUM_MAGIC);
     out.push(0x00);
-    out.extend_from_slice(&(encoded_main.len() as u32).to_le_bytes());
-    out.extend_from_slice(&encoded_main);
+    out.extend_from_slice(&main_len.to_le_bytes());
+    rpack::encode_into(&json_bytes, &mut out);
 
-    for encoded in encoded_assets {
+    for asset in assets {
+        let asset_len = u32::try_from(asset.len())
+            .map_err(|_| UifumiError::Format("RISUM 에셋 크기가 4GB 제한을 초과합니다.".into()))?;
         out.push(0x01);
-        out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-        out.extend_from_slice(&encoded);
+        out.extend_from_slice(&asset_len.to_le_bytes());
+        rpack::encode_into(asset, &mut out);
     }
 
     out.push(0x00);

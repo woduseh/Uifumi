@@ -1,0 +1,192 @@
+import { RefreshCw } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { listUimoriLibrary } from '../lib/api';
+import type { UimoriLibraryItem } from '../lib/types';
+
+interface UimoriPullFormProps {
+  homeDir?: string;
+  nativeDialog: boolean;
+  url: string;
+  token: string;
+  selectedItem: UimoriLibraryItem | null;
+  pullDir: string;
+  onChangeUrl: (val: string) => void;
+  onChangeToken: (val: string) => void;
+  onSelectItem: (item: UimoriLibraryItem | null) => void;
+  onChangePullDir: (val: string) => void;
+  onBrowseDir: () => void;
+}
+
+function suggestPullPath(homeDir: string, item: UimoriLibraryItem): string {
+  const safe = item.title.replace(/[\\/:*?"<>|]/g, '_').trim() || item.id;
+  const sep = homeDir.includes('/') && !homeDir.includes('\\') ? '/' : '\\';
+  const base = homeDir.replace(/[\\/]+$/, '');
+  return `${base}${sep}uifumi-workspaces${sep}${safe}`;
+}
+
+export function UimoriPullForm({
+  homeDir,
+  nativeDialog,
+  url,
+  token,
+  selectedItem,
+  pullDir,
+  onChangeUrl,
+  onChangeToken,
+  onSelectItem,
+  onChangePullDir,
+  onBrowseDir,
+}: UimoriPullFormProps) {
+  const [libLoading, setLibLoading] = useState(false);
+  const [libError, setLibError] = useState<string | null>(null);
+  const [libItems, setLibItems] = useState<UimoriLibraryItem[]>([]);
+  const [libFilter, setLibFilter] = useState('');
+
+  const filteredLib = useMemo(() => {
+    const q = libFilter.trim().toLowerCase();
+    if (!q) return libItems;
+    return libItems.filter(
+      (i) => i.title.toLowerCase().includes(q) || i.subtitle.toLowerCase().includes(q),
+    );
+  }, [libItems, libFilter]);
+
+  const fetchLibrary = async () => {
+    setLibLoading(true);
+    setLibError(null);
+    try {
+      const items = await listUimoriLibrary(
+        url.trim() || 'http://127.0.0.1:4310',
+        token.trim() || undefined,
+      );
+      setLibItems(items);
+      if (items.length > 0 && !selectedItem) {
+        const first = items[0];
+        onSelectItem(first);
+        if (!pullDir && homeDir) {
+          onChangePullDir(suggestPullPath(homeDir, first));
+        }
+      }
+    } catch (err) {
+      setLibError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLibLoading(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="form-grid-2">
+        <div className="field-row">
+          <label htmlFor="pull-url-input">Uimori 서버 주소</label>
+          <input
+            id="pull-url-input"
+            className="text-input mono"
+            value={url}
+            onChange={(e) => onChangeUrl(e.target.value)}
+            placeholder="http://127.0.0.1:4310"
+          />
+        </div>
+        <div className="field-row">
+          <label htmlFor="pull-token-input">접속 토큰 (선택)</label>
+          <div className="field-inline">
+            <input
+              id="pull-token-input"
+              type="password"
+              className="text-input mono"
+              value={token}
+              onChange={(e) => onChangeToken(e.target.value)}
+              placeholder="로컬 단독 실행 시 비워 두세요"
+            />
+            <button
+              type="button"
+              className="btn-subtle"
+              disabled={libLoading}
+              onClick={() => void fetchLibrary()}
+            >
+              <RefreshCw size={14} />
+              <span>{libLoading ? '조회 중...' : '서재 불러오기'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {libError && (
+        <div className="notice-bar error" role="alert" style={{ borderRadius: 4 }}>
+          <span>{libError}</span>
+        </div>
+      )}
+
+      {libItems.length > 0 && (
+        <>
+          <div className="field-row">
+            <label htmlFor="pull-filter">
+              가져올 작품 선택 ({filteredLib.length} / {libItems.length})
+            </label>
+            <input
+              id="pull-filter"
+              className="text-input"
+              value={libFilter}
+              onChange={(e) => setLibFilter(e.target.value)}
+              placeholder="작품 이름 또는 종류 검색..."
+            />
+          </div>
+          <div
+            className="recent-list"
+            style={{
+              maxHeight: 180,
+              overflowY: 'auto',
+              border: '1px solid var(--hairline)',
+              borderRadius: 4,
+            }}
+          >
+            {filteredLib.map((item) => (
+              <button
+                key={`${item.resource_kind}-${item.id}`}
+                type="button"
+                className={`list-item${selectedItem?.id === item.id ? ' selected' : ''}`}
+                onClick={() => {
+                  onSelectItem(item);
+                  if (homeDir) {
+                    onChangePullDir(suggestPullPath(homeDir, item));
+                  }
+                }}
+              >
+                <div className="list-item-main">
+                  <span className="list-item-title">{item.title}</span>
+                  <span className="list-item-sub">
+                    {item.artifact_kind.toUpperCase()} · {item.subtitle} · r{item.revision}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+
+          <div className="field-row">
+            <label htmlFor="pull-target-dir">해체할 로컬 공방 폴더 경로</label>
+            <div className="field-inline">
+              <input
+                id="pull-target-dir"
+                className="text-input mono"
+                value={pullDir}
+                onChange={(e) => onChangePullDir(e.target.value)}
+                placeholder="예: D:\Projects\pulled-bot"
+              />
+              {nativeDialog && (
+                <button type="button" className="btn-subtle" onClick={onBrowseDir}>
+                  찾아보기
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+
+      {!libLoading && !libError && libItems.length === 0 && (
+        <p style={{ margin: 0, color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
+          [서재 불러오기]를 누르면 실행 중인 Uimori의 봇·모듈·프리셋을 가져와 Live Link가 연결된
+          공방으로 바로 열 수 있습니다.
+        </p>
+      )}
+    </>
+  );
+}

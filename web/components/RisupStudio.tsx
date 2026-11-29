@@ -1,8 +1,9 @@
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { type ToggleItem, parseToggleLines, serializeToggleLines } from '../lib/toggle-model';
-import type { PromptBlockItem, VarLocation, WorkspaceDocument } from '../lib/types';
+import type { FocusRequest, PromptBlockItem, VarLocation, WorkspaceDocument } from '../lib/types';
 import { CodeEditor } from './CodeEditor';
+import { DraftListInput } from './DraftListInput';
 
 const PROMPT_TYPE_LABELS: Record<string, string> = {
   plain: '일반 프롬프트',
@@ -22,15 +23,33 @@ const PROMPT_TYPE_LABELS: Record<string, string> = {
 interface RisupStudioProps {
   doc: WorkspaceDocument;
   mode: 'prompts' | 'toggles';
+  focusRequest?: FocusRequest | null;
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
   onJumpFile: (file: string) => void;
 }
 
-export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: RisupStudioProps) {
+export function RisupStudio({
+  doc,
+  mode,
+  focusRequest,
+  onChange,
+  varReferences,
+  onJumpFile,
+}: RisupStudioProps) {
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [toggleMode, setToggleMode] = useState<'visual' | 'raw'>('visual');
+  const lastFocusNonceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!focusRequest || focusRequest.nonce === lastFocusNonceRef.current) return;
+    const idx = doc.prompts.findIndex((item) => item.file_path === focusRequest.file);
+    if (idx >= 0) {
+      lastFocusNonceRef.current = focusRequest.nonce;
+      setSelectedIdx(idx);
+    }
+  }, [focusRequest, doc.prompts]);
 
   const visiblePrompts = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -47,6 +66,14 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
   }, [doc.prompts, query]);
 
   const toggleItems = useMemo(() => parseToggleLines(doc.toggles), [doc.toggles]);
+
+  const visibleToggleEntries = useMemo(
+    () =>
+      toggleItems
+        .map((item, idx) => ({ item, idx }))
+        .filter(({ item }) => !(item.type === 'raw' && item.line.trim() === '')),
+    [toggleItems],
+  );
 
   const updateToggleItems = (next: ToggleItem[]) => {
     onChange((p) => ({ ...p, toggles: serializeToggleLines(next) }));
@@ -89,7 +116,11 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
                   onClick={() =>
                     updateToggleItems([
                       ...toggleItems,
-                      { type: 'toggle', key: `opt_${toggleItems.length + 1}`, label: '새 스위치' },
+                      {
+                        type: 'toggle',
+                        key: `opt_${visibleToggleEntries.length + 1}`,
+                        label: '새 스위치',
+                      },
                     ])
                   }
                 >
@@ -104,7 +135,7 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
                       ...toggleItems,
                       {
                         type: 'select',
-                        key: `mode_${toggleItems.length + 1}`,
+                        key: `mode_${visibleToggleEntries.length + 1}`,
                         label: '선택 옵션',
                         options: ['기본', '상세'],
                       },
@@ -129,20 +160,11 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
               </div>
 
               <div className="recent-list">
-                {toggleItems.length === 0 && (
+                {visibleToggleEntries.length === 0 && (
                   <div className="empty-state">정의된 커스텀 토글이 없습니다.</div>
                 )}
-                {toggleItems.map((item, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '10px 6px',
-                      borderBottom: '1px solid var(--hairline)',
-                    }}
-                  >
+                {visibleToggleEntries.map(({ item, idx }) => (
+                  <div key={`${item.type}-${idx}`} className="toggle-row">
                     <span className="doc-kind-text" style={{ width: 72 }}>
                       {item.type}
                     </span>
@@ -170,18 +192,17 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
                           }}
                         />
                         {item.type === 'select' && (
-                          <input
-                            aria-label="선택지 목록"
-                            className="text-input"
-                            value={item.options.join(', ')}
-                            onChange={(e) => {
+                          <DraftListInput
+                            ariaLabel="선택지 목록"
+                            values={item.options}
+                            preserveEmpty
+                            onCommit={(options) => {
                               const copy = [...toggleItems];
                               copy[idx] = {
                                 ...item,
-                                options: e.target.value
-                                  .split(',')
-                                  .map((s) => s.trim())
-                                  .filter(Boolean),
+                                options,
+                                hasOptionsDelimiter:
+                                  options.length > 0 ? true : item.hasOptionsDelimiter,
                               };
                               updateToggleItems(copy);
                             }}
@@ -196,6 +217,17 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
                         onChange={(e) => {
                           const copy = [...toggleItems];
                           copy[idx] = { ...item, value: e.target.value };
+                          updateToggleItems(copy);
+                        }}
+                      />
+                    ) : item.type === 'raw' ? (
+                      <input
+                        aria-label="원문 줄"
+                        className="text-input mono"
+                        value={item.line}
+                        onChange={(e) => {
+                          const copy = [...toggleItems];
+                          copy[idx] = { type: 'raw', line: e.target.value };
                           updateToggleItems(copy);
                         }}
                       />
@@ -248,20 +280,21 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
   };
 
   const addPrompt = () => {
-    onChange((prev) => {
-      const next: PromptBlockItem = {
-        id: `prompt_${String(prev.prompts.length + 1).padStart(3, '0')}`,
-        file_path: '',
-        type: 'plain',
-        type2: 'normal',
-        role: 'system',
-        name: '새 프롬프트 블록',
-        text: '',
-      };
-      const prompts = [...prev.prompts, next];
-      setSelectedIdx(prompts.length - 1);
-      return { ...prev, prompts };
-    });
+    const nextIdx = doc.prompts.length;
+    const next: PromptBlockItem = {
+      id: `prompt_${crypto.randomUUID().slice(0, 8)}`,
+      file_path: '',
+      type: 'plain',
+      type2: 'normal',
+      role: 'system',
+      name: '새 프롬프트 블록',
+      text: '',
+    };
+    onChange((prev) => ({
+      ...prev,
+      prompts: [...prev.prompts, next],
+    }));
+    setSelectedIdx(nextIdx);
   };
 
   const movePrompt = (idx: number, delta: -1 | 1) => {
@@ -273,7 +306,21 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
       copy.splice(target, 0, moved);
       return { ...prev, prompts: copy };
     });
-    setSelectedIdx(target);
+    setSelectedIdx((cur) => (cur === idx ? target : cur === target ? idx : cur));
+  };
+
+  const removePrompt = (idx: number) => {
+    const nextLen = doc.prompts.length - 1;
+    onChange((prev) => ({
+      ...prev,
+      prompts: prev.prompts.filter((_, i) => i !== idx),
+    }));
+    setSelectedIdx((cur) => {
+      if (nextLen <= 0) return 0;
+      if (cur === idx) return Math.min(idx, nextLen - 1);
+      if (cur > idx) return cur - 1;
+      return cur;
+    });
   };
 
   return (
@@ -296,7 +343,7 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
         <div className="master-items">
           {visiblePrompts.map(({ item, index }) => (
             <div
-              key={`${item.id}-${index}`}
+              key={item.id || item.file_path || `prompt-${index}`}
               className={`list-item${selectedIdx === index ? ' selected' : ''}`}
               onClick={() => setSelectedIdx(index)}
             >
@@ -330,12 +377,7 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
                   type="button"
                   className="icon-mini"
                   aria-label="삭제"
-                  onClick={() =>
-                    onChange((p) => ({
-                      ...p,
-                      prompts: p.prompts.filter((_, i) => i !== index),
-                    }))
-                  }
+                  onClick={() => removePrompt(index)}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -438,7 +480,7 @@ export function RisupStudio({ doc, mode, onChange, varReferences, onJumpFile }: 
             )}
 
             <CodeEditor
-              docKey={`${doc.workspace_dir}:prompt:${active.id}:${selectedIdx}`}
+              docKey={`${doc.workspace_dir}:prompt:${active.id || active.file_path}`}
               value={active.text}
               onChange={(val) => updateActive({ text: val })}
               prose

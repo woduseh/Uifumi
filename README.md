@@ -37,6 +37,9 @@ my-bot/
 ## CLI 사용법
 
 ```powershell
+# 새 평문 공방 폴더 초기화 (charx | risum | risup)
+.\target\release\uifumi.exe init .\my-bot --kind charx --name "새 작품"
+
 # 아카이브를 평문 공방 폴더로 해체
 .\target\release\uifumi.exe unpack .\character.charx .\my-bot
 
@@ -46,8 +49,11 @@ my-bot/
 # 아카이브 또는 공방 무손실 왕복 무결성 검증 (JSON Pointer + 에셋 SHA-256)
 .\target\release\uifumi.exe doctor .\character.charx .\my-bot
 
+# 두 아카이브 또는 공방 폴더 간 구조적 차이 비교
+.\target\release\uifumi.exe diff .\old.charx .\my-bot
+
 # 샌드박스 Lua + 로어북 + 2-Pass CBS + 정규식 시뮬레이션
-.\target\release\uifumi.exe simulate .\my-bot --message "도서관에 들어갔다" --mode editdisplay
+.\target\release\uifumi.exe simulate .\my-bot --message "도서관에 들어갔다" --mode editdisplay --var hp=100
 
 # 공방 전체 변수명 일괄 변경 (variables.txt · CBS · Lua 동시 갱신)
 .\target\release\uifumi.exe rename-var .\my-bot hp health
@@ -59,6 +65,9 @@ my-bot/
 
 # 평문 공방 폴더를 다시 아카이브로 제본
 .\target\release\uifumi.exe pack .\my-bot .\character-out.charx
+
+# 웹 프론트엔드 로컬 개발용 HTTP 브리지 실행 (기본 포트 4320)
+.\target\release\uifumi.exe serve --port 4320
 ```
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
@@ -67,7 +76,7 @@ my-bot/
 {
   "mcpServers": {
     "uifumi": {
-      "command": "D:\\Tools\\uifumi\\uifumi.exe",
+      "command": "C:\\path\\to\\uifumi.exe",
       "args": ["mcp"]
     }
   }
@@ -79,11 +88,12 @@ my-bot/
 ## 데스크톱 앱 개발 및 빌드
 
 ```powershell
-# 프론트엔드 정적 검사 및 빌드
+# 1. 프론트엔드 정적 검사 및 빌드 (네이티브 빌드 전 선행 필수)
 npm.cmd run check
 npm.cmd run build:web
 
-# Rust 전체 테스트 및 네이티브 릴리스 바이너리 빌드
+# 2. Rust 정적 검사, 전체 테스트 및 네이티브 릴리스 바이너리 빌드
+cargo clippy --workspace --all-targets
 cargo test --workspace
 cargo build --workspace --release
 ```

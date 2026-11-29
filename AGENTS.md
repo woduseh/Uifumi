@@ -11,7 +11,7 @@ Uifumi는 RisuAI 아티팩트(`.charx`, `.risum`, `.risup`) 전용 Windows 네�
 
 ## 검증 명령
 
-- Rust 코어·CLI 테스트: `cargo test --workspace`
-- 전체 네이티브 빌드: `cargo build --workspace --release`
-- 프론트엔드 검사 및 빌드: `npm.cmd run check && npm.cmd run build:web`
+- 프론트엔드 검사 및 빌드 (네이티브 빌드 전 선행 필수): `npm.cmd run check && npm.cmd run build:web`
+- Rust 정적 검사 및 테스트: `cargo clippy --workspace --all-targets && cargo test --workspace`
+- 전체 네이티브 릴리스 빌드: `cargo build --workspace --release`
 - 테스트는 코덱 무손실 왕복, 파서(프론트매터·섹션·CBS), 정적 진단·시뮬레이터 불변식만 간결하게 유지한다.

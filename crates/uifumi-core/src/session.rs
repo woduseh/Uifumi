@@ -4,11 +4,11 @@ use crate::{
         import_asset_files, list_workspace_assets, optimize_assets_webp, rename_workspace_asset,
         UploadedAssetBytes,
     },
-    codec_charx::parse_png_card,
-    danbooru::{search_tags, validate_tags},
+    codec_charx::has_png_card_chunk,
+    danbooru::search_tags,
     diagnose::{diagnose_document, diagnose_workspace},
     diff::diff_targets,
-    doctor::{verify_archive_roundtrip, verify_workspace_roundtrip},
+    doctor::{verify_archive_roundtrip, verify_unpacked_roundtrip, verify_workspace_roundtrip},
     refactor::rename_workspace_variable,
     simulate::{simulate_document, simulate_single_regex, simulate_workspace, SimulateRequest},
     uimori::{
@@ -20,13 +20,14 @@ use crate::{
         save_workspace_incremental, unpack_to_dir, ArtifactKind, RegexItem, WorkspaceDocument,
     },
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug, Clone)]
@@ -48,8 +49,200 @@ impl DispatchOutcome {
 
 #[derive(Default)]
 pub struct StudioSession {
-    snapshots: Mutex<HashMap<String, BTreeMap<String, Vec<u8>>>>,
+    snapshots: Mutex<HashMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
     opened_roots: Mutex<HashSet<PathBuf>>,
+    workspace_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnpackParams {
+    #[serde(alias = "source_path")]
+    source_path: String,
+    #[serde(alias = "target_dir")]
+    target_dir: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitParams {
+    #[serde(alias = "workspace_dir")]
+    workspace_dir: String,
+    kind: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceDirParams {
+    #[serde(alias = "workspace_dir")]
+    workspace_dir: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveParams {
+    #[serde(alias = "workspace_dir")]
+    workspace_dir: String,
+    document: WorkspaceDocument,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackParams {
+    #[serde(alias = "workspace_dir")]
+    workspace_dir: String,
+    #[serde(alias = "output_path")]
+    output_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UimoriPushParams {
+    #[serde(alias = "workspace_dir")]
+    workspace_dir: String,
+    #[serde(default)]
+    request: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UimoriListParams {
+    #[serde(alias = "base_url")]
+    base_url: String,
+    #[serde(default, alias = "access_token")]
+    access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UimoriPullParams {
+    #[serde(alias = "target_dir")]
+    target_dir: String,
+    #[serde(default)]
+    request: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DoctorParams {
+    #[serde(alias = "target_path")]
+    target_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameVarParams {
+    #[serde(alias = "workspace_dir")]
+    workspace_dir: String,
+    #[serde(alias = "old_name")]
+    old_name: String,
+    #[serde(alias = "new_name")]
+    new_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SimSingleRegexParams {
+    #[serde(default)]
+    rule: RegexItem,
+    #[serde(default, alias = "sample_text")]
+    sample_text: String,
+    #[serde(default = "default_user_name", alias = "user_name")]
+    user_name: String,
+    #[serde(default)]
+    document: Option<WorkspaceDocument>,
+    #[serde(default, alias = "workspace_dir")]
+    workspace_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiffParams {
+    #[serde(alias = "left_path")]
+    left_path: String,
+    #[serde(alias = "right_path")]
+    right_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnoseParams {
+    #[serde(default)]
+    document: Option<WorkspaceDocument>,
+    #[serde(default, alias = "workspace_dir")]
+    workspace_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SimulateParams {
+    #[serde(default)]
+    request: SimulateRequest,
+    #[serde(default)]
+    document: Option<WorkspaceDocument>,
+    #[serde(default, alias = "workspace_dir")]
+    workspace_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManageAssetsParams {
+    #[serde(alias = "workspace_dir")]
+    workspace_dir: String,
+    action: String,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default, alias = "custom_block")]
+    custom_block: Option<String>,
+    #[serde(default, alias = "source_paths")]
+    source_paths: Vec<String>,
+    #[serde(default, alias = "convert_webp")]
+    convert_webp: bool,
+    #[serde(default)]
+    subdir: Option<String>,
+    #[serde(default)]
+    items: Vec<UploadedAssetBytes>,
+    #[serde(default, alias = "rel_path")]
+    rel_path: Option<String>,
+    #[serde(default, alias = "new_name")]
+    new_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DanbooruParams {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default = "default_danbooru_limit")]
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+struct InspectPathParams {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenInOsParams {
+    #[serde(alias = "workspace_dir")]
+    workspace_dir: String,
+    target: String,
+}
+
+fn default_user_name() -> String {
+    "User".into()
+}
+
+fn default_danbooru_limit() -> usize {
+    25
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+    serde_json::from_value(params).map_err(|e| format!("파라미터 파싱 오류: {e}"))
 }
 
 impl StudioSession {
@@ -57,21 +250,43 @@ impl StudioSession {
         Self::default()
     }
 
+    fn workspace_lock(&self, workspace_dir: &str) -> Arc<Mutex<()>> {
+        let key = canonical_or_raw(Path::new(workspace_dir));
+        let mut locks = self
+            .workspace_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn with_workspace_lock<T>(&self, workspace_dir: &str, f: impl FnOnce() -> T) -> T {
+        let lock = self.workspace_lock(workspace_dir);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
     pub fn register_workspace(&self, workspace_dir: &str, doc: Option<&WorkspaceDocument>) {
         let root = canonical_or_raw(Path::new(workspace_dir));
-        if let Ok(mut roots) = self.opened_roots.lock() {
-            roots.insert(root);
-        }
+        self.opened_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(root);
         if let Some(d) = doc {
             self.store_snapshot(workspace_dir, d);
         }
     }
 
     pub fn store_snapshot(&self, workspace_dir: &str, doc: &WorkspaceDocument) {
+        let key = canonical_or_raw(Path::new(workspace_dir));
         if let Ok(snap) = materialize_workspace_files(doc) {
-            if let Ok(mut guard) = self.snapshots.lock() {
-                guard.insert(workspace_dir.to_string(), snap);
-            }
+            self.snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, snap);
         }
     }
 
@@ -85,9 +300,10 @@ impl StudioSession {
         if !full_canon.starts_with(&ws_canon) {
             return false;
         }
-        let Ok(roots) = self.opened_roots.lock() else {
-            return false;
-        };
+        let roots = self
+            .opened_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         roots
             .iter()
             .any(|root| ws_canon == *root || ws_canon.starts_with(root))
@@ -102,185 +318,209 @@ impl StudioSession {
         let Ok(doc) = load_workspace(Path::new(workspace_dir)) else {
             return (None, changed);
         };
+        let key = canonical_or_raw(Path::new(workspace_dir));
         if let Ok(next_snap) = materialize_workspace_files(&doc) {
-            if let Ok(mut guard) = self.snapshots.lock() {
-                if let Some(prev) = guard.get(workspace_dir) {
-                    for (k, v) in &next_snap {
-                        if prev.get(k) != Some(v) {
-                            changed.push(k.clone());
-                        }
+            let mut guard = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.get(&key) {
+                for (k, v) in &next_snap {
+                    if prev.get(k) != Some(v) {
+                        changed.push(k.clone());
                     }
-                    for k in prev.keys() {
-                        if !next_snap.contains_key(k) {
-                            changed.push(k.clone());
-                        }
-                    }
-                } else {
-                    changed.extend(next_snap.keys().cloned());
                 }
-                guard.insert(workspace_dir.to_string(), next_snap);
+                for k in prev.keys() {
+                    if !next_snap.contains_key(k) {
+                        changed.push(k.clone());
+                    }
+                }
+            } else {
+                changed.extend(next_snap.keys().cloned());
             }
+            guard.insert(key, next_snap);
         }
         (Some(doc), changed)
     }
 
-    pub fn dispatch_with_meta(&self, cmd: &str, params: Value) -> Result<DispatchOutcome, String> {
-        let get_val = |camel: &str, snake: &str| -> Option<&Value> {
-            params.get(camel).or_else(|| params.get(snake))
-        };
-        let get_str = |camel: &str, snake: &str| -> Result<String, String> {
-            get_val(camel, snake)
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .ok_or_else(|| format!("필수 파라미터 누락: {camel}"))
-        };
+    fn outcome_with_refresh(
+        &self,
+        workspace_dir: &str,
+        mut value: Value,
+        extra_paths: Vec<String>,
+    ) -> DispatchOutcome {
+        let (doc, written) = self.refresh_after_disk_mutation(workspace_dir, extra_paths);
+        attach_document(&mut value, doc);
+        DispatchOutcome {
+            value,
+            opened_workspace: None,
+            self_written_paths: written,
+        }
+    }
 
+    pub fn dispatch_with_meta(&self, cmd: &str, params: Value) -> Result<DispatchOutcome, String> {
         match cmd {
             "open_archive_unpack" => {
-                let src = get_str("sourcePath", "source_path")?;
-                let dst = get_str("targetDir", "target_dir")?;
-                let summary =
-                    unpack_to_dir(Path::new(&src), Path::new(&dst)).map_err(|e| e.to_string())?;
-                let doc = load_workspace(Path::new(&dst)).ok();
-                self.register_workspace(&dst, doc.as_ref());
-                let roundtrip = verify_archive_roundtrip(Path::new(&src)).ok();
-                let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
-                if let (Some(obj), Some(rt)) = (val.as_object_mut(), roundtrip) {
-                    obj.insert(
-                        "roundtrip".into(),
-                        serde_json::to_value(rt).unwrap_or(Value::Null),
-                    );
-                }
-                Ok(DispatchOutcome {
-                    value: val,
-                    opened_workspace: Some(dst),
-                    self_written_paths: Vec::new(),
+                let p: UnpackParams = parse_params(params)?;
+                self.with_workspace_lock(&p.target_dir, || {
+                    let src = Path::new(&p.source_path);
+                    let dst = Path::new(&p.target_dir);
+                    let summary = unpack_to_dir(src, dst).map_err(|e| e.to_string())?;
+                    let doc = load_workspace(dst).ok();
+                    self.register_workspace(&p.target_dir, doc.as_ref());
+                    let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        match verify_unpacked_roundtrip(src, dst) {
+                            Ok(rt) => {
+                                obj.insert(
+                                    "roundtrip".into(),
+                                    serde_json::to_value(rt).unwrap_or(Value::Null),
+                                );
+                            }
+                            Err(err) => {
+                                obj.insert(
+                                    "roundtrip_error".into(),
+                                    Value::String(err.to_string()),
+                                );
+                            }
+                        }
+                    }
+                    Ok(DispatchOutcome {
+                        value: val,
+                        opened_workspace: Some(p.target_dir.clone()),
+                        self_written_paths: Vec::new(),
+                    })
                 })
             }
             "init_new_workspace" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let kind_str = get_str("kind", "kind")?;
-                let name = get_str("name", "name")?;
-                let kind = match kind_str.as_str() {
+                let p: InitParams = parse_params(params)?;
+                let kind = match p.kind.as_str() {
                     "risum" => ArtifactKind::Risum,
                     "risup" => ArtifactKind::Risup,
                     _ => ArtifactKind::Charx,
                 };
-                let doc =
-                    init_workspace(Path::new(&dir), kind, &name).map_err(|e| e.to_string())?;
-                self.register_workspace(&dir, Some(&doc));
-                Ok(DispatchOutcome {
-                    value: serde_json::to_value(doc).map_err(|e| e.to_string())?,
-                    opened_workspace: Some(dir),
-                    self_written_paths: Vec::new(),
+                self.with_workspace_lock(&p.workspace_dir, || {
+                    let doc = init_workspace(Path::new(&p.workspace_dir), kind, &p.name)
+                        .map_err(|e| e.to_string())?;
+                    self.register_workspace(&p.workspace_dir, Some(&doc));
+                    Ok(DispatchOutcome {
+                        value: serde_json::to_value(doc).map_err(|e| e.to_string())?,
+                        opened_workspace: Some(p.workspace_dir.clone()),
+                        self_written_paths: Vec::new(),
+                    })
                 })
             }
             "load_workspace" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let doc = load_workspace(Path::new(&dir)).map_err(|e| e.to_string())?;
-                self.register_workspace(&dir, Some(&doc));
-                Ok(DispatchOutcome {
-                    value: serde_json::to_value(doc).map_err(|e| e.to_string())?,
-                    opened_workspace: Some(dir),
-                    self_written_paths: Vec::new(),
+                let p: WorkspaceDirParams = parse_params(params)?;
+                self.with_workspace_lock(&p.workspace_dir, || {
+                    let doc =
+                        load_workspace(Path::new(&p.workspace_dir)).map_err(|e| e.to_string())?;
+                    self.register_workspace(&p.workspace_dir, Some(&doc));
+                    Ok(DispatchOutcome {
+                        value: serde_json::to_value(doc).map_err(|e| e.to_string())?,
+                        opened_workspace: Some(p.workspace_dir.clone()),
+                        self_written_paths: Vec::new(),
+                    })
                 })
             }
             "save_workspace" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let doc_val = params
-                    .get("document")
-                    .cloned()
-                    .ok_or_else(|| "document 파라미터가 필요합니다.".to_string())?;
-                let doc: WorkspaceDocument =
-                    serde_json::from_value(doc_val).map_err(|e| e.to_string())?;
-                let baseline = self
-                    .snapshots
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&dir).cloned());
-                let report = save_workspace_incremental(Path::new(&dir), baseline.as_ref(), &doc)
-                    .map_err(|e| e.to_string())?;
-                let self_written: Vec<String> = report
-                    .written
-                    .iter()
-                    .chain(report.deleted.iter())
-                    .cloned()
-                    .collect();
-                if let Ok(mut guard) = self.snapshots.lock() {
-                    guard.insert(dir.clone(), report.snapshot);
-                }
-                if let Ok(mut roots) = self.opened_roots.lock() {
-                    roots.insert(canonical_or_raw(Path::new(&dir)));
-                }
-                Ok(DispatchOutcome {
-                    value: json!({
-                        "ok": true,
-                        "written": report.written,
-                        "deleted": report.deleted,
-                        "document": report.document
-                    }),
-                    opened_workspace: None,
-                    self_written_paths: self_written,
+                let p: SaveParams = parse_params(params)?;
+                self.with_workspace_lock(&p.workspace_dir, || {
+                    let ws_path = Path::new(&p.workspace_dir);
+                    let key = canonical_or_raw(ws_path);
+                    let baseline = self
+                        .snapshots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                        .cloned();
+                    let report =
+                        save_workspace_incremental(ws_path, baseline.as_ref(), &p.document)
+                            .map_err(|e| e.to_string())?;
+                    let self_written: Vec<String> = report
+                        .written
+                        .iter()
+                        .chain(report.deleted.iter())
+                        .cloned()
+                        .collect();
+                    let next_key = canonical_or_raw(ws_path);
+                    self.snapshots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(next_key.clone(), report.snapshot);
+                    self.opened_roots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(next_key);
+                    Ok(DispatchOutcome {
+                        value: json!({
+                            "ok": true,
+                            "written": report.written,
+                            "deleted": report.deleted,
+                            "document": report.document
+                        }),
+                        opened_workspace: None,
+                        self_written_paths: self_written,
+                    })
                 })
             }
             "pack_workspace" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let out = get_str("outputPath", "output_path")?;
-                let report = pack_from_dir(Path::new(&dir), Path::new(&out))
+                let p: PackParams = parse_params(params)?;
+                let report = pack_from_dir(Path::new(&p.workspace_dir), Path::new(&p.output_path))
                     .map_err(|e| e.to_string())?;
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(report).map_err(|e| e.to_string())?,
                 ))
             }
             "push_to_uimori" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let req_val = params.get("request").cloned().unwrap_or_else(|| json!({}));
+                let p: UimoriPushParams = parse_params(params)?;
                 let req: UimoriPushRequest =
-                    serde_json::from_value(req_val).map_err(|e| e.to_string())?;
-                let result = push_to_uimori(Path::new(&dir), &req).map_err(|e| e.to_string())?;
-                Ok(DispatchOutcome::ok(
-                    serde_json::to_value(result).map_err(|e| e.to_string())?,
-                ))
+                    serde_json::from_value(if p.request.is_null() { json!({}) } else { p.request })
+                        .map_err(|e| e.to_string())?;
+                self.with_workspace_lock(&p.workspace_dir, || {
+                    let result = push_to_uimori(Path::new(&p.workspace_dir), &req)
+                        .map_err(|e| e.to_string())?;
+                    Ok(DispatchOutcome::ok(
+                        serde_json::to_value(result).map_err(|e| e.to_string())?,
+                    ))
+                })
             }
             "list_uimori_library" => {
-                let base_url = get_str("baseUrl", "base_url")?;
-                let token = get_val("accessToken", "access_token")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                let items = list_uimori_library(&base_url, token).map_err(|e| e.to_string())?;
+                let p: UimoriListParams = parse_params(params)?;
+                let token = p.access_token.as_deref().filter(|s| !s.trim().is_empty());
+                let items = list_uimori_library(&p.base_url, token).map_err(|e| e.to_string())?;
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(items).map_err(|e| e.to_string())?,
                 ))
             }
             "pull_from_uimori" => {
-                let target_dir = get_str("targetDir", "target_dir")?;
-                let req_val = params.get("request").cloned().unwrap_or_else(|| json!({}));
+                let p: UimoriPullParams = parse_params(params)?;
                 let req: UimoriPullRequest =
-                    serde_json::from_value(req_val).map_err(|e| e.to_string())?;
-                let out =
-                    pull_from_uimori(&req, Path::new(&target_dir)).map_err(|e| e.to_string())?;
-                let doc = load_workspace(Path::new(&target_dir)).ok();
-                self.register_workspace(&target_dir, doc.as_ref());
-                Ok(DispatchOutcome {
-                    value: serde_json::to_value(out).map_err(|e| e.to_string())?,
-                    opened_workspace: Some(target_dir),
-                    self_written_paths: Vec::new(),
+                    serde_json::from_value(if p.request.is_null() { json!({}) } else { p.request })
+                        .map_err(|e| e.to_string())?;
+                self.with_workspace_lock(&p.target_dir, || {
+                    let out = pull_from_uimori(&req, Path::new(&p.target_dir))
+                        .map_err(|e| e.to_string())?;
+                    let doc = load_workspace(Path::new(&p.target_dir)).ok();
+                    self.register_workspace(&p.target_dir, doc.as_ref());
+                    Ok(DispatchOutcome {
+                        value: serde_json::to_value(out).map_err(|e| e.to_string())?,
+                        opened_workspace: Some(p.target_dir.clone()),
+                        self_written_paths: Vec::new(),
+                    })
                 })
             }
             "get_uimori_link" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let link = get_uimori_link(Path::new(&dir));
+                let p: WorkspaceDirParams = parse_params(params)?;
+                let link = get_uimori_link(Path::new(&p.workspace_dir));
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(link).map_err(|e| e.to_string())?,
                 ))
             }
             "doctor_target" => {
-                let target = get_str("targetPath", "target_path")?;
-                let p = Path::new(&target);
-                let report = if p.is_dir() {
-                    verify_workspace_roundtrip(p)
+                let p: DoctorParams = parse_params(params)?;
+                let path = Path::new(&p.target_path);
+                let report = if path.is_dir() {
+                    verify_workspace_roundtrip(path)
                 } else {
-                    verify_archive_roundtrip(p)
+                    verify_archive_roundtrip(path)
                 }
                 .map_err(|e| e.to_string())?;
                 Ok(DispatchOutcome::ok(
@@ -288,97 +528,83 @@ impl StudioSession {
                 ))
             }
             "rename_variable" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let old_name = get_str("oldName", "old_name")?;
-                let new_name = get_str("newName", "new_name")?;
-                let report = rename_workspace_variable(Path::new(&dir), &old_name, &new_name)
+                let p: RenameVarParams = parse_params(params)?;
+                self.with_workspace_lock(&p.workspace_dir, || {
+                    let report = rename_workspace_variable(
+                        Path::new(&p.workspace_dir),
+                        &p.old_name,
+                        &p.new_name,
+                    )
                     .map_err(|e| e.to_string())?;
-                let extra = report.updated_files.clone();
-                let (doc, written) = self.refresh_after_disk_mutation(&dir, extra);
-                let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
-                if let (Some(obj), Some(d)) = (val.as_object_mut(), doc) {
-                    obj.insert(
-                        "document".into(),
-                        serde_json::to_value(d).unwrap_or(Value::Null),
-                    );
-                }
-                Ok(DispatchOutcome {
-                    value: val,
-                    opened_workspace: None,
-                    self_written_paths: written,
+                    let extra = report.updated_files.clone();
+                    let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
+                    Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
                 })
             }
             "simulate_single_regex" => {
-                let rule_val = params.get("rule").cloned().unwrap_or_else(|| json!({}));
-                let rule: RegexItem =
-                    serde_json::from_value(rule_val).map_err(|e| e.to_string())?;
-                let sample = get_val("sampleText", "sample_text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let user_name = get_val("userName", "user_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("User");
-                let doc = if let Some(doc_val) = params.get("document").filter(|v| !v.is_null()) {
-                    serde_json::from_value::<WorkspaceDocument>(doc_val.clone())
-                        .map_err(|e| e.to_string())?
-                } else {
-                    let dir = get_str("workspaceDir", "workspace_dir")?;
-                    load_workspace(Path::new(&dir)).map_err(|e| e.to_string())?
+                let p: SimSingleRegexParams = parse_params(params)?;
+                let doc = match p.document {
+                    Some(d) => d,
+                    None => {
+                        let dir = p
+                            .workspace_dir
+                            .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
+                        load_workspace(Path::new(&dir)).map_err(|e| e.to_string())?
+                    }
                 };
                 let out = simulate_single_regex(
                     &doc,
-                    &rule,
-                    sample,
-                    user_name,
+                    &p.rule,
+                    &p.sample_text,
+                    &p.user_name,
                     &BTreeMap::new(),
                     &BTreeMap::new(),
                 )?;
                 Ok(DispatchOutcome::ok(json!({ "output": out })))
             }
             "diff_targets" => {
-                let left = get_str("leftPath", "left_path")?;
-                let right = get_str("rightPath", "right_path")?;
-                let report = diff_targets(Path::new(&left), Path::new(&right))
+                let p: DiffParams = parse_params(params)?;
+                let report = diff_targets(Path::new(&p.left_path), Path::new(&p.right_path))
                     .map_err(|e| e.to_string())?;
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(report).map_err(|e| e.to_string())?,
                 ))
             }
             "diagnose_workspace" => {
-                let report = if let Some(doc_val) = params.get("document").filter(|v| !v.is_null())
-                {
-                    let doc: WorkspaceDocument =
-                        serde_json::from_value(doc_val.clone()).map_err(|e| e.to_string())?;
-                    diagnose_document(&doc)
-                } else {
-                    let dir = get_str("workspaceDir", "workspace_dir")?;
-                    diagnose_workspace(Path::new(&dir)).map_err(|e| e.to_string())?
+                let p: DiagnoseParams = parse_params(params)?;
+                let report = match p.document {
+                    Some(doc) => diagnose_document(&doc),
+                    None => {
+                        let dir = p
+                            .workspace_dir
+                            .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
+                        diagnose_workspace(Path::new(&dir)).map_err(|e| e.to_string())?
+                    }
                 };
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(report).map_err(|e| e.to_string())?,
                 ))
             }
             "simulate_workspace" => {
-                let req_val = params.get("request").cloned().unwrap_or_else(|| json!({}));
-                let req: SimulateRequest =
-                    serde_json::from_value(req_val).map_err(|e| e.to_string())?;
-                let out = if let Some(doc_val) = params.get("document").filter(|v| !v.is_null()) {
-                    let doc: WorkspaceDocument =
-                        serde_json::from_value(doc_val.clone()).map_err(|e| e.to_string())?;
-                    simulate_document(&doc, &req)
-                } else {
-                    let dir = get_str("workspaceDir", "workspace_dir")?;
-                    simulate_workspace(Path::new(&dir), &req).map_err(|e| e.to_string())?
+                let p: SimulateParams = parse_params(params)?;
+                let out = match p.document {
+                    Some(doc) => simulate_document(&doc, &p.request),
+                    None => {
+                        let dir = p
+                            .workspace_dir
+                            .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
+                        simulate_workspace(Path::new(&dir), &p.request)
+                            .map_err(|e| e.to_string())?
+                    }
                 };
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(out).map_err(|e| e.to_string())?,
                 ))
             }
             "manage_assets" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let action = get_str("action", "action")?;
-                let ws = Path::new(&dir);
-                match action.as_str() {
+                let p: ManageAssetsParams = parse_params(params)?;
+                let ws = Path::new(&p.workspace_dir);
+                match p.action.as_str() {
                     "list" => Ok(DispatchOutcome::ok(
                         serde_json::to_value(list_workspace_assets(ws).map_err(|e| e.to_string())?)
                             .map_err(|e| e.to_string())?,
@@ -387,151 +613,89 @@ impl StudioSession {
                         serde_json::to_value(analyze_asset_wizard(ws).map_err(|e| e.to_string())?)
                             .map_err(|e| e.to_string())?,
                     )),
-                    "optimize_webp" => {
+                    "optimize_webp" => self.with_workspace_lock(&p.workspace_dir, || {
                         let report = optimize_assets_webp(ws).map_err(|e| e.to_string())?;
                         let mut extra = report.updated_files.clone();
-                        for detail in &report.details {
-                            if let Some((old_p, rest)) = detail.split_once(" -> ") {
-                                extra.push(old_p.trim().to_string());
-                                if let Some((new_p, _)) = rest.split_once(" (") {
-                                    extra.push(new_p.trim().to_string());
-                                }
-                            }
+                        for (old_p, new_p) in &report.renamed_paths {
+                            extra.push(old_p.clone());
+                            extra.push(new_p.clone());
                         }
-                        let (doc, written) = self.refresh_after_disk_mutation(&dir, extra);
-                        let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
-                        attach_document(&mut val, doc);
-                        Ok(DispatchOutcome {
-                            value: val,
-                            opened_workspace: None,
-                            self_written_paths: written,
-                        })
-                    }
-                    "apply_wizard" => {
-                        let target = get_val("target", "target")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("global_note");
-                        let custom =
-                            get_val("customBlock", "custom_block").and_then(|v| v.as_str());
-                        let block =
-                            apply_asset_wizard(ws, target, custom).map_err(|e| e.to_string())?;
-                        let (doc, written) = self.refresh_after_disk_mutation(&dir, Vec::new());
-                        let mut val = json!({ "block": block });
-                        attach_document(&mut val, doc);
-                        Ok(DispatchOutcome {
-                            value: val,
-                            opened_workspace: None,
-                            self_written_paths: written,
-                        })
-                    }
-                    "import_files" => {
-                        let paths: Vec<String> = get_val("sourcePaths", "source_paths")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let convert_webp = get_val("convertWebp", "convert_webp")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let subdir = get_val("subdir", "subdir")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("other");
-                        let report = import_asset_files(ws, &paths, subdir, convert_webp)
+                        let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
+                        Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
+                    }),
+                    "apply_wizard" => self.with_workspace_lock(&p.workspace_dir, || {
+                        let target = p.target.as_deref().unwrap_or("global_note");
+                        let block = apply_asset_wizard(ws, target, p.custom_block.as_deref())
+                            .map_err(|e| e.to_string())?;
+                        Ok(self.outcome_with_refresh(
+                            &p.workspace_dir,
+                            json!({ "block": block }),
+                            Vec::new(),
+                        ))
+                    }),
+                    "import_files" => self.with_workspace_lock(&p.workspace_dir, || {
+                        let subdir = p.subdir.as_deref().unwrap_or("other");
+                        let report =
+                            import_asset_files(ws, &p.source_paths, subdir, p.convert_webp)
+                                .map_err(|e| e.to_string())?;
+                        let extra = report.imported.clone();
+                        let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
+                        Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
+                    }),
+                    "import_bytes" => self.with_workspace_lock(&p.workspace_dir, || {
+                        let subdir = p.subdir.as_deref().unwrap_or("other");
+                        let report = import_asset_bytes(ws, &p.items, subdir, p.convert_webp)
                             .map_err(|e| e.to_string())?;
                         let extra = report.imported.clone();
-                        let (doc, written) = self.refresh_after_disk_mutation(&dir, extra);
-                        let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
-                        attach_document(&mut val, doc);
-                        Ok(DispatchOutcome {
-                            value: val,
-                            opened_workspace: None,
-                            self_written_paths: written,
-                        })
-                    }
-                    "import_bytes" => {
-                        let items: Vec<UploadedAssetBytes> = serde_json::from_value(
-                            params.get("items").cloned().unwrap_or_else(|| json!([])),
-                        )
-                        .map_err(|e| e.to_string())?;
-                        let convert_webp = get_val("convertWebp", "convert_webp")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let subdir = get_val("subdir", "subdir")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("other");
-                        let report = import_asset_bytes(ws, &items, subdir, convert_webp)
-                            .map_err(|e| e.to_string())?;
-                        let extra = report.imported.clone();
-                        let (doc, written) = self.refresh_after_disk_mutation(&dir, extra);
-                        let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
-                        attach_document(&mut val, doc);
-                        Ok(DispatchOutcome {
-                            value: val,
-                            opened_workspace: None,
-                            self_written_paths: written,
-                        })
-                    }
+                        let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
+                        Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
+                    }),
                     "rename" => {
-                        let rel = get_str("relPath", "rel_path")?;
-                        let new_name = get_str("newName", "new_name")?;
-                        let report = rename_workspace_asset(ws, &rel, &new_name)
-                            .map_err(|e| e.to_string())?;
-                        let mut extra = vec![rel, report.path.clone()];
-                        extra.extend(report.updated_files.iter().cloned());
-                        let (doc, written) = self.refresh_after_disk_mutation(&dir, extra);
-                        let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
-                        attach_document(&mut val, doc);
-                        Ok(DispatchOutcome {
-                            value: val,
-                            opened_workspace: None,
-                            self_written_paths: written,
+                        let rel = p
+                            .rel_path
+                            .ok_or_else(|| "필수 파라미터 누락: relPath".to_string())?;
+                        let new_name = p
+                            .new_name
+                            .ok_or_else(|| "필수 파라미터 누락: newName".to_string())?;
+                        self.with_workspace_lock(&p.workspace_dir, || {
+                            let report = rename_workspace_asset(ws, &rel, &new_name)
+                                .map_err(|e| e.to_string())?;
+                            let mut extra = vec![rel.clone(), report.path.clone()];
+                            extra.extend(report.updated_files.iter().cloned());
+                            let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
+                            Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
                         })
                     }
                     "delete" => {
-                        let rel = get_str("relPath", "rel_path")?;
-                        delete_workspace_asset(ws, &rel).map_err(|e| e.to_string())?;
-                        let (doc, written) = self.refresh_after_disk_mutation(&dir, vec![rel]);
-                        let mut val = json!({ "ok": true });
-                        attach_document(&mut val, doc);
-                        Ok(DispatchOutcome {
-                            value: val,
-                            opened_workspace: None,
-                            self_written_paths: written,
+                        let rel = p
+                            .rel_path
+                            .ok_or_else(|| "필수 파라미터 누락: relPath".to_string())?;
+                        self.with_workspace_lock(&p.workspace_dir, || {
+                            delete_workspace_asset(ws, &rel).map_err(|e| e.to_string())?;
+                            Ok(self.outcome_with_refresh(
+                                &p.workspace_dir,
+                                json!({ "ok": true }),
+                                vec![rel.clone()],
+                            ))
                         })
                     }
                     other => Err(format!("지원하지 않는 에셋 작업입니다: {other}")),
                 }
             }
             "search_danbooru" => {
-                let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let category = params.get("category").and_then(|v| v.as_str());
-                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
-                let validate_arr = get_val("validateTags", "validate_tags_list")
-                    .or_else(|| params.get("validate_tags"))
-                    .and_then(|v| v.as_array());
-                let val = if let Some(tags_arr) = validate_arr {
-                    let tags: Vec<String> = tags_arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect();
-                    serde_json::to_value(validate_tags(&tags)).map_err(|e| e.to_string())?
-                } else {
-                    serde_json::to_value(search_tags(query, category, limit))
-                        .map_err(|e| e.to_string())?
-                };
-                Ok(DispatchOutcome::ok(val))
+                let p: DanbooruParams = parse_params(params)?;
+                let hits = search_tags(&p.query, p.category.as_deref(), p.limit);
+                Ok(DispatchOutcome::ok(
+                    serde_json::to_value(hits).map_err(|e| e.to_string())?,
+                ))
             }
             "inspect_dropped_path" => {
-                let raw = get_str("path", "path")?;
-                Ok(DispatchOutcome::ok(inspect_dropped_path(&raw)))
+                let p: InspectPathParams = parse_params(params)?;
+                Ok(DispatchOutcome::ok(inspect_dropped_path(&p.path)))
             }
             "open_in_os" => {
-                let dir = get_str("workspaceDir", "workspace_dir")?;
-                let target = get_str("target", "target")?;
-                open_in_os(&dir, &target);
+                let p: OpenInOsParams = parse_params(params)?;
+                open_in_os(&p.workspace_dir, &p.target)?;
                 Ok(DispatchOutcome::ok(json!({ "ok": true })))
             }
             _ => Err(format!("알 수 없는 커맨드입니다: {cmd}")),
@@ -549,7 +713,48 @@ fn attach_document(val: &mut Value, doc: Option<WorkspaceDocument>) {
 }
 
 fn canonical_or_raw(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    if p.as_os_str().is_empty() {
+        return p.to_path_buf();
+    }
+    if let Ok(canon) = fs::canonicalize(p) {
+        return canon;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        return p.to_path_buf();
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    normalized
 }
 
 fn inspect_dropped_path(raw: &str) -> Value {
@@ -581,7 +786,7 @@ fn inspect_dropped_path(raw: &str) -> Value {
         }
         if ext == "png" {
             if let Ok(bytes) = fs::read(p) {
-                if parse_png_card(&bytes).is_ok() {
+                if has_png_card_chunk(&bytes) {
                     let stem = p
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -608,25 +813,41 @@ fn inspect_dropped_path(raw: &str) -> Value {
     json!({ "kind": "unknown", "path": raw })
 }
 
-fn open_in_os(dir: &str, target: &str) {
+fn open_in_os(dir: &str, target: &str) -> Result<(), String> {
+    let dir_path = Path::new(dir);
+    if !dir_path.is_dir() {
+        return Err(format!("유효한 폴더 경로가 아닙니다: {dir}"));
+    }
     match target {
         "explorer" => {
-            let _ = Command::new("explorer.exe").arg(dir).spawn();
+            Command::new("explorer.exe")
+                .arg(dir_path)
+                .spawn()
+                .map_err(|e| format!("탐색기 실행 실패: {e}"))?;
+            Ok(())
         }
         "terminal" => {
-            let _ = Command::new("wt.exe")
-                .args(["-d", dir])
+            Command::new("wt.exe")
+                .arg("-d")
+                .arg(dir_path)
                 .spawn()
                 .or_else(|_| {
                     Command::new("powershell.exe")
-                        .args(["-NoExit", "-Command", &format!("Set-Location '{dir}'")])
+                        .current_dir(dir_path)
+                        .arg("-NoExit")
                         .spawn()
-                });
+                })
+                .map_err(|e| format!("터미널 실행 실패: {e}"))?;
+            Ok(())
         }
         "antigravity" => {
-            let _ = Command::new("agy").arg(dir).spawn();
+            Command::new("agy")
+                .arg(dir_path)
+                .spawn()
+                .map_err(|e| format!("Antigravity 실행 실패: {e}"))?;
+            Ok(())
         }
-        _ => {}
+        other => Err(format!("지원하지 않는 열기 대상입니다: {other}")),
     }
 }
 
@@ -634,17 +855,19 @@ fn open_in_os(dir: &str, target: &str) {
 mod tests {
     use super::*;
     use crate::workspace::init_workspace;
+    use std::{
+        sync::{
+            mpsc::{self, RecvTimeoutError},
+            Barrier,
+        },
+        thread,
+        time::Duration,
+    };
 
     #[test]
     fn studio_session_enforces_opened_root_and_supports_in_memory_simulation() {
-        let base = std::env::temp_dir().join(format!(
-            "uifumi_session_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let stage = tempfile::tempdir().unwrap();
+        let base = stage.path();
         let ws = base.join("demo");
         let doc = init_workspace(&ws, ArtifactKind::Charx, "Demo").unwrap();
         let outside = base.join("secret.txt");
@@ -683,6 +906,278 @@ mod tests {
                 .unwrap_or(""),
             "Hello Jaeyeon from unsaved memory"
         );
-        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_same_workspace_ops_preserve_disk_and_snapshot_consistency() {
+        let stage = tempfile::tempdir().unwrap();
+        let ws = stage.path().join("concurrent");
+        let ws_str = ws.to_string_lossy().to_string();
+        let session = Arc::new(StudioSession::new());
+
+        let init_out = session
+            .dispatch_with_meta(
+                "init_new_workspace",
+                json!({
+                    "workspaceDir": ws_str,
+                    "kind": "charx",
+                    "name": "RaceBot"
+                }),
+            )
+            .unwrap();
+        let mut base_doc: WorkspaceDocument = serde_json::from_value(init_out.value).unwrap();
+        base_doc.variables = "hp=100\n".into();
+        base_doc.first_message = "HP: {{getvar::hp}}".into();
+        let saved_out = session
+            .dispatch_with_meta(
+                "save_workspace",
+                json!({
+                    "workspaceDir": ws_str,
+                    "document": base_doc
+                }),
+            )
+            .unwrap();
+        let base_doc: WorkspaceDocument =
+            serde_json::from_value(saved_out.value["document"].clone()).unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+
+        let s_save = Arc::clone(&session);
+        let b_save = Arc::clone(&barrier);
+        let dir_save = ws_str.clone();
+        let doc_save = base_doc.clone();
+        let t_save = thread::spawn(move || {
+            b_save.wait();
+            for i in 0..12 {
+                let mut next = doc_save.clone();
+                next.description = format!("Description revision {i}");
+                next.first_message = format!("Turn {i} {{{{getvar::hp}}}}");
+                let out = s_save
+                    .dispatch_with_meta(
+                        "save_workspace",
+                        json!({
+                            "workspaceDir": dir_save,
+                            "document": next
+                        }),
+                    )
+                    .expect("concurrent save_workspace failed");
+                assert_eq!(out.value.get("ok").and_then(|v| v.as_bool()), Some(true));
+                let saved_doc: WorkspaceDocument =
+                    serde_json::from_value(out.value["document"].clone()).unwrap();
+                assert_eq!(saved_doc.manifest.name, "RaceBot");
+            }
+        });
+
+        let s_rename = Arc::clone(&session);
+        let b_rename = Arc::clone(&barrier);
+        let dir_rename = ws_str.clone();
+        let t_rename = thread::spawn(move || {
+            b_rename.wait();
+            for i in 0..12 {
+                let (old_name, new_name) = if i % 2 == 0 {
+                    ("hp", "vitality")
+                } else {
+                    ("vitality", "hp")
+                };
+                let out = s_rename
+                    .dispatch_with_meta(
+                        "rename_variable",
+                        json!({
+                            "workspaceDir": dir_rename,
+                            "oldName": old_name,
+                            "newName": new_name
+                        }),
+                    )
+                    .expect("concurrent rename_variable failed");
+                let doc: WorkspaceDocument =
+                    serde_json::from_value(out.value["document"].clone()).unwrap();
+                assert_eq!(doc.manifest.name, "RaceBot");
+            }
+        });
+
+        let s_load = Arc::clone(&session);
+        let b_load = Arc::clone(&barrier);
+        let dir_load = ws_str.clone();
+        let t_load = thread::spawn(move || {
+            b_load.wait();
+            for _ in 0..12 {
+                let out = s_load
+                    .dispatch_with_meta(
+                        "load_workspace",
+                        json!({ "workspaceDir": dir_load }),
+                    )
+                    .expect("concurrent load_workspace failed");
+                let doc: WorkspaceDocument = serde_json::from_value(out.value).unwrap();
+                assert_eq!(doc.manifest.name, "RaceBot");
+                assert_eq!(doc.kind, ArtifactKind::Charx);
+            }
+        });
+
+        let s_asset = Arc::clone(&session);
+        let b_asset = Arc::clone(&barrier);
+        let dir_asset = ws_str.clone();
+        let t_asset = thread::spawn(move || {
+            b_asset.wait();
+            for i in 0..6 {
+                let imp = s_asset
+                    .dispatch_with_meta(
+                        "manage_assets",
+                        json!({
+                            "workspaceDir": dir_asset,
+                            "action": "import_bytes",
+                            "subdir": "other",
+                            "items": [{
+                                "filename": format!("sprite_{i}.png"),
+                                "data_base64": "iVBORw0KGgo="
+                            }]
+                        }),
+                    )
+                    .expect("concurrent import_bytes failed");
+                let rel = imp.value["imported"][0].as_str().unwrap().to_string();
+
+                let ren = s_asset
+                    .dispatch_with_meta(
+                        "manage_assets",
+                        json!({
+                            "workspaceDir": dir_asset,
+                            "action": "rename",
+                            "relPath": rel,
+                            "newName": format!("sprite_ren_{i}")
+                        }),
+                    )
+                    .expect("concurrent rename asset failed");
+                let renamed_rel = ren.value["path"].as_str().unwrap().to_string();
+
+                s_asset
+                    .dispatch_with_meta(
+                        "manage_assets",
+                        json!({
+                            "workspaceDir": dir_asset,
+                            "action": "delete",
+                            "relPath": renamed_rel
+                        }),
+                    )
+                    .expect("concurrent delete asset failed");
+            }
+        });
+
+        t_save.join().unwrap();
+        t_rename.join().unwrap();
+        t_load.join().unwrap();
+        t_asset.join().unwrap();
+
+        let disk_doc = load_workspace(&ws).unwrap();
+        assert_eq!(disk_doc.manifest.name, "RaceBot");
+        assert_eq!(disk_doc.kind, ArtifactKind::Charx);
+        assert!(disk_doc.assets.is_empty());
+
+        let disk_snap = materialize_workspace_files(&disk_doc).unwrap();
+        let cached_snap = session
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(&canonical_or_raw(&ws))
+            .cloned()
+            .expect("workspace snapshot should exist");
+        assert_eq!(cached_snap, disk_snap);
+    }
+
+    #[test]
+    fn per_workspace_locks_isolate_distinct_workspaces_and_recover_from_poison() {
+        let stage = tempfile::tempdir().unwrap();
+        let ws_a = stage.path().join("ws_a");
+        let ws_b = stage.path().join("ws_b");
+        let ws_a_str = ws_a.to_string_lossy().to_string();
+        let ws_b_str = ws_b.to_string_lossy().to_string();
+        let session = Arc::new(StudioSession::new());
+
+        let pre_init_lock = session.workspace_lock(&ws_a_str);
+        session
+            .dispatch_with_meta(
+                "init_new_workspace",
+                json!({ "workspaceDir": ws_a_str, "kind": "charx", "name": "Alpha" }),
+            )
+            .unwrap();
+        let post_init_lock = session.workspace_lock(&ws_a_str);
+        assert!(Arc::ptr_eq(&pre_init_lock, &post_init_lock));
+
+        let init_b = session
+            .dispatch_with_meta(
+                "init_new_workspace",
+                json!({ "workspaceDir": ws_b_str, "kind": "charx", "name": "Beta" }),
+            )
+            .unwrap();
+        let mut doc_b: WorkspaceDocument = serde_json::from_value(init_b.value).unwrap();
+
+        let guard_a = post_init_lock.lock().unwrap();
+
+        let (b_tx, b_rx) = mpsc::channel();
+        let s_b = Arc::clone(&session);
+        let dir_b = ws_b_str.clone();
+        doc_b.first_message = "Independent save on B".into();
+        let t_b = thread::spawn(move || {
+            let res = s_b.dispatch_with_meta(
+                "save_workspace",
+                json!({ "workspaceDir": dir_b, "document": doc_b }),
+            );
+            let _ = b_tx.send(res.is_ok());
+        });
+        assert_eq!(b_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        t_b.join().unwrap();
+
+        let (diag_tx, diag_rx) = mpsc::channel();
+        let s_diag = Arc::clone(&session);
+        let dir_a_diag = ws_a_str.clone();
+        let t_diag = thread::spawn(move || {
+            let res = s_diag.dispatch_with_meta(
+                "diagnose_workspace",
+                json!({ "workspaceDir": dir_a_diag }),
+            );
+            let _ = diag_tx.send(res.is_ok());
+        });
+        assert_eq!(diag_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        t_diag.join().unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let s_wait = Arc::clone(&session);
+        let dir_a_wait = ws_a_str.clone();
+        let t_wait = thread::spawn(move || {
+            let _ = started_tx.send(());
+            let res = s_wait.dispatch_with_meta(
+                "load_workspace",
+                json!({ "workspaceDir": dir_a_wait }),
+            );
+            let _ = done_tx.send(res.is_ok());
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_millis(40)),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        drop(guard_a);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        t_wait.join().unwrap();
+
+        let poison_target = Arc::clone(&post_init_lock);
+        let _ = thread::spawn(move || {
+            let _g = poison_target.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(post_init_lock.is_poisoned());
+
+        let recovered = session
+            .dispatch_with_meta("load_workspace", json!({ "workspaceDir": ws_a_str }))
+            .expect("load_workspace should recover from poisoned workspace mutex");
+        let mut recovered_doc: WorkspaceDocument = serde_json::from_value(recovered.value).unwrap();
+        recovered_doc.description = "Recovered after poison".into();
+        session
+            .dispatch_with_meta(
+                "save_workspace",
+                json!({ "workspaceDir": ws_a_str, "document": recovered_doc }),
+            )
+            .expect("save_workspace should recover from poisoned workspace mutex");
     }
 }

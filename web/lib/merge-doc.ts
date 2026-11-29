@@ -7,7 +7,27 @@ export interface MergeResult {
 }
 
 function deepEq(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEq(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined);
+  const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!deepEq(objA[key], objB[key])) return false;
+  }
+  return true;
 }
 
 function mergeKeyedArray<T>(
@@ -29,8 +49,6 @@ function mergeKeyedArray<T>(
 
   const baseMap = new Map<string, T>();
   baseArr.forEach((item, idx) => baseMap.set(getKey(item, idx), item));
-  const currMap = new Map<string, T>();
-  currArr.forEach((item, idx) => currMap.set(getKey(item, idx), item));
   const diskMap = new Map<string, T>();
   diskArr.forEach((item, idx) => diskMap.set(getKey(item, idx), item));
 
@@ -46,7 +64,6 @@ function mergeKeyedArray<T>(
     const diskItem = diskMap.get(key);
 
     if (diskItem === undefined) {
-      // Removed on disk: drop if unchanged in GUI, otherwise keep GUI edits
       if (baseItem !== undefined && deepEq(currItem, baseItem)) {
         anyUpdated = true;
         continue;
@@ -55,23 +72,21 @@ function mergeKeyedArray<T>(
       continue;
     }
 
-    if (baseItem !== undefined && deepEq(currItem, baseItem) && !deepEq(diskItem, baseItem)) {
-      out.push(diskItem);
-      anyUpdated = true;
-    } else if (
-      baseItem !== undefined &&
-      !deepEq(currItem, baseItem) &&
-      !deepEq(diskItem, baseItem) &&
-      !deepEq(currItem, diskItem)
-    ) {
-      conflicts.push(`${sectionLabel} (${key})`);
-      out.push(currItem);
-    } else {
-      out.push(currItem);
+    if (baseItem !== undefined) {
+      const currUnchanged = deepEq(currItem, baseItem);
+      const diskUnchanged = deepEq(diskItem, baseItem);
+      if (currUnchanged && !diskUnchanged) {
+        out.push(diskItem);
+        anyUpdated = true;
+        continue;
+      }
+      if (!currUnchanged && !diskUnchanged && !deepEq(currItem, diskItem)) {
+        conflicts.push(`${sectionLabel} (${key})`);
+      }
     }
+    out.push(currItem);
   }
 
-  // Append newly added items from disk (e.g., created by external agent)
   for (let i = 0; i < diskArr.length; i++) {
     const diskItem = diskArr[i];
     const key = getKey(diskItem, i);
@@ -114,8 +129,9 @@ export function mergeExternalWorkspace(
     return c;
   };
 
-  const assetsChanged = !deepEq(current.assets, disk.assets);
-  if (assetsChanged) updatedLabels.push('에셋');
+  if (!deepEq(current.assets, disk.assets)) {
+    updatedLabels.push('에셋');
+  }
 
   const merged: WorkspaceDocument = {
     workspace_dir: disk.workspace_dir,

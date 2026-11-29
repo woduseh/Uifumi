@@ -8,34 +8,21 @@ import {
   SlidersHorizontal,
   Smartphone,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
-import { simulateWorkspace } from '../lib/api';
-import { buildPreviewSrcDoc, renderPreviewHtml } from '../lib/preview-render';
-import { parseToggleLines } from '../lib/toggle-model';
-import type { DiagnosisReport, SimulateResult, WorkspaceDocument } from '../lib/types';
+import { useMemo, useState } from 'react';
+import { usePreviewSimulation } from '../hooks/usePreviewSimulation';
+import { parseDefaultVars, parseToggleLines } from '../lib/toggle-model';
+import type { DiagnosisReport, ThemeMode, WorkspaceDocument } from '../lib/types';
+import { PreviewFrame } from './PreviewFrame';
 
 interface PreviewWorkspaceProps {
   doc: WorkspaceDocument;
   diagnosis: DiagnosisReport | null;
-  theme: 'light' | 'dark';
+  theme: ThemeMode;
   greetingIndex: number;
   onChangeGreetingIndex: (idx: number) => void;
   onEditGreeting: (idx: number) => void;
   onSwitchToDock: () => void;
   onClose: () => void;
-}
-
-function parseDefaultVarsClient(raw: string): Record<string, string> {
-  const map: Record<string, string> = {};
-  for (const line of raw.split('\n')) {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) continue;
-    const eq = t.indexOf('=');
-    if (eq > 0) {
-      map[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
-    }
-  }
-  return map;
 }
 
 export function PreviewWorkspace({
@@ -54,12 +41,9 @@ export function PreviewWorkspace({
   const [varOverrides, setVarOverrides] = useState<Record<string, string>>({});
   const [toggleOverrides, setToggleOverrides] = useState<Record<string, string>>({});
   const [newVarName, setNewVarName] = useState('');
-  const [simResult, setSimResult] = useState<SimulateResult | null>(null);
-
-  const safeIndex = greetingIndex >= 0 && greetingIndex < doc.greetings.length ? greetingIndex : -1;
 
   const baseVars = useMemo(() => {
-    const defaults = parseDefaultVarsClient(doc.variables);
+    const defaults = parseDefaultVars(doc.variables);
     for (const key of Object.keys(diagnosis?.var_references ?? {})) {
       if (!(key in defaults)) defaults[key] = '';
     }
@@ -84,45 +68,13 @@ export function PreviewWorkspace({
     return { ...out, ...toggleOverrides };
   }, [toggleItems, toggleOverrides]);
 
-  const previewSource = useMemo(() => {
-    if (safeIndex >= 0 && doc.greetings[safeIndex]) {
-      return doc.greetings[safeIndex].content;
-    }
-    return doc.first_message || doc.description;
-  }, [doc, safeIndex]);
-
-  useEffect(() => {
-    let cancelled = false;
-    simulateWorkspace(
-      doc.workspace_dir,
-      {
-        message: '',
-        mode: 'editdisplay',
-        user_name: userName.trim() || 'User',
-        variables: mergedVars,
-        toggles: mergedToggles,
-        input_text: previewSource,
-      },
-      doc,
-    )
-      .then((res) => {
-        if (!cancelled) setSimResult(res);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [doc, previewSource, userName, mergedVars, mergedToggles]);
-
-  const rendered = useMemo(() => {
-    const text = simResult ? simResult.after_regex : previewSource;
-    return renderPreviewHtml(text, doc.background_html, doc.workspace_dir, doc.assets);
-  }, [simResult, previewSource, doc.background_html, doc.workspace_dir, doc.assets]);
-
-  const frameSrcDoc = useMemo(
-    () => buildPreviewSrcDoc(rendered.html, rendered.rawCss, theme, viewport),
-    [rendered.html, rendered.rawCss, theme, viewport],
-  );
+  const { safeIndex, rendered } = usePreviewSimulation({
+    doc,
+    greetingIndex,
+    userName,
+    variables: mergedVars,
+    toggles: mergedToggles,
+  });
 
   const varKeys = useMemo(() => Object.keys(mergedVars).sort(), [mergedVars]);
   const labCount = varKeys.length + toggleItems.length;
@@ -151,7 +103,7 @@ export function PreviewWorkspace({
           >
             <option value={-1}>첫 메시지 (기본)</option>
             {doc.greetings.map((g, idx) => (
-              <option key={`${g.file_path}-${idx}`} value={idx}>
+              <option key={g.id || g.file_path || `greet-${idx}`} value={idx}>
                 대체 인사말 {idx + 1}
               </option>
             ))}
@@ -349,13 +301,14 @@ export function PreviewWorkspace({
               <span>{safeIndex >= 0 ? `대체 인사말 ${safeIndex + 1}` : '첫 메시지'}</span>
             </div>
           )}
-          <iframe
+          <PreviewFrame
             title={
               viewport === 'mobile' ? '모바일 첫 메시지 미리보기' : '데스크톱 첫 메시지 미리보기'
             }
-            className="preview-iframe"
-            sandbox="allow-same-origin"
-            srcDoc={frameSrcDoc}
+            html={rendered.html}
+            rawCss={rendered.rawCss}
+            theme={theme}
+            layout={viewport}
           />
         </div>
       </div>

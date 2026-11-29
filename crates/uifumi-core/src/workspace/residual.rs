@@ -1,0 +1,123 @@
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+pub(crate) fn strip_promoted_charx(
+    card: &mut Value,
+    module_json: &mut Option<Value>,
+    present_keys: &mut BTreeSet<String>,
+) {
+    if let Some(data) = card.get_mut("data").and_then(|v| v.as_object_mut()) {
+        for key in [
+            "name",
+            "description",
+            "first_mes",
+            "post_history_instructions",
+            "creator_notes",
+            "mes_example",
+            "creator",
+            "character_version",
+            "tags",
+            "alternate_greetings",
+            "character_book",
+            "assets",
+        ] {
+            if data.remove(key).is_some() {
+                present_keys.insert(format!("card.{key}"));
+            }
+        }
+        if let Some(risu) = data
+            .get_mut("extensions")
+            .and_then(|v| v.get_mut("risuai"))
+            .and_then(|v| v.as_object_mut())
+        {
+            for key in [
+                "backgroundHTML",
+                "defaultVariables",
+                "customScripts",
+                "triggerscript",
+                "virtualscript",
+            ] {
+                if risu.remove(key).is_some() {
+                    present_keys.insert(format!("card.risuai.{key}"));
+                }
+            }
+        }
+    }
+
+    if let Some(mod_val) = module_json.as_mut() {
+        let target = if mod_val.get("module").is_some() {
+            mod_val.get_mut("module")
+        } else {
+            Some(mod_val)
+        };
+        if let Some(m) = target.and_then(|v| v.as_object_mut()) {
+            for key in [
+                "lorebook",
+                "regex",
+                "trigger",
+                "lowLevelAccess",
+                "hideIcon",
+                "customModuleToggle",
+            ] {
+                if m.remove(key).is_some() {
+                    present_keys.insert(format!("charx.module.{key}"));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn strip_promoted_risum(module_json: &mut Value, present_keys: &mut BTreeSet<String>) {
+    let target = if module_json.get("module").is_some() {
+        module_json.get_mut("module")
+    } else {
+        Some(module_json)
+    };
+    if let Some(m) = target.and_then(|v| v.as_object_mut()) {
+        for key in [
+            "name",
+            "description",
+            "id",
+            "namespace",
+            "lorebook",
+            "regex",
+            "trigger",
+            "lowLevelAccess",
+            "hideIcon",
+            "defaultVariables",
+            "customModuleToggle",
+            "backgroundEmbedding",
+            "assets",
+        ] {
+            if m.remove(key).is_some() {
+                present_keys.insert(format!("risum.{key}"));
+            }
+        }
+    }
+}
+
+pub(crate) fn strip_promoted_risup(preset: &mut Value, present_keys: &mut BTreeSet<String>) {
+    if let Some(obj) = preset.as_object_mut() {
+        for key in [
+            "name",
+            "mainPrompt",
+            "jailbreak",
+            "globalNote",
+            "temperature",
+            "maxContext",
+            "maxResponse",
+            "frequencyPenalty",
+            "PresensePenalty",
+            "aiModel",
+            "formatingOrder",
+            "customPromptTemplateToggle",
+            "templateDefaultVariables",
+            "promptTemplate",
+            "regex",
+        ] {
+            if obj.remove(key).is_some() {
+                present_keys.insert(format!("risup.{key}"));
+            }
+        }
+    }
+}

@@ -15,12 +15,18 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { DiagnosisReport, UimoriLinkState, WorkspaceDocument } from '../lib/types';
+import type {
+  DiagnosisReport,
+  SaveState,
+  ThemeMode,
+  UimoriLinkState,
+  WorkspaceDocument,
+} from '../lib/types';
 
 interface StudioHeaderProps {
   doc: WorkspaceDocument | null;
-  saveState: 'saved' | 'saving' | 'dirty';
-  theme: 'light' | 'dark';
+  saveState: SaveState;
+  theme: ThemeMode;
   previewOpen: boolean;
   diagnosticsOpen: boolean;
   onboardingOpen: boolean;
@@ -78,8 +84,17 @@ export function StudioHeader({
         setMenuOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+      }
+    };
     window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [menuOpen]);
 
   const issueCount = (diagnosis?.error_count ?? 0) + (diagnosis?.warning_count ?? 0);
@@ -107,7 +122,7 @@ export function StudioHeader({
               value={doc.manifest.name}
               onChange={(e) => onRename(e.target.value)}
             />
-            <span className="doc-kind-text">{doc.kind.toUpperCase()}</span>
+            <span className="doc-kind-text header-doc-kind">{doc.kind.toUpperCase()}</span>
             <span className="save-state-text">
               {saveState === 'saving' ? '저장 중' : saveState === 'dirty' ? '변경 있음' : '저장됨'}
             </span>

@@ -1,12 +1,12 @@
 import { Maximize2, X } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
-import { simulateWorkspace } from '../lib/api';
-import { buildPreviewSrcDoc, renderPreviewHtml } from '../lib/preview-render';
-import type { SimulateResult, WorkspaceDocument } from '../lib/types';
+import { useState } from 'react';
+import { usePreviewSimulation } from '../hooks/usePreviewSimulation';
+import type { ThemeMode, WorkspaceDocument } from '../lib/types';
+import { PreviewFrame } from './PreviewFrame';
 
 interface PreviewDockProps {
   doc: WorkspaceDocument;
-  theme: 'light' | 'dark';
+  theme: ThemeMode;
   greetingIndex: number;
   onChangeGreetingIndex: (idx: number) => void;
   onExpandFullscreen: () => void;
@@ -22,52 +22,7 @@ export function PreviewDock({
   onClose,
 }: PreviewDockProps) {
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
-  const [simResult, setSimResult] = useState<SimulateResult | null>(null);
-
-  const safeIndex = greetingIndex >= 0 && greetingIndex < doc.greetings.length ? greetingIndex : -1;
-
-  const previewSource = useMemo(() => {
-    if (safeIndex >= 0 && doc.greetings[safeIndex]) {
-      return doc.greetings[safeIndex].content;
-    }
-    return doc.first_message || doc.description;
-  }, [doc, safeIndex]);
-
-  useEffect(() => {
-    let cancelled = false;
-    simulateWorkspace(
-      doc.workspace_dir,
-      {
-        message: '',
-        mode: 'editdisplay',
-        input_text: previewSource,
-      },
-      doc,
-    )
-      .then((res) => {
-        if (!cancelled) setSimResult(res);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [doc, previewSource]);
-
-  const rendered = useMemo(() => {
-    const text = simResult ? simResult.after_regex : previewSource;
-    return renderPreviewHtml(text, doc.background_html, doc.workspace_dir, doc.assets);
-  }, [simResult, previewSource, doc.background_html, doc.workspace_dir, doc.assets]);
-
-  const dockSrcDoc = useMemo(
-    () =>
-      buildPreviewSrcDoc(
-        rendered.html,
-        rendered.rawCss,
-        theme,
-        viewport === 'mobile' ? 'mobile' : 'dock',
-      ),
-    [rendered.html, rendered.rawCss, theme, viewport],
-  );
+  const { safeIndex, rendered } = usePreviewSimulation({ doc, greetingIndex });
 
   return (
     <aside className="right-dock" aria-label="실시간 미리보기 독">
@@ -101,7 +56,7 @@ export function PreviewDock({
           >
             <option value={-1}>첫 메시지</option>
             {doc.greetings.map((g, idx) => (
-              <option key={`${g.file_path}-${idx}`} value={idx}>
+              <option key={g.id || g.file_path || `greet-${idx}`} value={idx}>
                 대체 인사말 {idx + 1}
               </option>
             ))}
@@ -130,11 +85,12 @@ export function PreviewDock({
         </div>
 
         <div className={`preview-stage${viewport === 'mobile' ? ' mobile-width' : ''}`}>
-          <iframe
+          <PreviewFrame
             title="실시간 미리보기 독"
-            className="preview-iframe"
-            sandbox="allow-same-origin"
-            srcDoc={dockSrcDoc}
+            html={rendered.html}
+            rawCss={rendered.rawCss}
+            theme={theme}
+            layout={viewport === 'mobile' ? 'mobile' : 'dock'}
           />
         </div>
       </div>

@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     io::{Cursor, Read, Write},
-    path::Path,
+    path::{Component, Path},
 };
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
@@ -33,6 +33,46 @@ pub struct CharxArchive {
 
 pub fn normalize_zip_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+pub fn sanitize_rel_path(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
+        return Err(UifumiError::Format(format!(
+            "유효하지 않은 상대 경로입니다: {raw}"
+        )));
+    }
+    if raw.starts_with('/') {
+        return Err(UifumiError::Format(format!(
+            "절대 경로는 허용되지 않습니다: {raw}"
+        )));
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| UifumiError::Format(format!("유효하지 않은 경로 문자입니다: {raw}")))?;
+                if parts.is_empty() && s.contains(':') {
+                    return Err(UifumiError::Format(format!(
+                        "드라이브 경로는 허용되지 않습니다: {raw}"
+                    )));
+                }
+                parts.push(s);
+            }
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(UifumiError::Format(format!(
+                    "상위/루트 경로 이동은 허용되지 않습니다: {raw}"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(UifumiError::Format(format!(
+            "빈 상대 경로는 허용되지 않습니다: {raw}"
+        )));
+    }
+    Ok(parts.join("/"))
 }
 
 pub fn is_precompressed_ext(path: &str) -> bool {
@@ -394,7 +434,8 @@ pub fn parse_charx_bytes(buf: &[u8]) -> Result<CharxArchive> {
             continue;
         }
         let name = normalize_zip_path(entry.name());
-        let mut data = Vec::new();
+        let cap = (entry.size().min(256 * 1024 * 1024)) as usize;
+        let mut data = Vec::with_capacity(cap);
         entry.read_to_end(&mut data)?;
 
         if name == "card.json" {
@@ -404,16 +445,18 @@ pub fn parse_charx_bytes(buf: &[u8]) -> Result<CharxArchive> {
             module_json = Some(parsed.module_json);
             risum_assets = parsed.assets;
         } else if name.starts_with("assets/") {
-            assets.push(CharxAsset { path: name, data });
+            let safe = sanitize_rel_path(&name)?;
+            assets.push(CharxAsset { path: safe, data });
         } else if name.starts_with("x_meta/") && name.ends_with(".json") {
-            let meta_key = name
+            let safe = sanitize_rel_path(&name)?;
+            let meta_key = safe
                 .trim_start_matches("x_meta/")
                 .trim_end_matches(".json")
                 .to_string();
             if let Ok(parsed) = serde_json::from_slice::<Value>(&data) {
                 x_meta.insert(meta_key, parsed);
             } else {
-                extra_entries.push(CharxAsset { path: name, data });
+                extra_entries.push(CharxAsset { path: safe, data });
             }
         } else {
             extra_entries.push(CharxAsset { path: name, data });
@@ -455,6 +498,40 @@ fn normalize_imported_card(mut raw: Value) -> Result<Value> {
     }))
 }
 
+pub fn has_png_card_chunk(buf: &[u8]) -> bool {
+    if buf.len() < PNG_MAGIC.len() || !buf.starts_with(&PNG_MAGIC) {
+        return false;
+    }
+    let mut offset = PNG_MAGIC.len();
+    while offset + 8 <= buf.len() {
+        let len = u32::from_be_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &buf[offset + 4..offset + 8];
+        let Some(data_start) = offset.checked_add(8) else {
+            break;
+        };
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
+        let Some(next) = data_end.checked_add(4) else {
+            break;
+        };
+        if next > buf.len() {
+            break;
+        }
+        if kind == b"tEXt" {
+            let payload = &buf[data_start..data_end];
+            if let Some(nul) = payload.iter().position(|&b| b == 0) {
+                let key = &payload[..nul];
+                if key == b"ccv3" || key == b"chara" {
+                    return true;
+                }
+            }
+        }
+        offset = next;
+    }
+    false
+}
+
 pub fn parse_png_card(buf: &[u8]) -> Result<CharxArchive> {
     if buf.len() < PNG_MAGIC.len() || !buf.starts_with(&PNG_MAGIC) {
         return Err(UifumiError::Format("유효한 PNG 파일이 아닙니다.".into()));
@@ -464,9 +541,15 @@ pub fn parse_png_card(buf: &[u8]) -> Result<CharxArchive> {
     while offset + 8 <= buf.len() {
         let len = u32::from_be_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
         let kind = &buf[offset + 4..offset + 8];
-        let data_start = offset + 8;
-        let data_end = data_start + len;
-        let next = data_end + 4;
+        let Some(data_start) = offset.checked_add(8) else {
+            break;
+        };
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
+        let Some(next) = data_end.checked_add(4) else {
+            break;
+        };
         if next > buf.len() {
             break;
         }
@@ -682,33 +765,114 @@ fn reconcile_card_assets(card: &mut Value, assets: &[CharxAsset]) {
 mod tests {
     use super::*;
 
+    fn make_png_text_chunk(key: &str, value: &str) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(key.len() + 1 + value.len());
+        payload.extend_from_slice(key.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(value.as_bytes());
+
+        let mut chunk = Vec::with_capacity(12 + payload.len());
+        chunk.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"tEXt");
+        chunk.extend_from_slice(&payload);
+        chunk.extend_from_slice(&[0u8; 4]);
+        chunk
+    }
+
     #[test]
-    fn charx_roundtrip() {
+    fn png_card_extracts_ccv2_and_ext_assets_and_polyglot_charx_reconciles_assets() {
+        let ccv2 = json!({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": { "name": "레거시봇", "description": "v2 설명" }
+        });
+        let ext_asset_bytes = b"GIF89a\x01\x00\x01\x00";
+        let mut png = PNG_MAGIC.to_vec();
+        png.extend_from_slice(&make_png_text_chunk(
+            "chara",
+            &B64.encode(serde_json::to_vec(&ccv2).unwrap()),
+        ));
+        png.extend_from_slice(&make_png_text_chunk(
+            "chara-ext-asset_:0",
+            &B64.encode(ext_asset_bytes),
+        ));
+
+        assert!(has_png_card_chunk(&png));
+        assert!(!has_png_card_chunk(&PNG_MAGIC));
+
+        let parsed_png = parse_png_card(&png).unwrap();
+        assert_eq!(parsed_png.card["spec"], "chara_card_v3");
+        assert_eq!(parsed_png.card["data"]["name"], "레거시봇");
+        assert_eq!(parsed_png.assets.len(), 2);
+        assert_eq!(parsed_png.assets[0].path, "assets/icon/main.png");
+        assert_eq!(parsed_png.assets[1].path, "assets/other/png_asset_0.gif");
+        assert_eq!(parsed_png.assets[1].data, ext_asset_bytes);
+
         let archive = CharxArchive {
             card: json!({
                 "spec": "chara_card_v3",
                 "spec_version": "3.0",
                 "data": {
                     "name": "우이",
-                    "description": "고서관의 마술사",
-                    "first_mes": "책 좀 조용히 다뤄주세요...",
-                    "character_book": { "entries": [] },
-                    "extensions": { "risuai": {} }
+                    "assets": [
+                        { "type": "x-risu-asset", "uri": "embeded://assets/other/stale.png", "name": "stale", "ext": "png" },
+                        { "type": "x-risu-asset", "uri": "https://example.com/keep.png", "name": "remote", "ext": "png" }
+                    ]
                 }
             }),
             module_json: None,
-            risum_assets: vec![],
-            assets: vec![CharxAsset {
-                path: "assets/icon/main.png".into(),
-                data: vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+            risum_assets: vec![vec![7, 8, 9]],
+            assets: vec![
+                CharxAsset {
+                    path: "assets/icon/portrait.png".into(),
+                    data: PNG_MAGIC.to_vec(),
+                },
+                CharxAsset {
+                    path: "assets/other/smile.webp".into(),
+                    data: b"RIFF\x10\x00\x00\x00WEBPVP8 ".to_vec(),
+                },
+            ],
+            x_meta: BTreeMap::from([("info".into(), json!({ "v": 1 }))]),
+            extra_entries: vec![CharxAsset {
+                path: "readme.txt".into(),
+                data: b"hello".to_vec(),
             }],
-            x_meta: BTreeMap::new(),
-            extra_entries: vec![],
         };
-        let bytes = build_charx_bytes(&archive).unwrap();
-        let parsed = parse_charx_bytes(&bytes).unwrap();
+        let charx_bytes = build_charx_bytes(&archive).unwrap();
+
+        let mut polyglot = PNG_MAGIC.to_vec();
+        polyglot.extend_from_slice(&charx_bytes);
+        let parsed = parse_charx_bytes(&polyglot).unwrap();
         assert_eq!(parsed.card["data"]["name"], "우이");
-        assert_eq!(parsed.assets.len(), 1);
-        assert_eq!(parsed.assets[0].path, "assets/icon/main.png");
+        assert_eq!(parsed.risum_assets, vec![vec![7, 8, 9]]);
+        assert_eq!(parsed.x_meta.get("info"), Some(&json!({ "v": 1 })));
+        assert_eq!(parsed.extra_entries.len(), 1);
+        assert_eq!(parsed.extra_entries[0].path, "readme.txt");
+
+        let card_assets = parsed.card["data"]["assets"].as_array().unwrap();
+        assert!(!card_assets
+            .iter()
+            .any(|a| a["uri"] == "embeded://assets/other/stale.png"));
+        assert!(card_assets
+            .iter()
+            .any(|a| a["uri"] == "https://example.com/keep.png"));
+        assert!(card_assets
+            .iter()
+            .any(|a| a["type"] == "icon" && a["name"] == "main"));
+        assert!(card_assets
+            .iter()
+            .any(|a| a["uri"] == "embeded://assets/other/smile.webp"));
+    }
+
+    #[test]
+    fn sanitize_rel_path_blocks_traversal_and_allows_double_dot_filenames() {
+        assert_eq!(
+            sanitize_rel_path("assets/other/foo..bar.png").unwrap(),
+            "assets/other/foo..bar.png"
+        );
+        assert!(sanitize_rel_path("assets/../../evil.txt").is_err());
+        assert!(sanitize_rel_path("assets\\evil.txt").is_err());
+        assert!(sanitize_rel_path("/etc/passwd").is_err());
+        assert!(sanitize_rel_path("C:/Windows/win.ini").is_err());
     }
 }

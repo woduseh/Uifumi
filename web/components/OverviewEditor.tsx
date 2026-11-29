@@ -1,5 +1,6 @@
 import type { VarLocation, WorkspaceDocument } from '../lib/types';
 import { CodeEditor } from './CodeEditor';
+import { DraftListInput } from './DraftListInput';
 
 interface OverviewEditorProps {
   doc: WorkspaceDocument;
@@ -50,20 +51,13 @@ export function OverviewEditor({ doc, onChange, varReferences, onJumpFile }: Ove
             </div>
             <div className="field-row">
               <label htmlFor="ov-tags">태그 (쉼표 구분)</label>
-              <input
+              <DraftListInput
                 id="ov-tags"
-                className="text-input"
-                value={(doc.manifest.tags ?? []).join(', ')}
-                onChange={(e) =>
+                values={doc.manifest.tags ?? []}
+                onCommit={(tags) =>
                   onChange((p) => ({
                     ...p,
-                    manifest: {
-                      ...p.manifest,
-                      tags: e.target.value
-                        .split(',')
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    },
+                    manifest: { ...p.manifest, tags },
                   }))
                 }
               />

@@ -1,15 +1,8 @@
 import { X } from 'lucide-react';
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { AssetsStudio } from './components/AssetsStudio';
-import { CodeEditor } from './components/CodeEditor';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { CommandPalette, type PaletteEntry } from './components/CommandPalette';
 import { EmptyWelcome } from './components/EmptyWelcome';
-import { GreetingsStudio } from './components/GreetingsStudio';
-import { LorebookStudio } from './components/LorebookStudio';
-import { OverviewEditor } from './components/OverviewEditor';
-import { PreviewDock } from './components/PreviewDock';
-import { RisupStudio } from './components/RisupStudio';
-import { ScriptsStudio } from './components/ScriptsStudio';
+import { PackModal } from './components/PackModal';
 import { SectionRail } from './components/SectionRail';
 import { StudioHeader } from './components/StudioHeader';
 import { UimoriModal } from './components/UimoriModal';
@@ -19,13 +12,41 @@ import {
   getAppInfo,
   importAssetFiles,
   inspectDroppedPath,
-  isTauriRuntime,
   openInOs,
-  pickPath,
   subscribeDragDrop,
 } from './lib/api';
-import type { ArtifactKind, StudioSection } from './lib/types';
+import type {
+  ArtifactKind,
+  FocusRequest,
+  PreviewMode,
+  StudioSection,
+  ThemeMode,
+} from './lib/types';
 
+const CodeEditor = lazy(() =>
+  import('./components/CodeEditor').then((m) => ({ default: m.CodeEditor })),
+);
+const OverviewEditor = lazy(() =>
+  import('./components/OverviewEditor').then((m) => ({ default: m.OverviewEditor })),
+);
+const GreetingsStudio = lazy(() =>
+  import('./components/GreetingsStudio').then((m) => ({ default: m.GreetingsStudio })),
+);
+const LorebookStudio = lazy(() =>
+  import('./components/LorebookStudio').then((m) => ({ default: m.LorebookStudio })),
+);
+const ScriptsStudio = lazy(() =>
+  import('./components/ScriptsStudio').then((m) => ({ default: m.ScriptsStudio })),
+);
+const AssetsStudio = lazy(() =>
+  import('./components/AssetsStudio').then((m) => ({ default: m.AssetsStudio })),
+);
+const RisupStudio = lazy(() =>
+  import('./components/RisupStudio').then((m) => ({ default: m.RisupStudio })),
+);
+const PreviewDock = lazy(() =>
+  import('./components/PreviewDock').then((m) => ({ default: m.PreviewDock })),
+);
 const DiagnosticsWorkspace = lazy(() =>
   import('./components/DiagnosticsWorkspace').then((m) => ({ default: m.DiagnosticsWorkspace })),
 );
@@ -48,13 +69,13 @@ function defaultSectionForKind(kind: ArtifactKind): StudioSection {
 }
 
 export function App() {
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem(THEME_KEY);
     return saved === 'dark' ? 'dark' : 'light';
   });
   const [section, setSection] = useState<StudioSection>('overview');
-  const [focusFile, setFocusFile] = useState<string | null>(null);
-  const [previewMode, setPreviewMode] = useState<'closed' | 'fullscreen' | 'dock'>('closed');
+  const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
+  const [previewMode, setPreviewMode] = useState<PreviewMode>('closed');
   const [activeGreetingIdx, setActiveGreetingIdx] = useState<number>(-1);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -81,6 +102,7 @@ export function App() {
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
+  const focusNonceRef = useRef(0);
   const sectionRef = useRef<StudioSection>(section);
   const convertWebpRef = useRef<boolean>(convertWebpOnImport);
   const scheduleLiveLinkRef = useRef<(dir: string) => void>(() => {});
@@ -89,6 +111,15 @@ export function App() {
 
   sectionRef.current = section;
   convertWebpRef.current = convertWebpOnImport;
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const showToast = useCallback((text: string) => {
     setToast(text);
@@ -117,10 +148,12 @@ export function App() {
     showNotice,
     clearError,
     onWorkspaceOpened: (loaded) => {
+      resetUimoriLinkRef.current();
       setOnboardingOpen(false);
       setDiagnosticsOpen(false);
       setPreviewMode('closed');
       setActiveGreetingIdx(-1);
+      setFocusRequest(null);
       setSection(defaultSectionForKind(loaded.kind));
       refreshUimoriLinkRef.current(loaded.workspace_dir);
     },
@@ -128,6 +161,7 @@ export function App() {
       resetUimoriLinkRef.current();
       setPreviewMode('closed');
       setActiveGreetingIdx(-1);
+      setFocusRequest(null);
       setDiagnosticsOpen(false);
       setOnboardingOpen(false);
     },
@@ -159,8 +193,7 @@ export function App() {
     refreshDiagnosis,
     openWorkspaceDir,
     closeWorkspace,
-    applyBackendDocument,
-    reloadWorkspaceFromDisk,
+    syncBackendDocument,
     removeRecent,
     mutateDoc,
     flushSave,
@@ -169,7 +202,10 @@ export function App() {
     runPack,
   } = session;
 
-  useEffect(() => {
+  const pushUimoriRef = useRef(uimori.runPushToUimori);
+  pushUimoriRef.current = uimori.runPushToUimori;
+
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
@@ -213,11 +249,7 @@ export function App() {
                   imagePaths,
                   convertWebpRef.current,
                 );
-                if (report.document) {
-                  applyBackendDocument(report.document, false);
-                } else {
-                  await reloadWorkspaceFromDisk();
-                }
+                await syncBackendDocument(report.document);
                 showToast(`에셋 ${report.imported.length}개를 공방에 입고했습니다.`);
                 return;
               }
@@ -226,7 +258,7 @@ export function App() {
             if (first.kind === 'workspace') {
               void openWorkspaceDir(first.path);
             } else if (first.kind === 'archive' && first.suggested_target_dir) {
-              closeWorkspace();
+              await closeWorkspace();
               setPrefillUnpack({
                 sourcePath: first.path,
                 targetDir: first.suggested_target_dir,
@@ -245,19 +277,12 @@ export function App() {
       cleanup = fn;
     });
     return () => cleanup();
-  }, [
-    applyBackendDocument,
-    closeWorkspace,
-    docRef,
-    openWorkspaceDir,
-    reloadWorkspaceFromDisk,
-    showNotice,
-    showToast,
-  ]);
+  }, [closeWorkspace, docRef, openWorkspaceDir, showNotice, showToast, syncBackendDocument]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!docRef.current) return;
+      const key = e.key.toLowerCase();
       if (e.key === 'F5') {
         e.preventDefault();
         setDiagnosticsOpen(false);
@@ -267,24 +292,25 @@ export function App() {
         e.preventDefault();
         setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
         setDiagnosticsOpen((v) => !v);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      } else if ((e.ctrlKey || e.metaKey) && key === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      } else if ((e.ctrlKey || e.metaKey) && key === 's') {
         e.preventDefault();
-        void flushSave(docRef.current);
-        showToast('변경사항을 저장했습니다.');
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+        void flushSave(true).then((ok) => {
+          if (ok) showToast('변경사항을 저장했습니다.');
+        });
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === 'e') {
         e.preventDefault();
-        void uimori.runPushToUimori(docRef.current, flushSave, uimori.uimoriConfig);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
+        void pushUimoriRef.current(docRef.current, flushSave);
+      } else if ((e.ctrlKey || e.metaKey) && key === 'e') {
         e.preventDefault();
         setPackModalOpen(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [docRef, flushSave, showToast, uimori]);
+  }, [docRef, flushSave, showToast]);
 
   const handlePackSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -292,41 +318,52 @@ export function App() {
     if (ok) setPackModalOpen(false);
   };
 
-  const handleJumpFile = (file: string) => {
-    setDiagnosticsOpen(false);
-    setOnboardingOpen(false);
-    setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
-    setFocusFile(file);
-    if (file.startsWith('lorebook/')) setSection('lorebook');
-    else if (file === 'first-message.md') {
-      setActiveGreetingIdx(-1);
-      setSection('greetings');
-    } else if (file.startsWith('greetings/')) {
-      const idx = doc?.greetings.findIndex((g) => g.file_path === file) ?? -1;
-      setActiveGreetingIdx(idx);
-      setSection('greetings');
-    } else if (file.startsWith('scripts/')) setSection('scripts');
-    else if (file.startsWith('styles/')) setSection('styles');
-    else if (file.startsWith('prompts/')) setSection('prompts');
-    else if (file === 'toggles.txt') setSection('toggles');
-    else setSection('overview');
-  };
+  const emitFocusFile = useCallback((file: string) => {
+    focusNonceRef.current += 1;
+    setFocusRequest({ file, nonce: focusNonceRef.current });
+  }, []);
 
-  const handleSelectPalette = (entry: PaletteEntry) => {
-    setDiagnosticsOpen(false);
-    setOnboardingOpen(false);
-    setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
-    if (entry.section === 'greetings' && entry.file) {
-      if (entry.file === 'first-message.md') {
+  const handleJumpFile = useCallback(
+    (file: string) => {
+      setDiagnosticsOpen(false);
+      setOnboardingOpen(false);
+      setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
+      emitFocusFile(file);
+      if (file.startsWith('lorebook/')) setSection('lorebook');
+      else if (file === 'first-message.md') {
         setActiveGreetingIdx(-1);
-      } else {
-        const idx = doc?.greetings.findIndex((g) => g.file_path === entry.file) ?? -1;
+        setSection('greetings');
+      } else if (file.startsWith('greetings/')) {
+        const idx = docRef.current?.greetings.findIndex((g) => g.file_path === file) ?? -1;
         setActiveGreetingIdx(idx);
+        setSection('greetings');
+      } else if (file.startsWith('scripts/')) setSection('scripts');
+      else if (file.startsWith('styles/')) setSection('styles');
+      else if (file.startsWith('prompts/')) setSection('prompts');
+      else if (file === 'toggles.txt') setSection('toggles');
+      else setSection('overview');
+    },
+    [docRef, emitFocusFile],
+  );
+
+  const handleSelectPalette = useCallback(
+    (entry: PaletteEntry) => {
+      setDiagnosticsOpen(false);
+      setOnboardingOpen(false);
+      setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
+      if (entry.section === 'greetings' && entry.file) {
+        if (entry.file === 'first-message.md') {
+          setActiveGreetingIdx(-1);
+        } else {
+          const idx = docRef.current?.greetings.findIndex((g) => g.file_path === entry.file) ?? -1;
+          setActiveGreetingIdx(idx);
+        }
       }
-    }
-    setSection(entry.section);
-    if (entry.file) setFocusFile(entry.file);
-  };
+      setSection(entry.section);
+      if (entry.file) emitFocusFile(entry.file);
+    },
+    [docRef, emitFocusFile],
+  );
 
   const dismissOnboarding = () => {
     localStorage.setItem(ONBOARDED_KEY, '1');
@@ -347,7 +384,7 @@ export function App() {
         uimoriLink={uimori.uimoriLink}
         liveLinkEnabled={uimori.liveLinkEnabled}
         diagnosis={diagnosis}
-        onGoHome={closeWorkspace}
+        onGoHome={() => void closeWorkspace()}
         onRename={(name) => mutateDoc((p) => ({ ...p, manifest: { ...p.manifest, name } }))}
         onTogglePreview={() => {
           setDiagnosticsOpen(false);
@@ -431,8 +468,7 @@ export function App() {
             diagnosis={diagnosis}
             onClose={() => setDiagnosticsOpen(false)}
             onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
-            onApplyDocument={(nextDoc) => applyBackendDocument(nextDoc, false)}
-            onReloadWorkspace={reloadWorkspaceFromDisk}
+            onSyncDocument={syncBackendDocument}
             onNotify={showNotice}
             onJumpFile={handleJumpFile}
           />
@@ -456,91 +492,96 @@ export function App() {
             <SectionRail doc={doc} active={section} onSelect={setSection} />
 
             <main className="studio-canvas">
-              {section === 'overview' && (
-                <OverviewEditor
-                  doc={doc}
-                  onChange={mutateDoc}
-                  varReferences={diagnosis?.var_references}
-                  onJumpFile={handleJumpFile}
-                />
-              )}
-              {section === 'greetings' && (
-                <GreetingsStudio
-                  doc={doc}
-                  selectedIdx={activeGreetingIdx}
-                  onSelectIdx={setActiveGreetingIdx}
-                  onOpenFullscreenPreview={(idx) => {
-                    setActiveGreetingIdx(idx);
-                    setDiagnosticsOpen(false);
-                    setPreviewMode('fullscreen');
-                  }}
-                  onChange={mutateDoc}
-                  varReferences={diagnosis?.var_references}
-                  onJumpFile={handleJumpFile}
-                />
-              )}
-              {section === 'lorebook' && (
-                <LorebookStudio
-                  doc={doc}
-                  focusFile={focusFile}
-                  onChange={mutateDoc}
-                  varReferences={diagnosis?.var_references}
-                  onJumpFile={handleJumpFile}
-                />
-              )}
-              {section === 'scripts' && (
-                <ScriptsStudio
-                  doc={doc}
-                  onChange={mutateDoc}
-                  varReferences={diagnosis?.var_references}
-                  onJumpFile={handleJumpFile}
-                />
-              )}
-              {section === 'styles' && (
-                <div className="detail-pane">
-                  <div className="detail-header">
-                    <h2>배경 HTML 및 CSS (styles/background.html)</h2>
-                  </div>
-                  <CodeEditor
-                    docKey={`${doc.workspace_dir}:styles`}
-                    value={doc.background_html}
-                    onChange={(val) => mutateDoc((p) => ({ ...p, background_html: val }))}
-                    language="html"
+              <Suspense fallback={<div className="empty-state">편집 화면을 불러오는 중...</div>}>
+                {section === 'overview' && (
+                  <OverviewEditor
+                    doc={doc}
+                    onChange={mutateDoc}
                     varReferences={diagnosis?.var_references}
                     onJumpFile={handleJumpFile}
                   />
-                </div>
-              )}
-              {section === 'assets' && (
-                <AssetsStudio
-                  doc={doc}
-                  convertWebpOnImport={convertWebpOnImport}
-                  onChangeConvertWebp={setConvertWebpOnImport}
-                  onApplyDocument={(nextDoc) => applyBackendDocument(nextDoc, false)}
-                  onReload={reloadWorkspaceFromDisk}
-                  onNotify={showNotice}
-                />
-              )}
-              {(section === 'prompts' || section === 'toggles') && (
-                <RisupStudio
-                  doc={doc}
-                  mode={section}
-                  onChange={mutateDoc}
-                  varReferences={diagnosis?.var_references}
-                  onJumpFile={handleJumpFile}
-                />
-              )}
+                )}
+                {section === 'greetings' && (
+                  <GreetingsStudio
+                    doc={doc}
+                    selectedIdx={activeGreetingIdx}
+                    onSelectIdx={setActiveGreetingIdx}
+                    onOpenFullscreenPreview={(idx) => {
+                      setActiveGreetingIdx(idx);
+                      setDiagnosticsOpen(false);
+                      setPreviewMode('fullscreen');
+                    }}
+                    onChange={mutateDoc}
+                    varReferences={diagnosis?.var_references}
+                    onJumpFile={handleJumpFile}
+                  />
+                )}
+                {section === 'lorebook' && (
+                  <LorebookStudio
+                    doc={doc}
+                    focusRequest={focusRequest}
+                    onChange={mutateDoc}
+                    varReferences={diagnosis?.var_references}
+                    onJumpFile={handleJumpFile}
+                  />
+                )}
+                {section === 'scripts' && (
+                  <ScriptsStudio
+                    doc={doc}
+                    focusRequest={focusRequest}
+                    onChange={mutateDoc}
+                    varReferences={diagnosis?.var_references}
+                    onJumpFile={handleJumpFile}
+                  />
+                )}
+                {section === 'styles' && (
+                  <div className="detail-pane">
+                    <div className="detail-header">
+                      <h2>배경 HTML 및 CSS (styles/background.html)</h2>
+                    </div>
+                    <CodeEditor
+                      docKey={`${doc.workspace_dir}:styles`}
+                      value={doc.background_html}
+                      onChange={(val) => mutateDoc((p) => ({ ...p, background_html: val }))}
+                      language="html"
+                      varReferences={diagnosis?.var_references}
+                      onJumpFile={handleJumpFile}
+                    />
+                  </div>
+                )}
+                {section === 'assets' && (
+                  <AssetsStudio
+                    doc={doc}
+                    convertWebpOnImport={convertWebpOnImport}
+                    onChangeConvertWebp={setConvertWebpOnImport}
+                    onSyncDocument={syncBackendDocument}
+                    onNotify={showNotice}
+                  />
+                )}
+                {(section === 'prompts' || section === 'toggles') && (
+                  <RisupStudio
+                    doc={doc}
+                    mode={section}
+                    focusRequest={focusRequest}
+                    onChange={mutateDoc}
+                    varReferences={diagnosis?.var_references}
+                    onJumpFile={handleJumpFile}
+                  />
+                )}
+              </Suspense>
             </main>
 
             {previewMode === 'dock' && (
-              <PreviewDock
-                doc={doc}
-                theme={theme}
-                greetingIndex={activeGreetingIdx}
-                onChangeGreetingIndex={setActiveGreetingIdx}
-                onExpandFullscreen={() => setPreviewMode('fullscreen')}
-                onClose={() => setPreviewMode('closed')}
-              />
+              <Suspense fallback={null}>
+                <PreviewDock
+                  doc={doc}
+                  theme={theme}
+                  greetingIndex={activeGreetingIdx}
+                  onChangeGreetingIndex={setActiveGreetingIdx}
+                  onExpandFullscreen={() => setPreviewMode('fullscreen')}
+                  onClose={() => setPreviewMode('closed')}
+                />
+              </Suspense>
             )}
           </div>
         )}
@@ -583,51 +624,14 @@ export function App() {
       )}
 
       {packModalOpen && doc && (
-        <div className="modal-backdrop" onClick={() => setPackModalOpen(false)}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>아카이브로 제본 (.{doc.kind})</h2>
-            </div>
-            <form onSubmit={handlePackSubmit}>
-              <div className="modal-body">
-                <div className="field-row">
-                  <label htmlFor="pack-out-input">출력 파일 경로</label>
-                  <div className="field-inline">
-                    <input
-                      id="pack-out-input"
-                      className="text-input mono"
-                      value={packPath}
-                      onChange={(e) => setPackPath(e.target.value)}
-                    />
-                    {isTauriRuntime() && (
-                      <button
-                        type="button"
-                        className="btn-subtle"
-                        onClick={async () => {
-                          const picked = await pickPath({
-                            save: true,
-                            defaultName: `${doc.manifest.name || 'output'}.${doc.kind}`,
-                          });
-                          if (picked) setPackPath(picked);
-                        }}
-                      >
-                        찾아보기
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-              <div className="modal-footer">
-                <button type="button" className="btn-ghost" onClick={() => setPackModalOpen(false)}>
-                  취소
-                </button>
-                <button type="submit" className="btn-primary" disabled={busy}>
-                  {busy ? '제본 중...' : '제본 실행'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <PackModal
+          doc={doc}
+          packPath={packPath}
+          busy={busy}
+          onChangePackPath={setPackPath}
+          onSubmit={handlePackSubmit}
+          onClose={() => setPackModalOpen(false)}
+        />
       )}
 
       {toast && (

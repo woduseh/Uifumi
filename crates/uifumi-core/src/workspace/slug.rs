@@ -1,8 +1,38 @@
 use crate::{codec_charx::normalize_zip_path, Result};
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, fs, io::Write, path::Path};
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
 
 pub fn sanitize_slug(raw: &str, fallback: &str) -> String {
     let mut out = String::new();
+    let mut char_count = 0usize;
     let mut prev_sep = false;
     for ch in raw.chars() {
         let ok = ch.is_alphanumeric()
@@ -11,20 +41,27 @@ pub fn sanitize_slug(raw: &str, fallback: &str) -> String {
             || ('\u{4E00}'..='\u{9FFF}').contains(&ch);
         if ok {
             out.push(ch);
+            char_count += 1;
             prev_sep = false;
         } else if !prev_sep && !out.is_empty() {
             out.push('_');
+            char_count += 1;
             prev_sep = true;
         }
-        if out.chars().count() >= 48 {
+        if char_count >= 48 {
             break;
         }
     }
-    let trimmed = out.trim_matches('_').to_string();
-    if trimmed.is_empty() {
-        fallback.to_string()
+    let trimmed = out.trim_matches('_');
+    let chosen = if trimmed.is_empty() {
+        fallback
     } else {
         trimmed
+    };
+    if is_windows_reserved_name(chosen) {
+        format!("{chosen}_file")
+    } else {
+        chosen.to_string()
     }
 }
 
@@ -72,8 +109,6 @@ pub(crate) fn is_legacy_numbered_stem(stem: &str) -> bool {
     false
 }
 
-/// Assigns a stable filename without numeric prefixes while preventing
-/// case-insensitive collisions on Windows NTFS.
 pub(crate) fn assign_stable_filename(
     existing_file_path: &str,
     expected_dir_prefix: &str,
@@ -81,6 +116,7 @@ pub(crate) fn assign_stable_filename(
     ext: &str,
     item_id: &str,
     used_lower: &mut HashSet<String>,
+    migrate_legacy_numbered: bool,
 ) -> String {
     let norm_existing = normalize_zip_path(existing_file_path);
     if !norm_existing.is_empty() {
@@ -97,8 +133,9 @@ pub(crate) fn assign_stable_filename(
             if let Some(stem) = fname.strip_suffix(&suffix) {
                 let matches_slug =
                     stem == base_slug || stem.starts_with(&format!("{base_slug}_"));
+                let skip_legacy = migrate_legacy_numbered && is_legacy_numbered_stem(stem);
                 let key = norm_existing.to_lowercase();
-                if !is_legacy_numbered_stem(stem) && matches_slug && !used_lower.contains(&key) {
+                if !skip_legacy && matches_slug && !used_lower.contains(&key) {
                     used_lower.insert(key);
                     return fname.to_string();
                 }
@@ -143,18 +180,72 @@ pub(crate) fn assign_stable_filename(
     }
 }
 
+pub(crate) fn assign_stable_dirname(
+    existing_dir_name: &str,
+    base_slug: &str,
+    item_id: &str,
+    fallback_counter: usize,
+    used_lower: &mut HashSet<String>,
+    migrate_legacy_numbered: bool,
+) -> String {
+    let skip_legacy = migrate_legacy_numbered && is_legacy_numbered_stem(existing_dir_name);
+    if !existing_dir_name.is_empty()
+        && !skip_legacy
+        && (existing_dir_name == base_slug
+            || existing_dir_name.starts_with(&format!("{base_slug}_")))
+        && !used_lower.contains(&existing_dir_name.to_lowercase())
+    {
+        used_lower.insert(existing_dir_name.to_lowercase());
+        return existing_dir_name.to_string();
+    }
+
+    if !used_lower.contains(&base_slug.to_lowercase()) {
+        used_lower.insert(base_slug.to_lowercase());
+        return base_slug.to_string();
+    }
+
+    let tok = short_id_token(item_id);
+    let mut candidate = if !tok.is_empty() {
+        format!("{base_slug}_{tok}")
+    } else {
+        format!("{base_slug}_{fallback_counter}")
+    };
+    let mut n = 2usize;
+    while used_lower.contains(&candidate.to_lowercase()) {
+        candidate = format!("{base_slug}_{n}");
+        n += 1;
+    }
+    used_lower.insert(candidate.to_lowercase());
+    candidate
+}
+
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|s| s.to_str()).unwrap_or("part")
-    ));
-    fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".uifumi-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_creates_and_overwrites_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sample.txt");
+        write_atomic(&target, b"first version").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first version");
+        write_atomic(&target, b"second version").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second version");
+    }
 }

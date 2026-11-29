@@ -1,0 +1,157 @@
+import { Play } from 'lucide-react';
+import { useState } from 'react';
+import { simulateWorkspace } from '../lib/api';
+import type { LuaTriggerItem, SimulateResult, WorkspaceDocument } from '../lib/types';
+import { CodeEditor } from './CodeEditor';
+
+export const LUA_EVENTS = [
+  { value: 'start', label: '시작 (start)' },
+  { value: 'output', label: 'AI 출력 (output)' },
+  { value: 'input', label: '유저 입력 (input)' },
+  { value: 'display', label: '화면 표시 (display)' },
+  { value: 'manual', label: '수동 (manual)' },
+  { value: 'request', label: '요청 전처리 (request)' },
+] as const;
+
+interface LuaTriggerPaneProps {
+  doc: WorkspaceDocument;
+  activeLua: LuaTriggerItem;
+  onUpdate: (patch: Partial<LuaTriggerItem>) => void;
+}
+
+export function LuaTriggerPane({ doc, activeLua, onUpdate }: LuaTriggerPaneProps) {
+  const [luaTestEvent, setLuaTestEvent] = useState('output');
+  const [luaTestMsg, setLuaTestMsg] = useState('');
+  const [luaTestBusy, setLuaTestBusy] = useState(false);
+  const [luaTestResult, setLuaTestResult] = useState<SimulateResult | null>(null);
+
+  const runLuaSandbox = async () => {
+    setLuaTestBusy(true);
+    try {
+      const modeMap: Record<string, string> = {
+        display: 'editdisplay',
+        output: 'editoutput',
+        input: 'editinput',
+        request: 'editprocess',
+        start: 'editdisplay',
+      };
+      const res = await simulateWorkspace(
+        doc.workspace_dir,
+        {
+          message: luaTestMsg,
+          mode: modeMap[luaTestEvent] ?? 'editdisplay',
+          input_text: luaTestMsg || doc.first_message,
+          run_lua: true,
+          lua_event: luaTestEvent,
+        },
+        doc,
+      );
+      setLuaTestResult(res);
+    } finally {
+      setLuaTestBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="props-panel">
+        <div className="field-row">
+          <label htmlFor="lua-name">트리거·섹션 이름</label>
+          <input
+            id="lua-name"
+            className="text-input"
+            value={activeLua.name}
+            onChange={(e) => onUpdate({ name: e.target.value })}
+          />
+        </div>
+        <div className="field-row">
+          <label htmlFor="lua-event">실행 시점 (Event)</label>
+          <select
+            id="lua-event"
+            className="select-input"
+            value={activeLua.event}
+            onChange={(e) => onUpdate({ event: e.target.value })}
+          >
+            {LUA_EVENTS.map((ev) => (
+              <option key={ev.value} value={ev.value}>
+                {ev.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <label className="prop-check">
+          <input
+            type="checkbox"
+            checked={activeLua.low_level_access}
+            onChange={(e) => onUpdate({ low_level_access: e.target.checked })}
+          />
+          <span>Low Level Access</span>
+        </label>
+      </div>
+      <CodeEditor
+        docKey={`${doc.workspace_dir}:lua:${activeLua.id || activeLua.file_path}`}
+        value={activeLua.content}
+        onChange={(val) => onUpdate({ content: val })}
+        language="lua"
+      />
+      <div className="regex-tester">
+        <div className="field-row">
+          <label htmlFor="lua-sim-input">
+            샌드박스 Lua 5.4 실행 실험 (현재 편집본 기준 전체 트리거 실행)
+          </label>
+          <div className="field-inline" style={{ flexWrap: 'wrap' }}>
+            <select
+              aria-label="Lua 실험 이벤트"
+              className="select-input"
+              style={{ width: 'auto', minWidth: 150 }}
+              value={luaTestEvent}
+              onChange={(e) => setLuaTestEvent(e.target.value)}
+            >
+              {LUA_EVENTS.map((ev) => (
+                <option key={ev.value} value={ev.value}>
+                  {ev.label}
+                </option>
+              ))}
+            </select>
+            <input
+              id="lua-sim-input"
+              className="text-input mono"
+              style={{ flex: 1, minWidth: 200 }}
+              value={luaTestMsg}
+              onChange={(e) => setLuaTestMsg(e.target.value)}
+              placeholder="테스트 메시지 또는 본문 입력"
+            />
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={luaTestBusy}
+              onClick={() => void runLuaSandbox()}
+            >
+              <Play size={14} />
+              <span>{luaTestBusy ? '실행 중...' : 'Lua 실행'}</span>
+            </button>
+          </div>
+        </div>
+        {luaTestResult && (
+          <div className="field-row">
+            <label>실행 결과 {luaTestResult.lua_error ? '(오류 발생)' : '(정상)'}</label>
+            <div className="regex-output" style={{ maxHeight: 140, overflowY: 'auto' }}>
+              {luaTestResult.lua_error && `[오류] ${luaTestResult.lua_error}\n`}
+              {luaTestResult.trigger_traces &&
+                luaTestResult.trigger_traces.length > 0 &&
+                `${luaTestResult.trigger_traces
+                  .map(
+                    (t) =>
+                      `[${t.executed ? '실행' : '건너뜀'}] ${t.name} (${t.event}): ${t.reason}`,
+                  )
+                  .join('\n')}\n`}
+              {luaTestResult.lua_logs.length > 0 && `${luaTestResult.lua_logs.join('\n')}\n`}
+              {`변수: ${JSON.stringify(luaTestResult.resolved_variables)}`}
+              {luaTestResult.after_lua && `\n출력: ${luaTestResult.after_lua}`}
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}

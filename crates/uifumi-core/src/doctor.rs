@@ -6,6 +6,7 @@ use crate::{
     codec_risum::parse_risum,
     codec_risup::parse_risup,
     frontmatter::normalize_lf,
+    sha256_hex,
     workspace::{
         load_workspace, pack_to_bytes, save_workspace, unpack_bytes_to_dir, ArtifactKind,
     },
@@ -13,15 +14,14 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct RoundtripDrift {
     pub pointer: String,
     pub expected: String,
@@ -29,6 +29,7 @@ pub struct RoundtripDrift {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct RoundtripReport {
     pub ok: bool,
     pub kind: ArtifactKind,
@@ -36,19 +37,6 @@ pub struct RoundtripReport {
     pub asset_count: usize,
     pub drifts: Vec<RoundtripDrift>,
     pub asset_mismatches: Vec<String>,
-}
-
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
 }
 
 fn normalize_json_lf(val: &Value) -> Value {
@@ -220,10 +208,6 @@ fn canonicalize_lore_entry(entry: &Value) -> Value {
                 obj.insert(field.into(), Value::String(joined));
             }
         }
-        if let Some(Value::String(c)) = obj.get("content") {
-            let trimmed = c.trim_end_matches('\n').to_string();
-            obj.insert("content".into(), Value::String(trimmed));
-        }
         if let Some(Value::Object(ext)) = obj.get_mut("extensions") {
             ext.remove("displayIndex");
         }
@@ -244,30 +228,7 @@ fn canonicalize_regex_list(arr: &[Value]) -> Value {
 }
 
 fn canonicalize_trigger_list(arr: &[Value]) -> Value {
-    let items: Vec<Value> = arr
-        .iter()
-        .map(|v| {
-            let mut copy = normalize_json_lf(v);
-            if let Some(obj) = copy.as_object_mut() {
-                if let Some(Value::Array(effs)) = obj.get_mut("effect") {
-                    for eff in effs {
-                        if let Some(eo) = eff.as_object_mut() {
-                            if eo.get("type").and_then(|x| x.as_str()) == Some("triggerlua") {
-                                if let Some(Value::String(code)) = eo.get("code") {
-                                    eo.insert(
-                                        "code".into(),
-                                        Value::String(code.trim().to_string()),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            copy
-        })
-        .collect();
-    Value::Array(items)
+    Value::Array(arr.iter().map(normalize_json_lf).collect())
 }
 
 fn canonicalize_charx(archive: &CharxArchive) -> (Value, BTreeMap<String, String>) {
@@ -405,27 +366,6 @@ fn canonicalize_risup(archive: &crate::codec_risup::RisupArchive) -> Value {
                 obj.insert("promptTemplate".into(), Value::Array(parsed_arr));
             }
         }
-        if let Some(arr) = obj
-            .get_mut("promptTemplate")
-            .and_then(|v| v.as_array_mut())
-        {
-            for p in arr {
-                if let Some(po) = p.as_object_mut() {
-                    if let Some(Value::String(t)) = po.get("text") {
-                        po.insert(
-                            "text".into(),
-                            Value::String(t.trim_end_matches('\n').to_string()),
-                        );
-                    }
-                    if let Some(Value::String(inner)) = po.get("innerFormat") {
-                        po.insert(
-                            "innerFormat".into(),
-                            Value::String(inner.trim_end_matches('\n').to_string()),
-                        );
-                    }
-                }
-            }
-        }
     }
     json!({
         "compression": format!("{:?}", archive.compression_mode),
@@ -453,64 +393,64 @@ fn compare_asset_maps(
     mismatches
 }
 
-pub fn verify_archive_bytes_roundtrip(
-    ext: &str,
-    label: &str,
+fn parse_expected_archive(
+    lower_ext: &str,
     bytes: &[u8],
-) -> Result<RoundtripReport> {
-    let lower_ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    let stage = std::env::temp_dir().join(format!("uifumi_doctor_{}", Uuid::new_v4()));
-    let _guard = TempDirGuard(stage.clone());
-
-    let (kind, expected_json, expected_assets) = match lower_ext.as_str() {
+) -> Result<(ArtifactKind, Value, BTreeMap<String, String>)> {
+    match lower_ext {
         "charx" | "png" | "json" => {
-            let parsed = match lower_ext.as_str() {
+            let parsed = match lower_ext {
                 "png" => parse_png_card(bytes)?,
                 "json" => parse_json_card(bytes)?,
                 _ => parse_charx_bytes(bytes)?,
             };
             let (canon, assets) = canonicalize_charx(&parsed);
-            (ArtifactKind::Charx, canon, assets)
+            Ok((ArtifactKind::Charx, canon, assets))
         }
         "risum" => {
             let parsed = parse_risum(bytes)?;
             let (canon, assets) = canonicalize_risum(&parsed.module_json, &parsed.assets);
-            (ArtifactKind::Risum, canon, assets)
+            Ok((ArtifactKind::Risum, canon, assets))
         }
         "risup" => {
             let parsed = parse_risup(bytes)?;
-            (ArtifactKind::Risup, canonicalize_risup(&parsed), BTreeMap::new())
+            Ok((
+                ArtifactKind::Risup,
+                canonicalize_risup(&parsed),
+                BTreeMap::new(),
+            ))
         }
-        _ => {
-            return Err(UifumiError::Format(format!(
-                "왕복 검증을 지원하지 않는 파일 형식입니다: .{lower_ext}"
-            )))
-        }
-    };
+        _ => Err(UifumiError::Format(format!(
+            "왕복 검증을 지원하지 않는 파일 형식입니다: .{lower_ext}"
+        ))),
+    }
+}
 
-    unpack_bytes_to_dir(&lower_ext, "doctor_probe", bytes, &stage)?;
-    let loaded = load_workspace(&stage)?;
-    save_workspace(&stage, &loaded)?;
-    let (_, _, repacked_bytes) = pack_to_bytes(&stage)?;
-
+fn compare_repacked_bytes(
+    kind: ArtifactKind,
+    label: &str,
+    expected_json: &Value,
+    expected_assets: &BTreeMap<String, String>,
+    repacked_bytes: &[u8],
+) -> Result<RoundtripReport> {
     let (actual_json, actual_assets) = match kind {
         ArtifactKind::Charx => {
-            let reparsed = parse_charx_bytes(&repacked_bytes)?;
+            let reparsed = parse_charx_bytes(repacked_bytes)?;
             canonicalize_charx(&reparsed)
         }
         ArtifactKind::Risum => {
-            let reparsed = parse_risum(&repacked_bytes)?;
+            let reparsed = parse_risum(repacked_bytes)?;
             canonicalize_risum(&reparsed.module_json, &reparsed.assets)
         }
         ArtifactKind::Risup => {
-            let reparsed = parse_risup(&repacked_bytes)?;
+            let reparsed = parse_risup(repacked_bytes)?;
             (canonicalize_risup(&reparsed), BTreeMap::new())
         }
     };
 
     let mut drifts = Vec::new();
-    diff_json_values("", &expected_json, &actual_json, &mut drifts, 64);
-    let asset_mismatches = compare_asset_maps(&expected_assets, &actual_assets);
+    diff_json_values("", expected_json, &actual_json, &mut drifts, 64);
+    let asset_mismatches = compare_asset_maps(expected_assets, &actual_assets);
 
     Ok(RoundtripReport {
         ok: drifts.is_empty() && asset_mismatches.is_empty(),
@@ -520,6 +460,45 @@ pub fn verify_archive_bytes_roundtrip(
         drifts,
         asset_mismatches,
     })
+}
+
+pub fn verify_archive_bytes_roundtrip(
+    ext: &str,
+    label: &str,
+    bytes: &[u8],
+) -> Result<RoundtripReport> {
+    let lower_ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let stage = tempfile::Builder::new().prefix("uifumi_doctor_").tempdir()?;
+    let (kind, expected_json, expected_assets) = parse_expected_archive(&lower_ext, bytes)?;
+
+    unpack_bytes_to_dir(&lower_ext, "doctor_probe", bytes, stage.path())?;
+    let loaded = load_workspace(stage.path())?;
+    save_workspace(stage.path(), &loaded)?;
+    let (_, _, repacked_bytes) = pack_to_bytes(stage.path())?;
+
+    compare_repacked_bytes(kind, label, &expected_json, &expected_assets, &repacked_bytes)
+}
+
+pub fn verify_unpacked_roundtrip(
+    source_path: &Path,
+    unpacked_dir: &Path,
+) -> Result<RoundtripReport> {
+    let bytes = fs::read(source_path)?;
+    let lower_ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let (kind, expected_json, expected_assets) = parse_expected_archive(&lower_ext, &bytes)?;
+    let (_, _, repacked_bytes) = pack_to_bytes(unpacked_dir)?;
+    compare_repacked_bytes(
+        kind,
+        &source_path.display().to_string(),
+        &expected_json,
+        &expected_assets,
+        &repacked_bytes,
+    )
 }
 
 pub fn verify_archive_roundtrip(source_path: &Path) -> Result<RoundtripReport> {
@@ -640,14 +619,14 @@ mod tests {
                             "probability": 80,
                             "selectiveLogic": 1,
                             "useProbability": true,
-                            "customLoreFlag": "preserve-me"
+                            "customLoreFlag": "preserve-me\n\n"
                         }
                     ],
                     "regex": [
                         {
                             "comment": "상태창",
                             "in": "\\[HP:(\\d+)\\]",
-                            "out": "<b>$1</b>",
+                            "out": "<b>$1</b>\n\n",
                             "type": "editdisplay",
                             "flag": "g",
                             "ableFlag": true,
@@ -792,7 +771,14 @@ mod tests {
                     "name": "프리셋",
                     "temperature": 90,
                     "promptTemplate": [
-                        { "type": "plain", "type2": "main", "role": "system", "name": "메인", "text": "서술" },
+                        {
+                            "type": "plain",
+                            "type2": "main",
+                            "role": "system",
+                            "name": "메인",
+                            "innerFormat": "<d>\n{{slot}}\n</d>\n\n",
+                            "text": "서술"
+                        },
                         { "type": "chat", "rangeStart": 0, "rangeEnd": "end", "customBlockField": true }
                     ],
                     "customPromptTemplateToggle": "m=모드=select=A,B",

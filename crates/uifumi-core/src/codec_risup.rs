@@ -13,12 +13,24 @@ use rmpv::Value as MpValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value as JsonValue};
 use sha2::{Digest, Sha256};
-use std::io::{Cursor, Read, Write};
+use std::{
+    borrow::Cow,
+    io::{Cursor, Read, Write},
+    sync::OnceLock,
+};
 
 // RisuAI .risup encryption uses AES-256-GCM with SHA-256("risupreset") and a 12-byte zero IV.
 const RISUP_KEY_PASSPHRASE: &[u8] = b"risupreset";
 const RISUP_IV: [u8; 12] = [0u8; 12];
 const BINARY_MARKER_KEY: &str = "__uifumi_bin_b64__";
+const SENSITIVE_PRESET_KEYS: [&str; 6] = [
+    "openAIKey",
+    "proxyKey",
+    "claudeKey",
+    "googleKey",
+    "oobaKey",
+    "novelaiKey",
+];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -36,10 +48,13 @@ pub struct RisupArchive {
     pub compression_mode: RisupCompressionMode,
 }
 
-fn derive_key() -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(RISUP_KEY_PASSPHRASE);
-    hasher.finalize().into()
+fn derive_key() -> &'static [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(RISUP_KEY_PASSPHRASE);
+        hasher.finalize().into()
+    })
 }
 
 fn decompress_auto(data: &[u8]) -> Result<(Vec<u8>, RisupCompressionMode)> {
@@ -100,7 +115,13 @@ fn mp_to_json(v: MpValue) -> JsonValue {
         MpValue::F64(f) => Number::from_f64(f)
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null),
-        MpValue::String(s) => JsonValue::String(s.into_str().unwrap_or_default()),
+        MpValue::String(s) => {
+            let text = match s.as_str() {
+                Some(valid) => valid.to_string(),
+                None => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+            };
+            JsonValue::String(text)
+        }
         MpValue::Binary(bytes) => {
             let mut map = Map::new();
             map.insert(
@@ -114,7 +135,10 @@ fn mp_to_json(v: MpValue) -> JsonValue {
             let mut map = Map::new();
             for (k, val) in entries {
                 let key = match k {
-                    MpValue::String(s) => s.into_str().unwrap_or_default(),
+                    MpValue::String(s) => match s.as_str() {
+                        Some(valid) => valid.to_string(),
+                        None => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+                    },
                     other => other.to_string(),
                 };
                 map.insert(key, mp_to_json(val));
@@ -169,11 +193,11 @@ fn json_to_mp(v: &JsonValue) -> Result<MpValue> {
                 if let (Some(tag_val), Some(JsonValue::String(b64))) =
                     (map.get("__uifumi_ext_tag__"), map.get(BINARY_MARKER_KEY))
                 {
-                    if let Some(tag) = tag_val.as_i64() {
+                    if let Some(tag) = tag_val.as_i64().and_then(|t| i8::try_from(t).ok()) {
                         let bytes = B64
                             .decode(b64)
                             .map_err(|e| UifumiError::Format(format!("Base64 디코드 실패: {e}")))?;
-                        return Ok(MpValue::Ext(tag as i8, bytes));
+                        return Ok(MpValue::Ext(tag, bytes));
                     }
                 }
             }
@@ -186,19 +210,18 @@ fn json_to_mp(v: &JsonValue) -> Result<MpValue> {
     })
 }
 
-fn strip_sensitive_keys(preset: &mut JsonValue) {
+pub(crate) fn strip_sensitive_keys(preset: &mut JsonValue) {
     if let Some(obj) = preset.as_object_mut() {
-        for key in [
-            "openAIKey",
-            "proxyKey",
-            "claudeKey",
-            "googleKey",
-            "oobaKey",
-            "novelaiKey",
-        ] {
+        for key in SENSITIVE_PRESET_KEYS {
             obj.remove(key);
         }
     }
+}
+
+fn has_sensitive_keys(preset: &JsonValue) -> bool {
+    preset
+        .as_object()
+        .is_some_and(|obj| SENSITIVE_PRESET_KEYS.iter().any(|k| obj.contains_key(*k)))
 }
 
 pub fn parse_risup(raw: &[u8]) -> Result<RisupArchive> {
@@ -223,7 +246,10 @@ pub fn parse_risup(raw: &[u8]) -> Result<RisupArchive> {
 
     for (k, v) in envelope_entries {
         let key = match k {
-            MpValue::String(s) => s.into_str().unwrap_or_default(),
+            MpValue::String(s) => match s.as_str() {
+                Some(valid) => valid.to_string(),
+                None => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+            },
             other => other.to_string(),
         };
         if key == "preset" || key == "pres" {
@@ -251,7 +277,7 @@ pub fn parse_risup(raw: &[u8]) -> Result<RisupArchive> {
         .ok_or_else(|| UifumiError::Format("RISUP에 preset 페이로드가 없습니다.".into()))?;
 
     let key = derive_key();
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| UifumiError::Crypto(format!("AES 키 초기화 실패: {e}")))?;
     let nonce = Nonce::from_slice(&RISUP_IV);
     let decrypted = cipher
@@ -277,16 +303,21 @@ pub fn parse_risup(raw: &[u8]) -> Result<RisupArchive> {
 }
 
 pub fn build_risup(archive: &RisupArchive) -> Result<Vec<u8>> {
-    let mut sanitized = archive.preset.clone();
-    strip_sensitive_keys(&mut sanitized);
+    let sanitized: Cow<'_, JsonValue> = if has_sensitive_keys(&archive.preset) {
+        let mut copy = archive.preset.clone();
+        strip_sensitive_keys(&mut copy);
+        Cow::Owned(copy)
+    } else {
+        Cow::Borrowed(&archive.preset)
+    };
 
-    let preset_mp = json_to_mp(&sanitized)?;
+    let preset_mp = json_to_mp(sanitized.as_ref())?;
     let mut preset_bytes = Vec::new();
     rmpv::encode::write_value(&mut preset_bytes, &preset_mp)
         .map_err(|e| UifumiError::Format(format!("RISUP 본문 MsgPack 인코드 실패: {e}")))?;
 
     let key = derive_key();
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| UifumiError::Crypto(format!("AES 키 초기화 실패: {e}")))?;
     let nonce = Nonce::from_slice(&RISUP_IV);
     let encrypted = cipher
@@ -333,7 +364,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn risup_roundtrip_all_modes() {
+    fn risup_roundtrip_all_modes_preserves_envelope_and_strips_keys() {
+        let mut extras = Map::new();
+        extras.insert("customEnvelope".into(), json!({ "author": "uifumi" }));
         for mode in [
             RisupCompressionMode::Gzip,
             RisupCompressionMode::Zlib,
@@ -349,7 +382,7 @@ mod tests {
                     "customPromptTemplateToggle": "=기본=group\nmode=모드=select=소설,롤플\n==groupEnd",
                     "openAIKey": "sk-secret"
                 }),
-                envelope_extras: Map::new(),
+                envelope_extras: extras.clone(),
                 compression_mode: mode,
             };
             let encoded = build_risup(&archive).unwrap();
@@ -357,7 +390,35 @@ mod tests {
             assert_eq!(decoded.compression_mode, mode);
             assert_eq!(decoded.preset["name"], "페메 테스트 프리셋");
             assert!(decoded.preset.get("openAIKey").is_none());
+            assert_eq!(
+                decoded.envelope_extras.get("customEnvelope"),
+                Some(&json!({ "author": "uifumi" }))
+            );
         }
+    }
+
+    #[test]
+    fn risup_rejects_corrupt_ciphertext_and_msgpack() {
+        let bad_env = compress_with_mode(&[0xC1], RisupCompressionMode::Gzip).unwrap();
+        assert!(matches!(
+            parse_risup(&rpack::encode(&bad_env)),
+            Err(UifumiError::Format(_))
+        ));
+
+        let mut env_bytes = Vec::new();
+        rmpv::encode::write_value(
+            &mut env_bytes,
+            &MpValue::Map(vec![(
+                MpValue::String("preset".into()),
+                MpValue::Binary(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]),
+            )]),
+        )
+        .unwrap();
+        let bad_cipher = compress_with_mode(&env_bytes, RisupCompressionMode::Gzip).unwrap();
+        assert!(matches!(
+            parse_risup(&rpack::encode(&bad_cipher)),
+            Err(UifumiError::Crypto(_))
+        ));
     }
 
     #[test]

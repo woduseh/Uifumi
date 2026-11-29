@@ -11,7 +11,5 @@ path = "src/main.rs"
 [dependencies]
 uifumi-core = { path = "../uifumi-core" }
 clap.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tiny_http.workspace = true
-base64.workspace = true
