@@ -1130,6 +1130,103 @@
   border-radius: var(--radius-sm);
 }
 
+/* Fullscreen First-Message / Greeting Preview Workspace */
+.preview-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-page);
+  overflow: hidden;
+}
+
+.preview-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 20px;
+  background: var(--bg-sheet);
+  border-bottom: 1px solid var(--hairline);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.preview-topbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.preview-greeting-select {
+  width: auto;
+  min-width: 168px;
+}
+
+.preview-workspace-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px 40px;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+.preview-workspace-body.desktop {
+  padding: 0;
+  background: var(--bg-sheet);
+}
+
+.preview-full-frame.desktop {
+  width: 100%;
+  min-height: 100%;
+  padding: 28px 36px 56px;
+  background: var(--bg-sheet);
+}
+
+.preview-full-frame.mobile {
+  width: 390px;
+  max-width: 100%;
+  height: min(760px, calc(100vh - 150px));
+  min-height: 420px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-sheet);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+
+.preview-mobile-iframe {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: none;
+  display: block;
+  background: var(--bg-sheet);
+}
+
+.preview-frame-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--hairline);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.risu-preview-canvas {
+  width: 100%;
+  min-width: 0;
+  isolation: isolate;
+}
+
 /* Fullscreen Desktop Diagnostics & Simulation Workspace */
 .diag-workspace {
   flex: 1;
@@ -1551,5 +1648,18 @@
     left: 16px;
     right: 16px;
     bottom: 16px;
+  }
+
+  .preview-topbar {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .preview-full-frame.desktop {
+    padding: 16px 14px 32px;
+  }
+
+  .preview-workspace-body {
+    padding: 12px 10px 28px;
   }
 }

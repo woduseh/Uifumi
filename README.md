@@ -1,6 +1,6 @@
 # Uifumi (우이후미)
 
-RisuAI 캐릭터 카드(`.charx`), 모듈(`.risum`), 프롬프트 프리셋(`.risup`)을 평문 폴더로 무손실 해체(Unpack)해 사람과 AI 에이전트가 함께 다듬고 다시 원본 규격으로 제본(Pack)하는 Windows 네이티브 창작 공방이에요.
+RisuAI 캐릭터 카드(`.charx`), 모듈(`.risum`), 프롬프트 프리셋(`.risup`)을 평문 폴더로 무손실 해체(Unpack)해 사람과 AI 에이전트가 함께 다듬고 다시 원본 규격으로 제본(Pack)하는 Windows 네이티브 창작 공방입니다.
 
 ## 주요 구성
 
@@ -34,16 +34,16 @@ my-bot/
 
 ```powershell
 # 아카이브를 평문 공방 폴더로 해체
-.\target\debug\uifumi.exe unpack .\character.charx .\my-bot
+.\target\release\uifumi.exe unpack .\character.charx .\my-bot
 
 # 공방 정적 진단 (CBS, Lua 문법, 정규식, 누락 에셋, 미정의 변수)
-.\target\debug\uifumi.exe diagnose .\my-bot
+.\target\release\uifumi.exe diagnose .\my-bot
 
 # 로어북 및 정규식 시뮬레이션
-.\target\debug\uifumi.exe simulate .\my-bot --message "도서관에 들어갔다" --mode editdisplay
+.\target\release\uifumi.exe simulate .\my-bot --message "도서관에 들어갔다" --mode editdisplay
 
 # 평문 공방 폴더를 다시 아카이브로 제본
-.\target\debug\uifumi.exe pack .\my-bot .\character-out.charx
+.\target\release\uifumi.exe pack .\my-bot .\character-out.charx
 ```
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
@@ -68,7 +68,7 @@ my-bot/
 npm.cmd run check
 npm.cmd run build:web
 
-# Rust 전체 테스트 및 네이티브 바이너리 빌드
+# Rust 전체 테스트 및 네이티브 릴리스 바이너리 빌드
 cargo test --workspace
-cargo build --workspace
+cargo build --workspace --release
 ```

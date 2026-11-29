@@ -1,10 +1,12 @@
-import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { ArrowDown, ArrowUp, Maximize2, Plus, Trash2 } from 'lucide-react';
 import type { VarLocation, WorkspaceDocument } from '../lib/types';
 import { CodeEditor } from './CodeEditor';
 
 interface GreetingsStudioProps {
   doc: WorkspaceDocument;
+  selectedIdx: number;
+  onSelectIdx: (idx: number) => void;
+  onOpenFullscreenPreview: (idx: number) => void;
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
   onJumpFile: (file: string) => void;
@@ -12,11 +14,14 @@ interface GreetingsStudioProps {
 
 export function GreetingsStudio({
   doc,
+  selectedIdx,
+  onSelectIdx,
+  onOpenFullscreenPreview,
   onChange,
   varReferences,
   onJumpFile,
 }: GreetingsStudioProps) {
-  const [selectedIdx, setSelectedIdx] = useState<number>(-1);
+  const safeIdx = selectedIdx >= 0 && selectedIdx < doc.greetings.length ? selectedIdx : -1;
 
   const addGreeting = () => {
     onChange((prev) => {
@@ -29,7 +34,7 @@ export function GreetingsStudio({
           content: '',
         },
       ];
-      setSelectedIdx(greetings.length - 1);
+      onSelectIdx(greetings.length - 1);
       return { ...prev, greetings };
     });
   };
@@ -43,7 +48,7 @@ export function GreetingsStudio({
       copy.splice(target, 0, item);
       return { ...prev, greetings: copy };
     });
-    setSelectedIdx(target);
+    onSelectIdx(target);
   };
 
   const removeGreeting = (idx: number) => {
@@ -51,10 +56,10 @@ export function GreetingsStudio({
       ...prev,
       greetings: prev.greetings.filter((_, i) => i !== idx),
     }));
-    setSelectedIdx(-1);
+    onSelectIdx(-1);
   };
 
-  const activeAlt = selectedIdx >= 0 ? doc.greetings[selectedIdx] : null;
+  const activeAlt = safeIdx >= 0 ? doc.greetings[safeIdx] : null;
 
   return (
     <div className="master-detail">
@@ -69,8 +74,8 @@ export function GreetingsStudio({
         <div className="master-items">
           <button
             type="button"
-            className={`list-item${selectedIdx === -1 ? ' selected' : ''}`}
-            onClick={() => setSelectedIdx(-1)}
+            className={`list-item${safeIdx === -1 ? ' selected' : ''}`}
+            onClick={() => onSelectIdx(-1)}
           >
             <div className="list-item-main">
               <span className="list-item-title">첫 메시지 (기본)</span>
@@ -81,8 +86,8 @@ export function GreetingsStudio({
           {doc.greetings.map((g, idx) => (
             <div
               key={`${g.file_path}-${idx}`}
-              className={`list-item${selectedIdx === idx ? ' selected' : ''}`}
-              onClick={() => setSelectedIdx(idx)}
+              className={`list-item${safeIdx === idx ? ' selected' : ''}`}
+              onClick={() => onSelectIdx(idx)}
             >
               <div className="list-item-main">
                 <span className="list-item-title">대체 인사말 {idx + 1}</span>
@@ -123,18 +128,27 @@ export function GreetingsStudio({
 
       <div className="detail-pane">
         <div className="detail-header">
-          <h2>{activeAlt ? `대체 인사말 ${selectedIdx + 1}` : '첫 메시지 (first-message.md)'}</h2>
+          <h2>{activeAlt ? `대체 인사말 ${safeIdx + 1}` : '첫 메시지 (first-message.md)'}</h2>
+          <button
+            type="button"
+            className="btn-subtle"
+            onClick={() => onOpenFullscreenPreview(safeIdx)}
+            title="현재 인사말을 데스크톱 전체화면으로 미리보기 (F5)"
+          >
+            <Maximize2 size={14} />
+            <span>화면 크게 보기</span>
+          </button>
         </div>
 
         <CodeEditor
-          docKey={`${doc.workspace_dir}:greeting:${selectedIdx}`}
+          docKey={`${doc.workspace_dir}:greeting:${safeIdx}`}
           value={activeAlt ? activeAlt.content : doc.first_message}
           onChange={(val) => {
             if (activeAlt) {
               onChange((prev) => ({
                 ...prev,
                 greetings: prev.greetings.map((item, i) =>
-                  i === selectedIdx ? { ...item, content: val } : item,
+                  i === safeIdx ? { ...item, content: val } : item,
                 ),
               }));
             } else {

@@ -1,4 +1,4 @@
-import { X } from 'lucide-react';
+import { Maximize2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { simulateWorkspace } from '../lib/api';
 import { renderPreviewHtml } from '../lib/preview-render';
@@ -6,20 +6,30 @@ import type { SimulateResult, WorkspaceDocument } from '../lib/types';
 
 interface PreviewDockProps {
   doc: WorkspaceDocument;
+  greetingIndex: number;
+  onChangeGreetingIndex: (idx: number) => void;
+  onExpandFullscreen: () => void;
   onClose: () => void;
 }
 
-export function PreviewDock({ doc, onClose }: PreviewDockProps) {
+export function PreviewDock({
+  doc,
+  greetingIndex,
+  onChangeGreetingIndex,
+  onExpandFullscreen,
+  onClose,
+}: PreviewDockProps) {
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
-  const [greetingChoice, setGreetingChoice] = useState<number>(-1);
   const [simResult, setSimResult] = useState<SimulateResult | null>(null);
 
+  const safeIndex = greetingIndex >= 0 && greetingIndex < doc.greetings.length ? greetingIndex : -1;
+
   const previewSource = useMemo(() => {
-    if (greetingChoice >= 0 && doc.greetings[greetingChoice]) {
-      return doc.greetings[greetingChoice].content;
+    if (safeIndex >= 0 && doc.greetings[safeIndex]) {
+      return doc.greetings[safeIndex].content;
     }
     return doc.first_message || doc.description;
-  }, [doc, greetingChoice]);
+  }, [doc, safeIndex]);
 
   useEffect(() => {
     let cancelled = false;
@@ -43,12 +53,24 @@ export function PreviewDock({ doc, onClose }: PreviewDockProps) {
   }, [simResult, previewSource, doc.background_html, doc.workspace_dir, doc.assets]);
 
   return (
-    <aside className="right-dock" aria-label="실시간 미리보기">
+    <aside className="right-dock" aria-label="실시간 미리보기 독">
       <div className="dock-header">
         <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>실시간 미리보기</span>
-        <button type="button" className="icon-mini" aria-label="미리보기 닫기" onClick={onClose}>
-          <X size={16} />
-        </button>
+        <div className="header-right" style={{ gap: 4 }}>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ height: 28, padding: '0 8px' }}
+            onClick={onExpandFullscreen}
+            title="데스크톱 전체화면으로 크게 보기"
+          >
+            <Maximize2 size={14} />
+            <span>크게 보기</span>
+          </button>
+          <button type="button" className="icon-mini" aria-label="미리보기 닫기" onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
       </div>
 
       <div className="dock-body">
@@ -57,12 +79,12 @@ export function PreviewDock({ doc, onClose }: PreviewDockProps) {
             aria-label="미리볼 인사말"
             className="select-input"
             style={{ maxWidth: 210 }}
-            value={greetingChoice}
-            onChange={(e) => setGreetingChoice(Number(e.target.value))}
+            value={safeIndex}
+            onChange={(e) => onChangeGreetingIndex(Number(e.target.value))}
           >
             <option value={-1}>첫 메시지</option>
-            {doc.greetings.map((_, idx) => (
-              <option key={idx} value={idx}>
+            {doc.greetings.map((g, idx) => (
+              <option key={`${g.file_path}-${idx}`} value={idx}>
                 대체 인사말 {idx + 1}
               </option>
             ))}
@@ -91,15 +113,16 @@ export function PreviewDock({ doc, onClose }: PreviewDockProps) {
         </div>
 
         <div className={`preview-stage${viewport === 'mobile' ? ' mobile-width' : ''}`}>
-          {rendered.scopedCss && <style>{rendered.scopedCss}</style>}
-          <div
-            className="preview-prose"
-            // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized via DOMPurify
-            dangerouslySetInnerHTML={{
-              __html:
-                rendered.html || '<p style="color: var(--ink-muted)">표시할 본문이 없습니다.</p>',
-            }}
-          />
+          <div className="risu-preview-canvas preview-prose">
+            {rendered.scopedCss && <style>{rendered.scopedCss}</style>}
+            <div
+              // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized via DOMPurify
+              dangerouslySetInnerHTML={{
+                __html:
+                  rendered.html || '<p style="color: var(--ink-muted)">표시할 본문이 없습니다.</p>',
+              }}
+            />
+          </div>
         </div>
       </div>
     </aside>

@@ -16,6 +16,24 @@ function resolveAssetLookup(workspaceDir: string, assets: AssetEntry[]): Map<str
   return map;
 }
 
+function extractStyles(source: string): { stripped: string; css: string } {
+  let css = '';
+  const styleRe = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  const stripped = source.replace(styleRe, (_full, body: string) => {
+    css += `${body}\n`;
+    return '';
+  });
+  return { stripped, css };
+}
+
+function scopePreviewCss(rawCss: string): string {
+  if (!rawCss.trim()) return '';
+  return rawCss.replace(
+    /(^|[},;\s])(?:html|body|:root)(?=[\s,{:.#\[>~+])/gi,
+    '$1.risu-preview-canvas',
+  );
+}
+
 export function renderPreviewHtml(
   text: string,
   backgroundHtml: string,
@@ -24,7 +42,11 @@ export function renderPreviewHtml(
 ): { html: string; scopedCss: string } {
   const lookup = resolveAssetLookup(workspaceDir, assets);
 
-  const replacedAssets = text.replace(
+  const bgExtracted = extractStyles(backgroundHtml);
+  const textExtracted = extractStyles(text);
+  const scopedCss = scopePreviewCss(`${bgExtracted.css}\n${textExtracted.css}`);
+
+  const replacedAssets = textExtracted.stripped.replace(
     /\{\{(?:raw|image|img)::([^}]+)\}\}/gi,
     (_m, rawName: string) => {
       const key = rawName.trim();
@@ -44,16 +66,41 @@ export function renderPreviewHtml(
     },
   );
 
-  let scopedCss = '';
-  const styleRe = /<style[^>]*>([\s\S]*?)<\/style>/gi;
-  let match: RegExpExecArray | null = styleRe.exec(backgroundHtml);
-  while (match !== null) {
-    scopedCss += `${match[1]}\n`;
-    match = styleRe.exec(backgroundHtml);
-  }
-
   const sanitized = DOMPurify.sanitize(rewrittenImg, {
-    ADD_ATTR: ['style', 'class'],
+    ADD_TAGS: [
+      'details',
+      'summary',
+      'input',
+      'label',
+      'svg',
+      'path',
+      'circle',
+      'rect',
+      'line',
+      'polyline',
+      'polygon',
+      'g',
+      'defs',
+      'linearGradient',
+      'stop',
+    ],
+    ADD_ATTR: [
+      'style',
+      'class',
+      'id',
+      'for',
+      'type',
+      'name',
+      'checked',
+      'open',
+      'viewBox',
+      'fill',
+      'stroke',
+      'stroke-width',
+      'd',
+      'aria-label',
+      'aria-hidden',
+    ],
   });
 
   return { html: sanitized, scopedCss };

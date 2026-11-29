@@ -10,6 +10,7 @@ import { LorebookStudio } from './components/LorebookStudio';
 import { OnboardingView } from './components/OnboardingView';
 import { OverviewEditor } from './components/OverviewEditor';
 import { PreviewDock } from './components/PreviewDock';
+import { PreviewWorkspace } from './components/PreviewWorkspace';
 import { RisupStudio } from './components/RisupStudio';
 import { ScriptsStudio } from './components/ScriptsStudio';
 import { SectionRail } from './components/SectionRail';
@@ -71,7 +72,8 @@ export function App() {
   const [doc, setDoc] = useState<WorkspaceDocument | null>(null);
   const [section, setSection] = useState<StudioSection>('overview');
   const [focusFile, setFocusFile] = useState<string | null>(null);
-  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewMode, setPreviewMode] = useState<'closed' | 'fullscreen' | 'dock'>('closed');
+  const [activeGreetingIdx, setActiveGreetingIdx] = useState<number>(-1);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -176,6 +178,8 @@ export function App() {
         setDoc(loaded);
         setOnboardingOpen(false);
         setDiagnosticsOpen(false);
+        setPreviewMode('closed');
+        setActiveGreetingIdx(-1);
         setSection(defaultSectionForKind(loaded.kind));
         setSaveState('saved');
         setPackPath(`${loaded.workspace_dir}\\${loaded.manifest.name || 'output'}.${loaded.kind}`);
@@ -292,9 +296,11 @@ export function App() {
       if (e.key === 'F5') {
         e.preventDefault();
         setDiagnosticsOpen(false);
-        setPreviewOpen((v) => !v);
+        setOnboardingOpen(false);
+        setPreviewMode((m) => (m === 'closed' ? 'fullscreen' : 'closed'));
       } else if (e.key === 'F6') {
         e.preventDefault();
+        setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
         setDiagnosticsOpen((v) => !v);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -362,10 +368,17 @@ export function App() {
   const handleJumpFile = (file: string) => {
     setDiagnosticsOpen(false);
     setOnboardingOpen(false);
+    setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
     setFocusFile(file);
     if (file.startsWith('lorebook/')) setSection('lorebook');
-    else if (file.startsWith('greetings/') || file === 'first-message.md') setSection('greetings');
-    else if (file.startsWith('scripts/')) setSection('scripts');
+    else if (file === 'first-message.md') {
+      setActiveGreetingIdx(-1);
+      setSection('greetings');
+    } else if (file.startsWith('greetings/')) {
+      const idx = doc?.greetings.findIndex((g) => g.file_path === file) ?? -1;
+      setActiveGreetingIdx(idx);
+      setSection('greetings');
+    } else if (file.startsWith('scripts/')) setSection('scripts');
     else if (file.startsWith('styles/')) setSection('styles');
     else if (file.startsWith('prompts/')) setSection('prompts');
     else if (file === 'toggles.txt') setSection('toggles');
@@ -375,6 +388,15 @@ export function App() {
   const handleSelectPalette = (entry: PaletteEntry) => {
     setDiagnosticsOpen(false);
     setOnboardingOpen(false);
+    setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
+    if (entry.section === 'greetings' && entry.file) {
+      if (entry.file === 'first-message.md') {
+        setActiveGreetingIdx(-1);
+      } else {
+        const idx = doc?.greetings.findIndex((g) => g.file_path === entry.file) ?? -1;
+        setActiveGreetingIdx(idx);
+      }
+    }
     setSection(entry.section);
     if (entry.file) setFocusFile(entry.file);
   };
@@ -391,13 +413,14 @@ export function App() {
         doc={doc}
         saveState={saveState}
         theme={theme}
-        previewOpen={previewOpen}
+        previewOpen={previewMode !== 'closed'}
         diagnosticsOpen={diagnosticsOpen}
         onboardingOpen={onboardingOpen}
         diagnosis={diagnosis}
         onGoHome={() => {
           setDoc(null);
-          setPreviewOpen(false);
+          setPreviewMode('closed');
+          setActiveGreetingIdx(-1);
           setDiagnosticsOpen(false);
           setOnboardingOpen(false);
           setDiagnosis(null);
@@ -406,14 +429,16 @@ export function App() {
         onTogglePreview={() => {
           setDiagnosticsOpen(false);
           setOnboardingOpen(false);
-          setPreviewOpen((v) => !v);
+          setPreviewMode((m) => (m === 'closed' ? 'fullscreen' : 'closed'));
         }}
         onToggleDiagnostics={() => {
           setOnboardingOpen(false);
+          setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
           setDiagnosticsOpen((v) => !v);
         }}
         onToggleOnboarding={() => {
           setDiagnosticsOpen(false);
+          setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
           setOnboardingOpen((v) => !v);
         }}
         onOpenPalette={() => setPaletteOpen(true)}
@@ -474,6 +499,20 @@ export function App() {
           onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir)}
           onJumpFile={handleJumpFile}
         />
+      ) : previewMode === 'fullscreen' ? (
+        <PreviewWorkspace
+          doc={doc}
+          theme={theme}
+          greetingIndex={activeGreetingIdx}
+          onChangeGreetingIndex={setActiveGreetingIdx}
+          onEditGreeting={(idx) => {
+            setActiveGreetingIdx(idx);
+            setSection('greetings');
+            setPreviewMode('closed');
+          }}
+          onSwitchToDock={() => setPreviewMode('dock')}
+          onClose={() => setPreviewMode('closed')}
+        />
       ) : (
         <div className="studio-body">
           <SectionRail doc={doc} active={section} onSelect={setSection} />
@@ -490,6 +529,13 @@ export function App() {
             {section === 'greetings' && (
               <GreetingsStudio
                 doc={doc}
+                selectedIdx={activeGreetingIdx}
+                onSelectIdx={setActiveGreetingIdx}
+                onOpenFullscreenPreview={(idx) => {
+                  setActiveGreetingIdx(idx);
+                  setDiagnosticsOpen(false);
+                  setPreviewMode('fullscreen');
+                }}
                 onChange={mutateDoc}
                 varReferences={diagnosis?.var_references}
                 onJumpFile={handleJumpFile}
@@ -549,7 +595,15 @@ export function App() {
             )}
           </main>
 
-          {previewOpen && <PreviewDock doc={doc} onClose={() => setPreviewOpen(false)} />}
+          {previewMode === 'dock' && (
+            <PreviewDock
+              doc={doc}
+              greetingIndex={activeGreetingIdx}
+              onChangeGreetingIndex={setActiveGreetingIdx}
+              onExpandFullscreen={() => setPreviewMode('fullscreen')}
+              onClose={() => setPreviewMode('closed')}
+            />
+          )}
         </div>
       )}
 
