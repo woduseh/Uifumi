@@ -71,19 +71,11 @@ export function StudioHeader({
       <div className="header-left">
         <button type="button" className="brand-mark" onClick={onGoHome} title="작업대 홈으로 이동">
           <svg width="24" height="24" viewBox="0 0 72 72" fill="none" aria-hidden="true">
-            <rect width="72" height="72" rx="14" fill="#262225" />
-            <rect
-              x="7"
-              y="7"
-              width="58"
-              height="58"
-              rx="10"
-              stroke="var(--gold-accent)"
-              strokeWidth="3"
-            />
-            <rect x="17" y="14" width="38" height="44" rx="4" fill="#F6F3ED" />
-            <rect x="17" y="14" width="7" height="44" rx="2" fill="#D4C8BA" />
-            <path d="M40 14H49V42L44.5 37.5L40 42V14Z" fill="#7D92CC" />
+            <rect width="72" height="72" rx="14" fill="#14141b" />
+            <rect x="7" y="7" width="58" height="58" rx="10" stroke="#ecd3ad" strokeWidth="3" />
+            <rect x="17" y="14" width="38" height="44" rx="4" fill="#f1e2d5" />
+            <rect x="17" y="14" width="7" height="44" rx="2" fill="#cbbba8" />
+            <path d="M40 14H49V42L44.5 37.5L40 42V14Z" fill="#7d92cc" />
           </svg>
           <span>Uifumi</span>
         </button>

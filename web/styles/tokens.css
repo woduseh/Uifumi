@@ -1,78 +1,97 @@
+@font-face {
+  font-family: "Gowun Batang";
+  src: url("../fonts/GowunBatang-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
-  /* Kozeki Ui Library Light — oatmeal cardigan, archival parchment, periwinkle ribbon, antique gold */
-  --bg-page: #f5f2ec;
-  --bg-sheet: #fcfbf8;
-  --bg-rail: #ece6dd;
-  --bg-subtle: #f1ece3;
-  --bg-hover: #e3dbd0;
-  --bg-selected: #dce1f0;
+  color-scheme: light;
+  /* Sister Library Light (aligned with Uimori "고서관 (우이)") */
+  --bg-page: #f5f2eb;
+  --bg-sheet: #faf8f4;
+  --bg-raised: #fdfcf9;
+  --bg-rail: #ede8df;
+  --bg-subtle: #f0ebe1;
+  --bg-hover: #e2dcd1;
+  --bg-selected: #e8e2d5;
 
-  --ink-primary: #222026;
-  --ink-muted: #5f5a5e;
+  --ink-primary: #1e222d;
+  --ink-muted: #585960;
 
-  --accent: #4e619b;
-  --accent-hover: #3e4f82;
-  --accent-ink: #ffffff;
-  --accent-tint: #e7ecf6;
-  --gold-accent: #9e7b42;
+  --accent: #273046;
+  --accent-hover: #1e2638;
+  --accent-ink: #fbf3e4;
+  --accent-text: #2c385c;
+  --accent-tint: #e8e2d5;
+  --ribbon: #3d528c;
+  --ribbon-tint: #e4e9f6;
+  --gold-accent: #8a6a32;
 
-  --hairline: #ddd5c9;
-  --hairline-strong: #c5bbae;
-  --focus-ring: #4e619b;
+  --hairline: #d5cec2;
+  --hairline-strong: #aba396;
+  --focus-ring: #2c385c;
 
-  --danger: #b42318;
-  --danger-tint: #fdf2f0;
-  --warning: #9a4a08;
-  --warning-tint: #fdf6e9;
-  --ok: #266b4c;
+  --danger: #ce2c31;
+  --danger-tint: #feebec;
+  --warning: #7a4b1e;
+  --warning-tint: #fff7c2;
+  --ok: #1d5c46;
 
-  --font-sans: "Pretendard Variable", "Segoe UI Variable Text", "Malgun Gothic", system-ui,
-    sans-serif;
+  --font-sans: "Pretendard Variable", "Pretendard", "SUIT Variable", "Segoe UI Variable Text",
+    "Malgun Gothic", system-ui, sans-serif;
+  --font-serif: "Gowun Batang", "MaruBuri", "RIDIBatang", "Noto Serif KR", Georgia, serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
 
   --text-heading: 1.0625rem;
   --text-body: 0.9375rem;
   --text-sm: 0.8125rem;
 
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
 
-  --shadow-float: 0 12px 32px rgba(34, 32, 38, 0.14);
+  --shadow-float: 0 12px 32px rgba(24, 27, 36, 0.14), 0 2px 6px rgba(24, 27, 36, 0.08);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --motion-fast: 160ms;
   --motion-panel: 220ms;
 }
 
 [data-theme="dark"] {
-  /* Kozeki Ui Library Night — aged dark wood, quiet espresso charcoal, periwinkle ribbon, champagne gold */
-  --bg-page: #181617;
-  --bg-sheet: #211e1f;
-  --bg-rail: #1c191a;
-  --bg-subtle: #282425;
-  --bg-hover: #332e30;
-  --bg-selected: #2d3246;
+  color-scheme: dark;
+  /* Sister Library Dark (aligned with Uimori "고서관 (우이)") */
+  --bg-page: #171920;
+  --bg-sheet: #20232d;
+  --bg-raised: #2a2f3c;
+  --bg-rail: #1d2029;
+  --bg-subtle: #262a36;
+  --bg-hover: #2c313f;
+  --bg-selected: #2f3546;
 
-  --ink-primary: #ede8e1;
-  --ink-muted: #a69e97;
+  --ink-primary: #ebe7df;
+  --ink-muted: #aaa6a0;
 
-  --accent: #8296d4;
-  --accent-hover: #98aae0;
-  --accent-ink: #151419;
-  --accent-tint: #262b3d;
-  --gold-accent: #d4b886;
+  --accent: #ecd3ad;
+  --accent-hover: #f5e0be;
+  --accent-ink: #181b24;
+  --accent-text: #f0d7b0;
+  --accent-tint: #2e2c28;
+  --ribbon: #9eb2f0;
+  --ribbon-tint: #252c40;
+  --gold-accent: #ecd3ad;
 
-  --hairline: #332e30;
-  --hairline-strong: #474043;
-  --focus-ring: #98aae0;
+  --hairline: #353a47;
+  --hairline-strong: #5c6274;
+  --focus-ring: #f0d7b0;
 
-  --danger: #f57c73;
-  --danger-tint: #331e20;
-  --warning: #e8b06b;
-  --warning-tint: #2f2519;
-  --ok: #6cc99f;
+  --danger: #ff9592;
+  --danger-tint: #3b1219;
+  --warning: #ffca16;
+  --warning-tint: #302008;
+  --ok: #1fd8a4;
 
-  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.52);
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
 }
 
 @media (prefers-reduced-motion: reduce) {
