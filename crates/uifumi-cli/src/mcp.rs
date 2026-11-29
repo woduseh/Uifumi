@@ -17,7 +17,7 @@ use uifumi_core::{
     },
     diff::diff_targets,
     doctor::{
-        verify_archive_roundtrip, verify_targets_roundtrip_parallel, verify_unpacked_roundtrip,
+        unpack_and_verify_fast, verify_archive_roundtrip, verify_targets_roundtrip_parallel,
         verify_workspace_roundtrip,
     },
     refactor::rename_workspace_variable,
@@ -532,30 +532,22 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     let src = Path::new(str_arg("source_path")?);
                     let dst = Path::new(str_arg("target_dir")?);
                     let verify = args.get("verify").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let summary = unpack_to_dir(src, dst).map_err(|e| e.to_string())?;
-                    let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
                     if verify {
+                        let (summary, _doc, rt) =
+                            unpack_and_verify_fast(src, dst).map_err(|e| e.to_string())?;
+                        let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
                         if let Some(obj) = val.as_object_mut() {
-                            match verify_unpacked_roundtrip(src, dst) {
-                                Ok(rt) => {
-                                    obj.insert("roundtrip_ok".into(), Value::Bool(rt.ok));
-                                    obj.insert(
-                                        "roundtrip_drifts".into(),
-                                        serde_json::to_value(&rt.drifts)
-                                            .map_err(|e| e.to_string())?,
-                                    );
-                                }
-                                Err(err) => {
-                                    obj.insert("roundtrip_ok".into(), Value::Bool(false));
-                                    obj.insert(
-                                        "roundtrip_error".into(),
-                                        Value::String(err.to_string()),
-                                    );
-                                }
-                            }
+                            obj.insert("roundtrip_ok".into(), Value::Bool(rt.ok));
+                            obj.insert(
+                                "roundtrip_drifts".into(),
+                                serde_json::to_value(&rt.drifts).map_err(|e| e.to_string())?,
+                            );
                         }
+                        Ok(val)
+                    } else {
+                        let summary = unpack_to_dir(src, dst).map_err(|e| e.to_string())?;
+                        serde_json::to_value(summary).map_err(|e| e.to_string())
                     }
-                    Ok(val)
                 }
                 "init" => {
                     let dst_str = args

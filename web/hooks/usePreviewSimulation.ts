@@ -10,6 +10,7 @@ interface UsePreviewSimulationOptions {
   variables?: Record<string, string>;
   toggles?: Record<string, string>;
   debounceMs?: number;
+  enabled?: boolean;
 }
 
 export function usePreviewSimulation({
@@ -19,6 +20,7 @@ export function usePreviewSimulation({
   variables,
   toggles,
   debounceMs = 250,
+  enabled = true,
 }: UsePreviewSimulationOptions) {
   const [simResult, setSimResult] = useState<SimulateResult | null>(null);
   const docRef = useRef(doc);
@@ -36,6 +38,11 @@ export function usePreviewSimulation({
 
   const workspaceDir = doc.workspace_dir;
   const charName = doc.manifest.name;
+  const firstMessage = doc.first_message;
+  const lorebook = doc.lorebook;
+  const luaTriggers = doc.lua_triggers;
+  const triggerScripts = doc.trigger_scripts;
+  const prompts = doc.prompts;
   const regexScripts = doc.regex_scripts;
   const docVariables = doc.variables;
   const docToggles = doc.toggles;
@@ -45,14 +52,34 @@ export function usePreviewSimulation({
       ...docRef.current,
       workspace_dir: workspaceDir,
       manifest: { ...docRef.current.manifest, name: charName },
+      first_message: firstMessage,
+      lorebook,
+      lua_triggers: luaTriggers,
+      trigger_scripts: triggerScripts,
+      prompts,
       regex_scripts: regexScripts,
       variables: docVariables,
       toggles: docToggles,
     }),
-    [workspaceDir, charName, regexScripts, docVariables, docToggles],
+    [
+      workspaceDir,
+      charName,
+      firstMessage,
+      lorebook,
+      luaTriggers,
+      triggerScripts,
+      prompts,
+      regexScripts,
+      docVariables,
+      docToggles,
+    ],
   );
 
   useEffect(() => {
+    if (!enabled) {
+      hasRunRef.current = false;
+      return;
+    }
     let cancelled = false;
     const run = () => {
       void simulateWorkspace(
@@ -86,12 +113,13 @@ export function usePreviewSimulation({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [simDoc, previewSource, userName, variables, toggles, debounceMs]);
+  }, [enabled, simDoc, previewSource, userName, variables, toggles, debounceMs]);
 
   const rendered = useMemo(() => {
+    if (!enabled) return { html: '', rawCss: '' };
     const text = simResult ? simResult.after_regex : previewSource;
     return renderPreviewHtml(text, doc.background_html, doc.workspace_dir, doc.assets);
-  }, [simResult, previewSource, doc.background_html, doc.workspace_dir, doc.assets]);
+  }, [enabled, simResult, previewSource, doc.background_html, doc.workspace_dir, doc.assets]);
 
   return { safeIndex, previewSource, simResult, rendered };
 }

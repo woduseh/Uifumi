@@ -177,7 +177,7 @@ pub fn unpack_to_dir(source_file: &Path, target_dir: &Path) -> Result<WorkspaceS
     unpack_bytes_to_dir(ext, fallback_name, &bytes, target_dir)
 }
 
-fn unpack_charx_archive(
+pub(crate) fn unpack_charx_archive(
     archive: CharxArchive,
     target_dir: &Path,
     fallback_name: &str,
@@ -392,7 +392,7 @@ fn unpack_charx_archive(
     ))
 }
 
-fn unpack_risum_archive(
+pub(crate) fn unpack_risum_archive(
     module_json: Value,
     assets: Vec<Vec<u8>>,
     target_dir: &Path,
@@ -549,7 +549,7 @@ fn unpack_risum_archive(
     Ok(summary_with_asset_count(&report.document, asset_count))
 }
 
-fn unpack_risup_archive(
+pub(crate) fn unpack_risup_archive(
     archive: RisupArchive,
     target_dir: &Path,
     fallback_name: &str,

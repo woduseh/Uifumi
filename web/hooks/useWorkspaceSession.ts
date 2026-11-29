@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   diagnoseWorkspace,
   initWorkspace,
+  isTauriRuntime,
   loadWorkspace,
   packWorkspace,
   saveWorkspace,
@@ -237,7 +238,41 @@ export function useWorkspaceSession({
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     document.addEventListener('visibilitychange', onVisibilityChange);
+
+    let unlistenClose: (() => void) | null = null;
+    let cancelled = false;
+    let closing = false;
+    if (isTauriRuntime()) {
+      void import('@tauri-apps/api/window')
+        .then(async ({ getCurrentWindow }) => {
+          const win = getCurrentWindow();
+          const stop = await win.onCloseRequested(async (event) => {
+            if (closing) {
+              event.preventDefault();
+              return;
+            }
+            if (docRef.current && docRevRef.current !== savedRevRef.current) {
+              event.preventDefault();
+              closing = true;
+              try {
+                await flushSave(false);
+              } finally {
+                await win.destroy();
+              }
+            }
+          });
+          if (cancelled) {
+            stop();
+          } else {
+            unlistenClose = stop;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      cancelled = true;
+      unlistenClose?.();
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };

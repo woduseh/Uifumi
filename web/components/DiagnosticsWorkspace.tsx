@@ -86,12 +86,13 @@ export function DiagnosticsWorkspace({
   const runSimulation = async () => {
     setSimRunning(true);
     try {
+      const useRisupPromptBlocks = doc.kind === 'risup' && doc.prompts.length > 0;
       const res = await simulateWorkspace(
         doc.workspace_dir,
         {
           message: simMessage,
           mode: simMode,
-          input_text: doc.first_message || doc.description,
+          ...(useRisupPromptBlocks ? {} : { input_text: doc.first_message || doc.description }),
           run_lua: true,
         },
         doc,
@@ -490,6 +491,53 @@ export function DiagnosticsWorkspace({
                             `[${t.executed ? '실행' : '건너뜀'}] ${t.name} (${t.event}): ${t.reason}`,
                         )
                         .join('\n')}
+                    </div>
+                  </div>
+                )}
+                {simResult.prompt_blocks && simResult.prompt_blocks.length > 0 && (
+                  <div className="field-row">
+                    <label>
+                      프롬프트 블록 시뮬레이션 (
+                      {simResult.prompt_blocks.filter((b) => b.active).length}/
+                      {simResult.prompt_blocks.length} 활성 · 추정 총 {simResult.estimated_tokens}{' '}
+                      토큰)
+                    </label>
+                    <div className="diag-list-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                      {simResult.prompt_blocks.map((block) => (
+                        <button
+                          key={block.id || block.file_path}
+                          type="button"
+                          className="diag-item"
+                          style={{ opacity: block.active ? 1 : 0.55 }}
+                          onClick={() => block.file_path && onJumpFile(block.file_path, 1)}
+                        >
+                          <div className="diag-head">
+                            <span className={block.active ? 'diag-sev-ok' : 'var-jump-label'}>
+                              {block.active ? '활성' : '비활성'} ·{' '}
+                              {block.name || block.id || block.type}
+                              {block.role ? ` (${block.role})` : ''}
+                            </span>
+                            <span className="diag-file">
+                              {block.type} · {block.estimated_tokens} tok
+                            </span>
+                          </div>
+                          {block.rendered_text && (
+                            <span
+                              style={{
+                                fontSize: 'var(--text-sm)',
+                                color: 'var(--ink-secondary)',
+                                whiteSpace: 'pre-wrap',
+                                display: '-webkit-box',
+                                WebkitLineClamp: 3,
+                                WebkitBoxOrient: 'vertical',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              {block.rendered_text}
+                            </span>
+                          )}
+                        </button>
+                      ))}
                     </div>
                   </div>
                 )}

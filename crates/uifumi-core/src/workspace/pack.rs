@@ -139,19 +139,44 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
         );
         data.insert("character_book".into(), json!({ "entries": lore_ccv3 }));
 
-        let exts = ensure_object_mut(data, "extensions");
-        let risuai = ensure_object_mut(exts, "risuai");
-        risuai.insert(
-            "backgroundHTML".into(),
-            Value::String(doc.background_html.clone()),
-        );
-        risuai.insert(
-            "defaultVariables".into(),
-            Value::String(doc.variables.clone()),
-        );
-        risuai.insert("customScripts".into(), Value::Array(regex_vals.clone()));
-        risuai.remove("triggerscript");
-        risuai.remove("virtualscript");
+        let write_bg = !doc.background_html.is_empty()
+            || raw.present_keys.contains("card.risuai.backgroundHTML");
+        let write_vars = !doc.variables.is_empty()
+            || raw.present_keys.contains("card.risuai.defaultVariables");
+        let write_scripts =
+            !regex_vals.is_empty() || raw.present_keys.contains("card.risuai.customScripts");
+        let has_risuai_ext = data
+            .get("extensions")
+            .and_then(|v| v.get("risuai"))
+            .is_some();
+
+        if write_bg || write_vars || write_scripts || has_risuai_ext {
+            let exts = ensure_object_mut(data, "extensions");
+            let risuai = ensure_object_mut(exts, "risuai");
+            if write_bg {
+                risuai.insert(
+                    "backgroundHTML".into(),
+                    Value::String(doc.background_html.clone()),
+                );
+            } else {
+                risuai.remove("backgroundHTML");
+            }
+            if write_vars {
+                risuai.insert(
+                    "defaultVariables".into(),
+                    Value::String(doc.variables.clone()),
+                );
+            } else {
+                risuai.remove("defaultVariables");
+            }
+            if write_scripts {
+                risuai.insert("customScripts".into(), Value::Array(regex_vals.clone()));
+            } else {
+                risuai.remove("customScripts");
+            }
+            risuai.remove("triggerscript");
+            risuai.remove("virtualscript");
+        }
     }
 
     let mut module_json = raw

@@ -31,6 +31,7 @@ export type {
   Severity,
   SimulateRequest,
   SimulateResult,
+  SimulatedPromptBlock,
   TagValidation,
   TriggerTrace,
   UimoriDeepLink,

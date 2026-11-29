@@ -61,3 +61,18 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     h.update(bytes);
     format!("{:x}", h.finalize())
 }
+
+pub(crate) fn sha256_file_hex(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}

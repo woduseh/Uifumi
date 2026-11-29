@@ -143,7 +143,7 @@ export function renderPreviewHtml(
   const rawCss = `${bgExtracted.css}\n${textExtracted.css}`.trim();
 
   const replacedAssets = textExtracted.stripped.replace(
-    /\{\{(?:raw|image|img)::([^}]+)\}\}/gi,
+    /\{\{(?:raw|image|img|asset)::([^}]+)\}\}/gi,
     (_m, rawName: string) => {
       const key = rawName.trim();
       const found = lookupAsset(lookup, key);

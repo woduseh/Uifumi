@@ -1,23 +1,28 @@
 use crate::{
     codec_charx::{
         ccv3_lore_to_risu, normalize_regex_entry, normalize_zip_path, parse_charx_bytes,
-        parse_json_card, parse_png_card, CharxArchive,
+        parse_json_card, parse_png_card, sanitize_rel_path, CharxArchive,
     },
     codec_risum::parse_risum,
-    codec_risup::parse_risup,
+    codec_risup::{build_risup, parse_risup, RisupArchive},
+    diagnose::parallel_map,
     frontmatter::normalize_lf,
-    sha256_hex,
+    sha256_file_hex, sha256_hex,
     workspace::{
-        load_workspace, pack_to_bytes, save_workspace, unpack_bytes_to_dir, ArtifactKind,
+        build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, load_workspace,
+        pack_to_bytes, read_raw_sidecar, save_workspace, unpack_bytes_to_dir,
+        unpack_charx_archive, unpack_risum_archive, unpack_risup_archive, ArtifactKind, RawSidecar,
+        WorkspaceDocument, WorkspaceSummary,
     },
     Result, UifumiError,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -231,11 +236,13 @@ fn canonicalize_trigger_list(arr: &[Value]) -> Value {
     Value::Array(arr.iter().map(normalize_json_lf).collect())
 }
 
-fn canonicalize_charx(archive: &CharxArchive) -> (Value, BTreeMap<String, String>) {
-    let mut card = normalize_json_lf(&archive.card);
-    let mod_obj = archive
-        .module_json
-        .as_ref()
+fn canonicalize_charx_meta(
+    raw_card: &Value,
+    raw_module_json: Option<&Value>,
+    x_meta: &BTreeMap<String, Value>,
+) -> Value {
+    let mut card = normalize_json_lf(raw_card);
+    let mod_obj = raw_module_json
         .map(normalize_json_lf)
         .and_then(|m| m.get("module").cloned().or(Some(m)))
         .and_then(|v| v.as_object().cloned())
@@ -305,19 +312,27 @@ fn canonicalize_charx(archive: &CharxArchive) -> (Value, BTreeMap<String, String
     clean_mod.remove("description");
     clean_mod.remove("assets");
 
-    let canonical = json!({
+    json!({
         "card": card,
         "lorebook": lore_raw,
         "regex": canonicalize_regex_list(&regex_raw),
         "trigger": canonicalize_trigger_list(&triggers_raw),
         "module_extras": Value::Object(clean_mod),
-        "x_meta": archive.x_meta,
-    });
+        "x_meta": x_meta,
+    })
+}
 
-    let mut asset_hashes = BTreeMap::new();
-    for a in &archive.assets {
-        asset_hashes.insert(normalize_zip_path(&a.path), sha256_hex(&a.data));
-    }
+fn canonicalize_charx(archive: &CharxArchive) -> (Value, BTreeMap<String, String>) {
+    let canonical = canonicalize_charx_meta(
+        &archive.card,
+        archive.module_json.as_ref(),
+        &archive.x_meta,
+    );
+
+    let hashed_assets: Vec<(String, String)> = parallel_map(&archive.assets, |a| {
+        (normalize_zip_path(&a.path), sha256_hex(&a.data))
+    });
+    let mut asset_hashes: BTreeMap<String, String> = hashed_assets.into_iter().collect();
     for e in &archive.extra_entries {
         asset_hashes.insert(
             format!("extra:{}", normalize_zip_path(&e.path)),
@@ -328,7 +343,7 @@ fn canonicalize_charx(archive: &CharxArchive) -> (Value, BTreeMap<String, String
     (canonical, asset_hashes)
 }
 
-fn canonicalize_risum(module_json: &Value, assets: &[Vec<u8>]) -> (Value, BTreeMap<String, String>) {
+fn canonicalize_risum_meta(module_json: &Value) -> Value {
     let norm = normalize_json_lf(module_json);
     let mut mod_obj = norm
         .get("module")
@@ -347,12 +362,18 @@ fn canonicalize_risum(module_json: &Value, assets: &[Vec<u8>]) -> (Value, BTreeM
     if let Some(arr) = mod_obj.get("trigger").and_then(|v| v.as_array()).cloned() {
         mod_obj.insert("trigger".into(), canonicalize_trigger_list(&arr));
     }
+    Value::Object(mod_obj)
+}
 
-    let mut hashes = BTreeMap::new();
-    for (idx, b) in assets.iter().enumerate() {
-        hashes.insert(format!("asset[{idx}]"), sha256_hex(b));
-    }
-    (Value::Object(mod_obj), hashes)
+fn canonicalize_risum(module_json: &Value, assets: &[Vec<u8>]) -> (Value, BTreeMap<String, String>) {
+    let canonical = canonicalize_risum_meta(module_json);
+    let hashes: BTreeMap<String, String> = parallel_map(
+        &(0..assets.len()).collect::<Vec<_>>(),
+        |&idx| (format!("asset[{idx}]"), sha256_hex(&assets[idx])),
+    )
+    .into_iter()
+    .collect();
+    (canonical, hashes)
 }
 
 fn canonicalize_risup(archive: &crate::codec_risup::RisupArchive) -> Value {
@@ -426,6 +447,177 @@ fn parse_expected_archive(
     }
 }
 
+fn compare_canonical(
+    kind: ArtifactKind,
+    label: &str,
+    expected_json: &Value,
+    expected_assets: &BTreeMap<String, String>,
+    actual_json: &Value,
+    actual_assets: &BTreeMap<String, String>,
+) -> RoundtripReport {
+    let mut drifts = Vec::new();
+    diff_json_values("", expected_json, actual_json, &mut drifts, 64);
+    let asset_mismatches = compare_asset_maps(expected_assets, actual_assets);
+
+    RoundtripReport {
+        ok: drifts.is_empty() && asset_mismatches.is_empty(),
+        kind,
+        source_label: label.to_string(),
+        asset_count: expected_assets.len(),
+        drifts,
+        asset_mismatches,
+    }
+}
+
+fn canonicalize_workspace_doc_in_memory(
+    workspace_dir: &Path,
+    doc: &WorkspaceDocument,
+    raw: &RawSidecar,
+) -> Result<(Value, BTreeMap<String, String>)> {
+    match doc.kind {
+        ArtifactKind::Charx => {
+            let (card, module_json) = build_charx_doc_values(doc, raw);
+            let canonical = canonicalize_charx_meta(&card, Some(&module_json), &raw.x_meta);
+
+            let disk_hashes: Vec<Result<(String, String)>> = parallel_map(&doc.assets, |a| {
+                let norm = normalize_zip_path(&a.path);
+                let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let hash = sha256_file_hex(&full)?;
+                Ok((norm, hash))
+            });
+            let mut asset_hashes = BTreeMap::new();
+            for item in disk_hashes {
+                let (path, hash) = item?;
+                asset_hashes.insert(path, hash);
+            }
+            for (p, b64) in &raw.extra_entries_b64 {
+                if let Ok(data) = B64.decode(b64) {
+                    asset_hashes.insert(format!("extra:{}", normalize_zip_path(p)), sha256_hex(&data));
+                }
+            }
+            Ok((canonical, asset_hashes))
+        }
+        ArtifactKind::Risum => {
+            let mut module_json = build_risum_doc_value(doc, raw);
+            let mut asset_tuples: Vec<Value> = Vec::new();
+            let mut asset_paths: Vec<(usize, PathBuf)> = Vec::new();
+            let mut seen_paths = HashSet::new();
+
+            for rec in &raw.risum_asset_map {
+                let safe_rel = sanitize_rel_path(&rec.file_path)?;
+                let full = workspace_dir.join(safe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if full.exists() {
+                    let idx = asset_paths.len();
+                    seen_paths.insert(safe_rel);
+                    asset_tuples.push(json!([rec.name, rec.uri, rec.ext]));
+                    asset_paths.push((idx, full));
+                }
+            }
+            for a in &doc.assets {
+                if seen_paths.contains(&a.path) {
+                    continue;
+                }
+                let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let idx = asset_paths.len();
+                asset_tuples.push(json!([a.name, "", a.ext]));
+                asset_paths.push((idx, full));
+            }
+
+            let target_mod = if module_json.get("module").is_some() {
+                module_json.get_mut("module")
+            } else {
+                Some(&mut module_json)
+            };
+            if let Some(m) = target_mod.and_then(|v| v.as_object_mut()) {
+                m.insert("assets".into(), Value::Array(asset_tuples));
+            }
+
+            let hashed: Vec<Result<(String, String)>> = parallel_map(&asset_paths, |(idx, path)| {
+                Ok((format!("asset[{idx}]"), sha256_file_hex(path)?))
+            });
+            let mut asset_hashes = BTreeMap::new();
+            for item in hashed {
+                let (k, h) = item?;
+                asset_hashes.insert(k, h);
+            }
+
+            Ok((canonicalize_risum_meta(&module_json), asset_hashes))
+        }
+        ArtifactKind::Risup => {
+            let preset = build_risup_doc_value(doc, raw);
+            let repacked = build_risup(&RisupArchive {
+                preset,
+                envelope_extras: raw.risup_envelope.clone(),
+                compression_mode: raw.risup_compression,
+            })?;
+            let reparsed = parse_risup(&repacked)?;
+            Ok((canonicalize_risup(&reparsed), BTreeMap::new()))
+        }
+    }
+}
+
+pub fn unpack_and_verify_fast(
+    source_path: &Path,
+    target_dir: &Path,
+) -> Result<(WorkspaceSummary, WorkspaceDocument, RoundtripReport)> {
+    let bytes = fs::read(source_path)?;
+    let lower_ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let fallback_name = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    fs::create_dir_all(target_dir)?;
+
+    let (kind, expected_json, expected_assets, summary) = match lower_ext.as_str() {
+        "charx" | "png" | "json" => {
+            let archive = match lower_ext.as_str() {
+                "png" => parse_png_card(&bytes)?,
+                "json" => parse_json_card(&bytes)?,
+                _ => parse_charx_bytes(&bytes)?,
+            };
+            let (canon, assets) = canonicalize_charx(&archive);
+            let summary = unpack_charx_archive(archive, target_dir, fallback_name)?;
+            (ArtifactKind::Charx, canon, assets, summary)
+        }
+        "risum" => {
+            let archive = parse_risum(&bytes)?;
+            let (canon, assets) = canonicalize_risum(&archive.module_json, &archive.assets);
+            let summary =
+                unpack_risum_archive(archive.module_json, archive.assets, target_dir, fallback_name)?;
+            (ArtifactKind::Risum, canon, assets, summary)
+        }
+        "risup" => {
+            let archive = parse_risup(&bytes)?;
+            let canon = canonicalize_risup(&archive);
+            let summary = unpack_risup_archive(archive, target_dir, fallback_name)?;
+            (ArtifactKind::Risup, canon, BTreeMap::new(), summary)
+        }
+        _ => {
+            return Err(UifumiError::Format(format!(
+                "지원하지 않는 파일 형식입니다: .{lower_ext}"
+            )))
+        }
+    };
+
+    let doc = load_workspace(target_dir)?;
+    let raw = read_raw_sidecar(target_dir);
+    let (actual_json, actual_assets) = canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw)?;
+    let report = compare_canonical(
+        kind,
+        &source_path.display().to_string(),
+        &expected_json,
+        &expected_assets,
+        &actual_json,
+        &actual_assets,
+    );
+    Ok((summary, doc, report))
+}
+
 fn compare_repacked_bytes(
     kind: ArtifactKind,
     label: &str,
@@ -448,18 +640,14 @@ fn compare_repacked_bytes(
         }
     };
 
-    let mut drifts = Vec::new();
-    diff_json_values("", expected_json, &actual_json, &mut drifts, 64);
-    let asset_mismatches = compare_asset_maps(expected_assets, &actual_assets);
-
-    Ok(RoundtripReport {
-        ok: drifts.is_empty() && asset_mismatches.is_empty(),
+    Ok(compare_canonical(
         kind,
-        source_label: label.to_string(),
-        asset_count: expected_assets.len(),
-        drifts,
-        asset_mismatches,
-    })
+        label,
+        expected_json,
+        expected_assets,
+        &actual_json,
+        &actual_assets,
+    ))
 }
 
 pub fn verify_archive_bytes_roundtrip(
@@ -491,14 +679,18 @@ pub fn verify_unpacked_roundtrip(
         .trim_start_matches('.')
         .to_ascii_lowercase();
     let (kind, expected_json, expected_assets) = parse_expected_archive(&lower_ext, &bytes)?;
-    let (_, _, repacked_bytes) = pack_to_bytes(unpacked_dir)?;
-    compare_repacked_bytes(
+    let doc = load_workspace(unpacked_dir)?;
+    let raw = read_raw_sidecar(unpacked_dir);
+    let (actual_json, actual_assets) =
+        canonicalize_workspace_doc_in_memory(unpacked_dir, &doc, &raw)?;
+    Ok(compare_canonical(
         kind,
         &source_path.display().to_string(),
         &expected_json,
         &expected_assets,
-        &repacked_bytes,
-    )
+        &actual_json,
+        &actual_assets,
+    ))
 }
 
 pub fn verify_archive_roundtrip(source_path: &Path) -> Result<RoundtripReport> {
@@ -804,5 +996,43 @@ mod tests {
             let r = verify_archive_bytes_roundtrip("risup", "test.risup", &risup_bytes).unwrap();
             assert!(r.ok, "risup ({mode:?}) drifts: {:?}", r.drifts);
         }
+    }
+
+    #[test]
+    fn unpack_and_verify_fast_detects_asset_tampering_without_repacking() {
+        let stage = tempfile::tempdir().unwrap();
+        let src_charx = stage.path().join("sample.charx");
+        let dst_dir = stage.path().join("unpacked");
+        let bytes = build_charx_bytes(&CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "FastVerifyBot",
+                    "description": "desc",
+                    "first_mes": "hi"
+                }
+            }),
+            module_json: None,
+            risum_assets: vec![],
+            assets: vec![CharxAsset {
+                path: "assets/other/hero.png".into(),
+                data: vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4],
+            }],
+            x_meta: BTreeMap::new(),
+            extra_entries: vec![],
+        })
+        .unwrap();
+        fs::write(&src_charx, &bytes).unwrap();
+
+        let (summary, doc, report) = unpack_and_verify_fast(&src_charx, &dst_dir).unwrap();
+        assert_eq!(summary.asset_count, 1);
+        assert_eq!(doc.manifest.name, "FastVerifyBot");
+        assert!(report.ok, "drifts={:?} assets={:?}", report.drifts, report.asset_mismatches);
+
+        fs::write(dst_dir.join("assets").join("other").join("hero.png"), b"tampered").unwrap();
+        let tampered = verify_unpacked_roundtrip(&src_charx, &dst_dir).unwrap();
+        assert!(!tampered.ok);
+        assert_eq!(tampered.asset_mismatches.len(), 1);
     }
 }

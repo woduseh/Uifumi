@@ -8,7 +8,9 @@ use crate::{
     danbooru::search_tags,
     diagnose::{diagnose_document, diagnose_workspace},
     diff::diff_targets,
-    doctor::{verify_archive_roundtrip, verify_unpacked_roundtrip, verify_workspace_roundtrip},
+    doctor::{
+        unpack_and_verify_fast, verify_archive_roundtrip, verify_workspace_roundtrip,
+    },
     refactor::rename_workspace_variable,
     simulate::{simulate_document, simulate_single_regex, simulate_workspace, SimulateRequest},
     uimori::{
@@ -17,7 +19,7 @@ use crate::{
     },
     workspace::{
         init_workspace, load_workspace, materialize_workspace_files, pack_from_dir,
-        save_workspace_incremental, unpack_to_dir, ArtifactKind, RegexItem, WorkspaceDocument,
+        save_workspace_incremental, ArtifactKind, RegexItem, WorkspaceDocument,
     },
 };
 use serde::Deserialize;
@@ -27,7 +29,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 #[derive(Debug, Clone)]
@@ -51,7 +53,7 @@ impl DispatchOutcome {
 pub struct StudioSession {
     snapshots: Mutex<HashMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
     opened_roots: Mutex<HashSet<PathBuf>>,
-    workspace_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    workspace_locks: Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>,
 }
 
 #[derive(Deserialize)]
@@ -263,7 +265,7 @@ impl StudioSession {
         Self::default()
     }
 
-    fn workspace_lock(&self, workspace_dir: &str) -> Arc<Mutex<()>> {
+    fn workspace_lock(&self, workspace_dir: &str) -> Arc<RwLock<()>> {
         let key = canonical_or_raw(Path::new(workspace_dir));
         let mut locks = self
             .workspace_locks
@@ -272,14 +274,36 @@ impl StudioSession {
         Arc::clone(
             locks
                 .entry(key)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
         )
     }
 
-    fn with_workspace_lock<T>(&self, workspace_dir: &str, f: impl FnOnce() -> T) -> T {
+    fn with_workspace_read<T>(&self, workspace_dir: &str, f: impl FnOnce() -> T) -> T {
         let lock = self.workspace_lock(workspace_dir);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock.read().unwrap_or_else(|e| e.into_inner());
         f()
+    }
+
+    fn with_workspace_write<T>(&self, workspace_dir: &str, f: impl FnOnce() -> T) -> T {
+        let lock = self.workspace_lock(workspace_dir);
+        let _guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
+    fn with_workspace_reads<T>(&self, dirs: &[&str], f: impl FnOnce() -> T) -> T {
+        let mut keyed: Vec<(PathBuf, Arc<RwLock<()>>)> = dirs
+            .iter()
+            .map(|d| (canonical_or_raw(Path::new(d)), self.workspace_lock(d)))
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.dedup_by(|a, b| a.0 == b.0);
+        let guards: Vec<_> = keyed
+            .iter()
+            .map(|(_, lock)| lock.read().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let out = f();
+        drop(guards);
+        out
     }
 
     pub fn register_workspace(&self, workspace_dir: &str, doc: Option<&WorkspaceDocument>) {
@@ -372,28 +396,18 @@ impl StudioSession {
         match cmd {
             "open_archive_unpack" => {
                 let p: UnpackParams = parse_params(params)?;
-                self.with_workspace_lock(&p.target_dir, || {
+                self.with_workspace_write(&p.target_dir, || {
                     let src = Path::new(&p.source_path);
                     let dst = Path::new(&p.target_dir);
-                    let summary = unpack_to_dir(src, dst).map_err(|e| e.to_string())?;
-                    let doc = load_workspace(dst).ok();
-                    self.register_workspace(&p.target_dir, doc.as_ref());
+                    let (summary, doc, rt) =
+                        unpack_and_verify_fast(src, dst).map_err(|e| e.to_string())?;
+                    self.register_workspace(&p.target_dir, Some(&doc));
                     let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
                     if let Some(obj) = val.as_object_mut() {
-                        match verify_unpacked_roundtrip(src, dst) {
-                            Ok(rt) => {
-                                obj.insert(
-                                    "roundtrip".into(),
-                                    serde_json::to_value(rt).unwrap_or(Value::Null),
-                                );
-                            }
-                            Err(err) => {
-                                obj.insert(
-                                    "roundtrip_error".into(),
-                                    Value::String(err.to_string()),
-                                );
-                            }
-                        }
+                        obj.insert(
+                            "roundtrip".into(),
+                            serde_json::to_value(rt).unwrap_or(Value::Null),
+                        );
                     }
                     Ok(DispatchOutcome {
                         value: val,
@@ -409,7 +423,7 @@ impl StudioSession {
                     "risup" => ArtifactKind::Risup,
                     _ => ArtifactKind::Charx,
                 };
-                self.with_workspace_lock(&p.workspace_dir, || {
+                self.with_workspace_write(&p.workspace_dir, || {
                     let doc = init_workspace(Path::new(&p.workspace_dir), kind, &p.name)
                         .map_err(|e| e.to_string())?;
                     self.register_workspace(&p.workspace_dir, Some(&doc));
@@ -422,7 +436,7 @@ impl StudioSession {
             }
             "load_workspace" => {
                 let p: WorkspaceDirParams = parse_params(params)?;
-                self.with_workspace_lock(&p.workspace_dir, || {
+                self.with_workspace_read(&p.workspace_dir, || {
                     let doc =
                         load_workspace(Path::new(&p.workspace_dir)).map_err(|e| e.to_string())?;
                     self.register_workspace(&p.workspace_dir, Some(&doc));
@@ -435,7 +449,7 @@ impl StudioSession {
             }
             "save_workspace" => {
                 let p: SaveParams = parse_params(params)?;
-                self.with_workspace_lock(&p.workspace_dir, || {
+                self.with_workspace_write(&p.workspace_dir, || {
                     let ws_path = Path::new(&p.workspace_dir);
                     let key = canonical_or_raw(ws_path);
                     let baseline = self
@@ -476,18 +490,20 @@ impl StudioSession {
             }
             "pack_workspace" => {
                 let p: PackParams = parse_params(params)?;
-                let report = pack_from_dir(Path::new(&p.workspace_dir), Path::new(&p.output_path))
-                    .map_err(|e| e.to_string())?;
-                Ok(DispatchOutcome::ok(
-                    serde_json::to_value(report).map_err(|e| e.to_string())?,
-                ))
+                self.with_workspace_read(&p.workspace_dir, || {
+                    let report = pack_from_dir(Path::new(&p.workspace_dir), Path::new(&p.output_path))
+                        .map_err(|e| e.to_string())?;
+                    Ok(DispatchOutcome::ok(
+                        serde_json::to_value(report).map_err(|e| e.to_string())?,
+                    ))
+                })
             }
             "push_to_uimori" => {
                 let p: UimoriPushParams = parse_params(params)?;
                 let req: UimoriPushRequest =
                     serde_json::from_value(if p.request.is_null() { json!({}) } else { p.request })
                         .map_err(|e| e.to_string())?;
-                self.with_workspace_lock(&p.workspace_dir, || {
+                self.with_workspace_write(&p.workspace_dir, || {
                     let result = push_to_uimori(Path::new(&p.workspace_dir), &req)
                         .map_err(|e| e.to_string())?;
                     Ok(DispatchOutcome::ok(
@@ -508,7 +524,7 @@ impl StudioSession {
                 let req: UimoriPullRequest =
                     serde_json::from_value(if p.request.is_null() { json!({}) } else { p.request })
                         .map_err(|e| e.to_string())?;
-                self.with_workspace_lock(&p.target_dir, || {
+                self.with_workspace_write(&p.target_dir, || {
                     let out = pull_from_uimori(&req, Path::new(&p.target_dir))
                         .map_err(|e| e.to_string())?;
                     let doc = load_workspace(Path::new(&p.target_dir)).ok();
@@ -541,7 +557,7 @@ impl StudioSession {
                 let p: DoctorParams = parse_params(params)?;
                 let path = Path::new(&p.target_path);
                 let report = if path.is_dir() {
-                    verify_workspace_roundtrip(path)
+                    self.with_workspace_read(&p.target_path, || verify_workspace_roundtrip(path))
                 } else {
                     verify_archive_roundtrip(path)
                 }
@@ -552,7 +568,7 @@ impl StudioSession {
             }
             "rename_variable" => {
                 let p: RenameVarParams = parse_params(params)?;
-                self.with_workspace_lock(&p.workspace_dir, || {
+                self.with_workspace_write(&p.workspace_dir, || {
                     let report = rename_workspace_variable(
                         Path::new(&p.workspace_dir),
                         &p.old_name,
@@ -572,7 +588,8 @@ impl StudioSession {
                         let dir = p
                             .workspace_dir
                             .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
-                        load_workspace(Path::new(&dir)).map_err(|e| e.to_string())?
+                        self.with_workspace_read(&dir, || load_workspace(Path::new(&dir)))
+                            .map_err(|e| e.to_string())?
                     }
                 };
                 let out = simulate_single_regex(
@@ -587,7 +604,17 @@ impl StudioSession {
             }
             "diff_targets" => {
                 let p: DiffParams = parse_params(params)?;
-                let report = diff_targets(Path::new(&p.left_path), Path::new(&p.right_path))
+                let left = Path::new(&p.left_path);
+                let right = Path::new(&p.right_path);
+                let mut lock_dirs = Vec::new();
+                if left.is_dir() {
+                    lock_dirs.push(p.left_path.as_str());
+                }
+                if right.is_dir() {
+                    lock_dirs.push(p.right_path.as_str());
+                }
+                let report = self
+                    .with_workspace_reads(&lock_dirs, || diff_targets(left, right))
                     .map_err(|e| e.to_string())?;
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(report).map_err(|e| e.to_string())?,
@@ -601,7 +628,8 @@ impl StudioSession {
                         let dir = p
                             .workspace_dir
                             .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
-                        diagnose_workspace(Path::new(&dir)).map_err(|e| e.to_string())?
+                        self.with_workspace_read(&dir, || diagnose_workspace(Path::new(&dir)))
+                            .map_err(|e| e.to_string())?
                     }
                 };
                 Ok(DispatchOutcome::ok(
@@ -616,8 +644,10 @@ impl StudioSession {
                         let dir = p
                             .workspace_dir
                             .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
-                        simulate_workspace(Path::new(&dir), &p.request)
-                            .map_err(|e| e.to_string())?
+                        self.with_workspace_read(&dir, || {
+                            simulate_workspace(Path::new(&dir), &p.request)
+                        })
+                        .map_err(|e| e.to_string())?
                     }
                 };
                 Ok(DispatchOutcome::ok(
@@ -628,15 +658,23 @@ impl StudioSession {
                 let p: ManageAssetsParams = parse_params(params)?;
                 let ws = Path::new(&p.workspace_dir);
                 match p.action.as_str() {
-                    "list" => Ok(DispatchOutcome::ok(
-                        serde_json::to_value(list_workspace_assets(ws).map_err(|e| e.to_string())?)
+                    "list" => self.with_workspace_read(&p.workspace_dir, || {
+                        Ok(DispatchOutcome::ok(
+                            serde_json::to_value(
+                                list_workspace_assets(ws).map_err(|e| e.to_string())?,
+                            )
                             .map_err(|e| e.to_string())?,
-                    )),
-                    "analyze_wizard" => Ok(DispatchOutcome::ok(
-                        serde_json::to_value(analyze_asset_wizard(ws).map_err(|e| e.to_string())?)
+                        ))
+                    }),
+                    "analyze_wizard" => self.with_workspace_read(&p.workspace_dir, || {
+                        Ok(DispatchOutcome::ok(
+                            serde_json::to_value(
+                                analyze_asset_wizard(ws).map_err(|e| e.to_string())?,
+                            )
                             .map_err(|e| e.to_string())?,
-                    )),
-                    "optimize_webp" => self.with_workspace_lock(&p.workspace_dir, || {
+                        ))
+                    }),
+                    "optimize_webp" => self.with_workspace_write(&p.workspace_dir, || {
                         let report = optimize_assets_webp(ws).map_err(|e| e.to_string())?;
                         let mut extra = report.updated_files.clone();
                         for (old_p, new_p) in &report.renamed_paths {
@@ -646,7 +684,7 @@ impl StudioSession {
                         let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
                         Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
                     }),
-                    "apply_wizard" => self.with_workspace_lock(&p.workspace_dir, || {
+                    "apply_wizard" => self.with_workspace_write(&p.workspace_dir, || {
                         let target = p.target.as_deref().unwrap_or("global_note");
                         let block = apply_asset_wizard(ws, target, p.custom_block.as_deref())
                             .map_err(|e| e.to_string())?;
@@ -656,7 +694,7 @@ impl StudioSession {
                             Vec::new(),
                         ))
                     }),
-                    "import_files" => self.with_workspace_lock(&p.workspace_dir, || {
+                    "import_files" => self.with_workspace_write(&p.workspace_dir, || {
                         let subdir = p.subdir.as_deref().unwrap_or("other");
                         let report =
                             import_asset_files(ws, &p.source_paths, subdir, p.convert_webp)
@@ -665,7 +703,7 @@ impl StudioSession {
                         let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
                         Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
                     }),
-                    "import_bytes" => self.with_workspace_lock(&p.workspace_dir, || {
+                    "import_bytes" => self.with_workspace_write(&p.workspace_dir, || {
                         let subdir = p.subdir.as_deref().unwrap_or("other");
                         let report = import_asset_bytes(ws, &p.items, subdir, p.convert_webp)
                             .map_err(|e| e.to_string())?;
@@ -680,7 +718,7 @@ impl StudioSession {
                         let new_name = p
                             .new_name
                             .ok_or_else(|| "필수 파라미터 누락: newName".to_string())?;
-                        self.with_workspace_lock(&p.workspace_dir, || {
+                        self.with_workspace_write(&p.workspace_dir, || {
                             let report = rename_workspace_asset(ws, &rel, &new_name)
                                 .map_err(|e| e.to_string())?;
                             let mut extra = vec![rel.clone(), report.path.clone()];
@@ -693,7 +731,7 @@ impl StudioSession {
                         let rel = p
                             .rel_path
                             .ok_or_else(|| "필수 파라미터 누락: relPath".to_string())?;
-                        self.with_workspace_lock(&p.workspace_dir, || {
+                        self.with_workspace_write(&p.workspace_dir, || {
                             delete_workspace_asset(ws, &rel).map_err(|e| e.to_string())?;
                             Ok(self.outcome_with_refresh(
                                 &p.workspace_dir,
@@ -1132,7 +1170,23 @@ mod tests {
             .unwrap();
         let mut doc_b: WorkspaceDocument = serde_json::from_value(init_b.value).unwrap();
 
-        let guard_a = post_init_lock.lock().unwrap();
+        let guard_a_read = post_init_lock.read().unwrap();
+
+        let (diag_tx, diag_rx) = mpsc::channel();
+        let s_diag = Arc::clone(&session);
+        let dir_a_diag = ws_a_str.clone();
+        let t_diag = thread::spawn(move || {
+            let res = s_diag.dispatch_with_meta(
+                "diagnose_workspace",
+                json!({ "workspaceDir": dir_a_diag }),
+            );
+            let _ = diag_tx.send(res.is_ok());
+        });
+        assert_eq!(diag_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        t_diag.join().unwrap();
+        drop(guard_a_read);
+
+        let guard_a = post_init_lock.write().unwrap();
 
         let (b_tx, b_rx) = mpsc::channel();
         let s_b = Arc::clone(&session);
@@ -1148,28 +1202,16 @@ mod tests {
         assert_eq!(b_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
         t_b.join().unwrap();
 
-        let (diag_tx, diag_rx) = mpsc::channel();
-        let s_diag = Arc::clone(&session);
-        let dir_a_diag = ws_a_str.clone();
-        let t_diag = thread::spawn(move || {
-            let res = s_diag.dispatch_with_meta(
-                "diagnose_workspace",
-                json!({ "workspaceDir": dir_a_diag }),
-            );
-            let _ = diag_tx.send(res.is_ok());
-        });
-        assert_eq!(diag_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
-        t_diag.join().unwrap();
-
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let s_wait = Arc::clone(&session);
         let dir_a_wait = ws_a_str.clone();
+        let out_charx = stage.path().join("packed_a.charx").to_string_lossy().to_string();
         let t_wait = thread::spawn(move || {
             let _ = started_tx.send(());
             let res = s_wait.dispatch_with_meta(
-                "load_workspace",
-                json!({ "workspaceDir": dir_a_wait }),
+                "pack_workspace",
+                json!({ "workspaceDir": dir_a_wait, "outputPath": out_charx }),
             );
             let _ = done_tx.send(res.is_ok());
         });
@@ -1185,7 +1227,7 @@ mod tests {
 
         let poison_target = Arc::clone(&post_init_lock);
         let _ = thread::spawn(move || {
-            let _g = poison_target.lock().unwrap();
+            let _g = poison_target.write().unwrap();
             panic!("intentional poison");
         })
         .join();

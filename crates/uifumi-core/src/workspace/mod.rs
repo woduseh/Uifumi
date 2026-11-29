@@ -26,6 +26,7 @@ pub use slug::sanitize_slug;
 pub(crate) use slug::write_atomic;
 pub use triggers::rebuild_triggers;
 pub use unpack::{init_workspace, unpack_bytes_to_dir, unpack_to_dir};
+pub(crate) use unpack::{unpack_charx_archive, unpack_risum_archive, unpack_risup_archive};
 
 #[cfg(test)]
 mod tests {

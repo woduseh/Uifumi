@@ -69,7 +69,11 @@ export function InspectorDock({
     direction: 'left',
   });
 
-  const { safeIndex, rendered } = usePreviewSimulation({ doc, greetingIndex });
+  const { safeIndex, rendered } = usePreviewSimulation({
+    doc,
+    greetingIndex,
+    enabled: activeTab === 'preview',
+  });
 
   const findings = diagnosis?.findings ?? [];
   const filteredFindings = useMemo(
