@@ -15,6 +15,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { isTauriRuntime } from '../lib/api';
 import type {
   DiagnosisReport,
   SaveState,
@@ -22,6 +23,7 @@ import type {
   UimoriLinkState,
   WorkspaceDocument,
 } from '../lib/types';
+import { WindowControls } from './WindowControls';
 
 interface StudioHeaderProps {
   doc: WorkspaceDocument | null;
@@ -97,18 +99,31 @@ export function StudioHeader({
     };
   }, [menuOpen]);
 
-  const issueCount = (diagnosis?.error_count ?? 0) + (diagnosis?.warning_count ?? 0);
+  const errorCount = diagnosis?.error_count ?? 0;
+  const issueCount = errorCount + (diagnosis?.warning_count ?? 0);
+  const tauri = isTauriRuntime();
 
   return (
-    <header className="studio-header">
-      <div className="header-left">
+    <header
+      className={`studio-header${tauri ? ' tauri-frameless' : ''}`}
+      data-tauri-drag-region={tauri ? '' : undefined}
+    >
+      <div className="header-left" data-tauri-drag-region={tauri ? '' : undefined}>
         <button type="button" className="brand-mark" onClick={onGoHome} title="작업대 홈으로 이동">
           <svg width="24" height="24" viewBox="0 0 72 72" fill="none" aria-hidden="true">
-            <rect width="72" height="72" rx="14" fill="#14141b" />
-            <rect x="7" y="7" width="58" height="58" rx="10" stroke="#ecd3ad" strokeWidth="3" />
-            <rect x="17" y="14" width="38" height="44" rx="4" fill="#f1e2d5" />
-            <rect x="17" y="14" width="7" height="44" rx="2" fill="#cbbba8" />
-            <path d="M40 14H49V42L44.5 37.5L40 42V14Z" fill="#7d92cc" />
+            <rect width="72" height="72" rx="16" fill="#111827" />
+            <rect
+              x="7"
+              y="7"
+              width="58"
+              height="58"
+              rx="11"
+              stroke="rgba(255,255,255,0.18)"
+              strokeWidth="2.5"
+            />
+            <rect x="17" y="14" width="38" height="44" rx="5" fill="#f8fafc" />
+            <rect x="17" y="14" width="7" height="44" rx="2.5" fill="#cbd5e1" />
+            <path d="M40 14H49V43L44.5 38.5L40 43V14Z" fill="#2563eb" />
           </svg>
           <span>Uifumi</span>
         </button>
@@ -116,63 +131,153 @@ export function StudioHeader({
         {doc && (
           <>
             <span className="header-divider" aria-hidden="true" />
-            <input
-              aria-label="작품 이름"
-              className="doc-title-input"
-              value={doc.manifest.name}
-              onChange={(e) => onRename(e.target.value)}
-            />
-            <span className="doc-kind-text header-doc-kind">{doc.kind.toUpperCase()}</span>
-            <span className="save-state-text">
-              {saveState === 'saving' ? '저장 중' : saveState === 'dirty' ? '변경 있음' : '저장됨'}
-            </span>
+            <div className="doc-title-sizer" data-value={doc.manifest.name || '제목 없음'}>
+              <input
+                aria-label="작품 이름"
+                size={1}
+                className="doc-title-input"
+                value={doc.manifest.name}
+                placeholder="제목 없음"
+                onChange={(e) => onRename(e.target.value)}
+              />
+            </div>
+            <div className="doc-meta-inline">
+              <span className="doc-kind-text">{doc.kind.toUpperCase()}</span>
+              <span className="save-state-text">
+                <span className={`status-dot ${saveState}`} aria-hidden="true" />
+                {saveState === 'saving'
+                  ? '저장 중'
+                  : saveState === 'dirty'
+                    ? '변경 있음'
+                    : '저장됨'}
+              </span>
+            </div>
           </>
         )}
       </div>
 
-      <div className="header-right">
+      <div className="header-drag-spacer" data-tauri-drag-region={tauri ? '' : undefined} />
+
+      <div className="header-right" data-tauri-drag-region={tauri ? '' : undefined}>
         {doc && (
           <>
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={onOpenPalette}
-              title="빠른 항목 이동 (Ctrl+K)"
-            >
-              <Search size={16} />
-              <span className="hide-narrow">빠른 이동</span>
-            </button>
-
-            <button
-              type="button"
-              className={`btn-ghost${diagnosticsOpen ? ' active' : ''}`}
-              onClick={onToggleDiagnostics}
-              title="진단 및 시뮬레이션 (F6)"
-            >
-              <AlertTriangle size={16} />
-              <span className="hide-narrow">진단</span>
-              {issueCount > 0 && <span>{issueCount}</span>}
-            </button>
-
-            <button
-              type="button"
-              className={`btn-ghost${previewOpen ? ' active' : ''}`}
-              onClick={onTogglePreview}
-              title="첫 메시지 전체화면 미리보기 (F5)"
-            >
-              <Eye size={16} />
-              <span className="hide-narrow">미리보기</span>
-            </button>
-
-            <div className="menu-anchor" ref={menuRef}>
+            <div className="header-cluster">
               <button
                 type="button"
                 className="btn-ghost"
-                aria-label="외부 도구 메뉴"
+                onClick={onOpenPalette}
+                title="빠른 항목 이동 (Ctrl+K)"
+              >
+                <Search size={15} />
+                <span className="hide-narrow">빠른 이동</span>
+                <kbd className="kbd-hint hide-medium">Ctrl K</kbd>
+              </button>
+
+              <button
+                type="button"
+                className={`btn-ghost${diagnosticsOpen ? ' active' : ''}`}
+                onClick={onToggleDiagnostics}
+                title="우측 진단 인스펙터 열기 · 전체화면 진단실 (F6)"
+              >
+                <AlertTriangle size={15} />
+                <span className="hide-narrow">진단</span>
+                {issueCount > 0 && (
+                  <span className={`header-diag-count${errorCount > 0 ? ' has-error' : ''}`}>
+                    {issueCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className={`btn-ghost${previewOpen ? ' active' : ''}`}
+                onClick={onTogglePreview}
+                title="우측 실시간 미리보기 열기 · 전체화면 미리보기 (F5)"
+              >
+                <Eye size={15} />
+                <span className="hide-narrow">미리보기</span>
+              </button>
+            </div>
+
+            <span className="header-divider" aria-hidden="true" />
+
+            <div className="header-cluster">
+              {uimoriLink && (
+                <button
+                  type="button"
+                  className={`btn-ghost hide-narrow${liveLinkEnabled ? ' active' : ''}`}
+                  onClick={onToggleLiveLink}
+                  title={
+                    liveLinkEnabled
+                      ? `Live Link 켜짐 (${uimoriLink.title} r${uimoriLink.last_revision ?? 1}): 저장 시 자동 반영`
+                      : 'Live Link 켜기 (저장 시 Uimori 서재에 즉시 인플레이스 반영)'
+                  }
+                >
+                  <Radio size={14} />
+                  <span>Live{uimoriLink.last_revision ? ` r${uimoriLink.last_revision}` : ''}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn-subtle hide-narrow"
+                disabled={pushingUimori}
+                onClick={onPushUimori}
+                title="Uimori 서재로 바로 반영 (Ctrl+Shift+E)"
+              >
+                <Send size={14} />
+                <span>{pushingUimori ? '반영 중...' : 'Uimori 반영'}</span>
+              </button>
+
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={onPack}
+                title="아카이브로 제본 (Ctrl+E)"
+              >
+                <Archive size={15} />
+                <span>제본</span>
+              </button>
+            </div>
+
+            <span className="header-divider" aria-hidden="true" />
+          </>
+        )}
+
+        {!doc && (
+          <div className="header-cluster">
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={onOpenDiff}
+              title="두 아카이브 또는 공방 비교"
+            >
+              <GitCompare size={15} />
+              <span className="hide-narrow">비교</span>
+            </button>
+            <button
+              type="button"
+              className={`btn-ghost${onboardingOpen ? ' active' : ''}`}
+              onClick={onToggleOnboarding}
+              title="공방 안내 및 MCP 설정"
+            >
+              <BookOpen size={15} />
+              <span className="hide-narrow">안내</span>
+            </button>
+          </div>
+        )}
+
+        <div className="header-cluster">
+          {doc && (
+            <div className="menu-anchor" ref={menuRef}>
+              <button
+                type="button"
+                className={`btn-ghost btn-icon${menuOpen ? ' active' : ''}`}
+                aria-label="외부 도구 및 추가 메뉴"
                 aria-expanded={menuOpen}
                 onClick={() => setMenuOpen((v) => !v)}
               >
-                <MoreHorizontal size={18} />
+                <MoreHorizontal size={17} />
               </button>
               {menuOpen && (
                 <div className="menu-popover" role="menu">
@@ -200,6 +305,7 @@ export function StudioHeader({
                     <GitCompare size={15} />
                     <span>아카이브·공방 비교</span>
                   </button>
+                  <hr className="menu-divider" />
                   <button
                     type="button"
                     role="menuitem"
@@ -236,6 +342,7 @@ export function StudioHeader({
                     <FolderOpen size={15} />
                     <span>Antigravity로 공방 열기</span>
                   </button>
+                  <hr className="menu-divider" />
                   <button
                     type="button"
                     role="menuitem"
@@ -251,77 +358,20 @@ export function StudioHeader({
                 </div>
               )}
             </div>
+          )}
 
-            {uimoriLink && (
-              <button
-                type="button"
-                className={`btn-ghost hide-narrow${liveLinkEnabled ? ' active' : ''}`}
-                onClick={onToggleLiveLink}
-                title={
-                  liveLinkEnabled
-                    ? `Live Link 켜짐 (${uimoriLink.title} r${uimoriLink.last_revision ?? 1}) — 저장 시 자동 반영`
-                    : 'Live Link 켜기 (저장 시 Uimori 서재에 즉시 인플레이스 반영)'
-                }
-              >
-                <Radio size={14} />
-                <span>Live{uimoriLink.last_revision ? ` r${uimoriLink.last_revision}` : ''}</span>
-              </button>
-            )}
+          <button
+            type="button"
+            className="btn-ghost btn-icon"
+            aria-label={theme === 'light' ? '다크 테마로 전환' : '라이트 테마로 전환'}
+            title={theme === 'light' ? '다크 테마로 전환' : '라이트 테마로 전환'}
+            onClick={onToggleTheme}
+          >
+            {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
+          </button>
+        </div>
 
-            <button
-              type="button"
-              className="btn-subtle hide-narrow"
-              disabled={pushingUimori}
-              onClick={onPushUimori}
-              title="Uimori 서재로 바로 반영 (Ctrl+Shift+E)"
-            >
-              <Send size={14} />
-              <span>{pushingUimori ? '반영 중...' : 'Uimori 반영'}</span>
-            </button>
-
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={onPack}
-              title="아카이브로 제본 (Ctrl+E)"
-            >
-              <Archive size={16} />
-              <span>제본</span>
-            </button>
-          </>
-        )}
-
-        {!doc && (
-          <>
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={onOpenDiff}
-              title="두 아카이브 또는 공방 비교"
-            >
-              <GitCompare size={15} />
-              <span className="hide-narrow">비교</span>
-            </button>
-            <button
-              type="button"
-              className={`btn-ghost${onboardingOpen ? ' active' : ''}`}
-              onClick={onToggleOnboarding}
-              title="공방 안내 및 MCP 설정"
-            >
-              <BookOpen size={16} />
-              <span className="hide-narrow">안내</span>
-            </button>
-          </>
-        )}
-
-        <button
-          type="button"
-          className="btn-ghost"
-          aria-label={theme === 'light' ? '다크 테마로 전환' : '라이트 테마로 전환'}
-          onClick={onToggleTheme}
-        >
-          {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
-        </button>
+        <WindowControls />
       </div>
     </header>
   );

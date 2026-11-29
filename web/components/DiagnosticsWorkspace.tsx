@@ -1,4 +1,12 @@
-import { ArrowLeft, CheckCircle2, PenSquare, Play, RefreshCw, ShieldCheck } from 'lucide-react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  PanelRight,
+  PenSquare,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+} from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { doctorTarget, renameVariable, simulateWorkspace } from '../lib/api';
 import type {
@@ -8,15 +16,17 @@ import type {
   SimulateResult,
   WorkspaceDocument,
 } from '../lib/types';
+import { Select } from './Select';
 
 interface DiagnosticsWorkspaceProps {
   doc: WorkspaceDocument;
   diagnosis: DiagnosisReport | null;
   onClose: () => void;
+  onSwitchToDock: () => void;
   onRefreshDiagnosis: () => void;
   onSyncDocument: (nextDoc?: WorkspaceDocument) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
-  onJumpFile: (file: string) => void;
+  onJumpFile: (file: string, line?: number) => void;
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -39,6 +49,7 @@ export function DiagnosticsWorkspace({
   doc,
   diagnosis,
   onClose,
+  onSwitchToDock,
   onRefreshDiagnosis,
   onSyncDocument,
   onNotify,
@@ -68,6 +79,9 @@ export function DiagnosticsWorkspace({
     () => Object.entries(diagnosis?.var_references ?? {}).sort((a, b) => a[0].localeCompare(b[0])),
     [diagnosis],
   );
+
+  const errorCount = diagnosis?.error_count ?? 0;
+  const warningCount = diagnosis?.warning_count ?? 0;
 
   const runSimulation = async () => {
     setSimRunning(true);
@@ -133,31 +147,39 @@ export function DiagnosticsWorkspace({
     <section className="diag-workspace" aria-label="진단 및 시뮬레이션">
       <div className="diag-topbar">
         <div className="header-left">
-          <button type="button" className="btn-subtle" onClick={onClose}>
+          <button type="button" className="btn-ghost" onClick={onClose}>
             <ArrowLeft size={15} />
-            <span className="hide-narrow">편집으로 돌아가기</span>
+            <span className="hide-narrow">편집으로</span>
           </button>
+          <span className="header-divider" aria-hidden="true" />
           <h2>진단 및 시뮬레이션실</h2>
           <span className="diag-issue-summary">
-            오류 {diagnosis?.error_count ?? 0}건 / 경고 {diagnosis?.warning_count ?? 0}건
+            {errorCount === 0 && warningCount === 0 ? (
+              <span className="diag-sev-ok">발견된 문제 없음</span>
+            ) : (
+              <>
+                <span className={errorCount > 0 ? 'diag-sev-error' : undefined}>
+                  오류 {errorCount}건
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className={warningCount > 0 ? 'diag-sev-warning' : undefined}>
+                  경고 {warningCount}건
+                </span>
+              </>
+            )}
           </span>
         </div>
 
         <div className="header-right">
-          <div className="segmented hide-narrow" role="tablist" aria-label="진단 분류 필터">
-            {Object.entries(CATEGORY_LABELS).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                className="segmented-item"
-                aria-selected={category === key}
-                onClick={() => setCategory(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <button
+            type="button"
+            className="btn-subtle hide-narrow"
+            onClick={onSwitchToDock}
+            title="편집 화면 우측 진단 인스펙터로 전환"
+          >
+            <PanelRight size={14} />
+            <span>우측 독</span>
+          </button>
           <button
             type="button"
             className="btn-subtle"
@@ -175,12 +197,11 @@ export function DiagnosticsWorkspace({
       </div>
 
       <div className="diag-mobile-tabs">
-        <div className="segmented" role="tablist" style={{ width: '100%' }}>
+        <div className="segmented full-width" role="tablist">
           <button
             type="button"
             role="tab"
             className="segmented-item"
-            style={{ flex: 1 }}
             aria-selected={mobileTab === 'findings'}
             onClick={() => setMobileTab('findings')}
           >
@@ -190,7 +211,6 @@ export function DiagnosticsWorkspace({
             type="button"
             role="tab"
             className="segmented-item"
-            style={{ flex: 1 }}
             aria-selected={mobileTab === 'vars'}
             onClick={() => setMobileTab('vars')}
           >
@@ -200,7 +220,6 @@ export function DiagnosticsWorkspace({
             type="button"
             role="tab"
             className="segmented-item"
-            style={{ flex: 1 }}
             aria-selected={mobileTab === 'simulate'}
             onClick={() => setMobileTab('simulate')}
           >
@@ -212,58 +231,72 @@ export function DiagnosticsWorkspace({
       <div className="diag-split" data-mobile-tab={mobileTab}>
         <div className="diag-col diag-col-left">
           <div className="diag-panel-findings">
-            <div className="diag-list-wrap">
-              {doctorReport && (
-                <div
-                  className="diag-item"
-                  style={{
-                    cursor: 'default',
-                    borderColor: doctorReport.ok ? 'var(--ok)' : 'var(--danger)',
-                  }}
-                >
-                  <div className="diag-head">
-                    <span
-                      className={doctorReport.ok ? undefined : 'diag-sev-error'}
-                      style={
-                        doctorReport.ok
-                          ? {
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 6,
-                              fontSize: 'var(--text-sm)',
-                              fontWeight: 500,
-                              color: 'var(--ink-primary)',
-                            }
-                          : undefined
-                      }
+            <div className="diag-filter-bar">
+              <div className="diag-section-head">
+                <h3>정적 진단 항목 ({filteredFindings.length})</h3>
+              </div>
+              <div className="diag-filter-scroll">
+                <div className="segmented" role="tablist" aria-label="진단 분류 필터">
+                  {Object.entries(CATEGORY_LABELS).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      role="tab"
+                      className="segmented-item"
+                      aria-selected={category === key}
+                      onClick={() => setCategory(key)}
                     >
-                      {doctorReport.ok ? (
-                        <>
-                          <CheckCircle2 size={15} style={{ color: 'var(--ok)', flexShrink: 0 }} />
-                          <span>
-                            무손실 왕복 통과 (에셋 {doctorReport.asset_count}개 · 드리프트 0건)
-                          </span>
-                        </>
-                      ) : (
-                        `왕복 드리프트 ${doctorReport.drifts.length}건 · 에셋 불일치 ${doctorReport.asset_mismatches.length}건`
-                      )}
-                    </span>
-                  </div>
-                  {!doctorReport.ok && (
-                    <div className="regex-output" style={{ maxHeight: 160, overflowY: 'auto' }}>
-                      {doctorReport.drifts
-                        .map((d) => `${d.pointer}: ${d.expected} != ${d.actual}`)
-                        .concat(doctorReport.asset_mismatches)
-                        .join('\n')}
-                    </div>
-                  )}
+                      {label}
+                    </button>
+                  ))}
                 </div>
-              )}
+              </div>
+            </div>
+
+            {doctorReport && (
+              <div
+                className="diag-item diag-item-static"
+                style={{
+                  borderColor: doctorReport.ok ? 'var(--ok)' : 'var(--danger)',
+                }}
+              >
+                <div className="diag-head">
+                  <span
+                    className={doctorReport.ok ? 'diag-sev-ok' : 'diag-sev-error'}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  >
+                    {doctorReport.ok ? (
+                      <>
+                        <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
+                        <span>
+                          무손실 왕복 통과 (에셋 {doctorReport.asset_count}개 · 드리프트 0건)
+                        </span>
+                      </>
+                    ) : (
+                      `왕복 드리프트 ${doctorReport.drifts.length}건 · 에셋 불일치 ${doctorReport.asset_mismatches.length}건`
+                    )}
+                  </span>
+                </div>
+                {!doctorReport.ok && (
+                  <div className="regex-output" style={{ maxHeight: 160, overflowY: 'auto' }}>
+                    {doctorReport.drifts
+                      .map((d) => `${d.pointer}: ${d.expected} != ${d.actual}`)
+                      .concat(doctorReport.asset_mismatches)
+                      .join('\n')}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="diag-list-wrap">
               {filteredFindings.length === 0 ? (
                 <div className="empty-state">
-                  {category === 'all'
-                    ? '발견된 정적 오류나 경고가 없습니다.'
-                    : '선택한 분류에 해당하는 진단 항목이 없습니다.'}
+                  <CheckCircle2 size={22} className="empty-state-ok" aria-hidden="true" />
+                  <span>
+                    {category === 'all'
+                      ? '발견된 정적 오류나 경고가 없습니다.'
+                      : '선택한 분류에 해당하는 진단 항목이 없습니다.'}
+                  </span>
                 </div>
               ) : (
                 filteredFindings.map((f, idx) => {
@@ -273,11 +306,11 @@ export function DiagnosticsWorkspace({
                       key={`${f.file}-${f.line}-${f.code}-${idx}`}
                       type="button"
                       className="diag-item"
-                      onClick={() => onJumpFile(f.file)}
+                      onClick={() => onJumpFile(f.file, f.line)}
                     >
                       <div className="diag-head">
                         <span className={sev.className}>
-                          {sev.label} / {f.code}
+                          {sev.label} · {f.code}
                         </span>
                         <span className="diag-file">
                           {f.file}:{f.line}
@@ -293,117 +326,115 @@ export function DiagnosticsWorkspace({
             </div>
           </div>
 
-          <div
-            className="diag-panel-vars"
-            style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
-          >
-            <h2 style={{ margin: 0, fontSize: 'var(--text-heading)' }}>
-              변수 교차 참조 및 전역 이름 변경 ({varEntries.length})
-            </h2>
+          <div className="diag-panel-vars">
+            <div className="diag-section-head">
+              <h3>변수 교차 참조 및 전역 이름 변경 ({varEntries.length})</h3>
+            </div>
             {varEntries.length === 0 ? (
-              <div className="empty-state" style={{ padding: 20 }}>
-                감지된 CBS 또는 Lua 변수 참조가 없습니다.
+              <div className="diag-list-wrap">
+                <div className="empty-state" style={{ padding: 24 }}>
+                  감지된 CBS 또는 Lua 변수 참조가 없습니다.
+                </div>
               </div>
             ) : (
-              <table className="plain-table">
-                <thead>
-                  <tr>
-                    <th>변수 이름</th>
-                    <th>참조 위치</th>
-                    <th style={{ width: 92 }}>작업</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {varEntries.map(([name, locs]) => (
-                    <tr key={name}>
-                      <td className="mono-cell">
-                        {renamingVar === name ? (
-                          <div className="field-inline" style={{ gap: 4 }}>
-                            <input
-                              aria-label={`${name} 새 변수 이름`}
-                              className="text-input mono"
-                              style={{ height: 28, width: 120 }}
-                              value={renameDraft}
-                              onChange={(e) => setRenameDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  void handleRenameVar(name);
-                                } else if (e.key === 'Escape') {
-                                  setRenamingVar(null);
-                                }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="btn-primary"
-                              style={{ height: 28, padding: '0 8px' }}
-                              disabled={renameBusy}
-                              onClick={() => void handleRenameVar(name)}
-                            >
-                              적용
-                            </button>
-                          </div>
-                        ) : (
-                          name
-                        )}
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                          {locs.slice(0, 6).map((loc, i) => (
-                            <button
-                              key={`${loc.file}-${loc.line}-${i}`}
-                              type="button"
-                              className="var-jump-btn"
-                              onClick={() => onJumpFile(loc.file)}
-                            >
-                              {loc.file}:{loc.line} ({loc.access})
-                            </button>
-                          ))}
-                          {locs.length > 6 && (
-                            <span className="var-jump-label">외 {locs.length - 6}건</span>
-                          )}
-                        </div>
-                      </td>
-                      <td>
-                        {renamingVar === name ? (
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            style={{ height: 26, padding: '0 6px' }}
-                            onClick={() => setRenamingVar(null)}
-                          >
-                            취소
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            style={{ height: 26, padding: '0 6px' }}
-                            title={`공방 전체에서 '${name}' 변수 이름 일괄 변경`}
-                            onClick={() => {
-                              setRenamingVar(name);
-                              setRenameDraft(name);
-                            }}
-                          >
-                            <PenSquare size={12} />
-                            <span>변경</span>
-                          </button>
-                        )}
-                      </td>
+              <div className="diag-list-wrap">
+                <table className="plain-table">
+                  <thead>
+                    <tr>
+                      <th>변수 이름</th>
+                      <th>참조 위치</th>
+                      <th style={{ width: 92 }}>작업</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {varEntries.map(([name, locs]) => (
+                      <tr key={name}>
+                        <td className="mono-cell">
+                          {renamingVar === name ? (
+                            <div className="field-inline" style={{ gap: 6 }}>
+                              <input
+                                aria-label={`${name} 새 변수 이름`}
+                                className="text-input mono"
+                                style={{ height: 30, width: 124 }}
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleRenameVar(name);
+                                  } else if (e.key === 'Escape') {
+                                    setRenamingVar(null);
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="btn-primary btn-compact"
+                                disabled={renameBusy}
+                                onClick={() => void handleRenameVar(name)}
+                              >
+                                적용
+                              </button>
+                            </div>
+                          ) : (
+                            name
+                          )}
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                            {locs.slice(0, 6).map((loc, i) => (
+                              <button
+                                key={`${loc.file}-${loc.line}-${i}`}
+                                type="button"
+                                className="var-jump-btn"
+                                onClick={() => onJumpFile(loc.file, loc.line)}
+                              >
+                                {loc.file}:{loc.line} ({loc.access})
+                              </button>
+                            ))}
+                            {locs.length > 6 && (
+                              <span className="var-jump-label">외 {locs.length - 6}건</span>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          {renamingVar === name ? (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-compact"
+                              onClick={() => setRenamingVar(null)}
+                            >
+                              취소
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-compact"
+                              title={`공방 전체에서 '${name}' 변수 이름 일괄 변경`}
+                              onClick={() => {
+                                setRenamingVar(name);
+                                setRenameDraft(name);
+                              }}
+                            >
+                              <PenSquare size={13} />
+                              <span>변경</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </div>
 
         <div className="diag-col diag-col-right">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <h2 style={{ margin: 0, fontSize: 'var(--text-heading)' }}>
-              Lua · 로어북 · 2-Pass CBS · 정규식 시뮬레이션
-            </h2>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="diag-section-head">
+              <h3>Lua · 로어북 · 2-Pass CBS · 정규식 시뮬레이션</h3>
+            </div>
             <div className="field-row">
               <label htmlFor="diag-sim-msg">유저 입력 메시지 (로어북 키워드·Lua 입력 테스트)</label>
               <input
@@ -414,19 +445,19 @@ export function DiagnosticsWorkspace({
                 placeholder="예: 고서관 문 앞에 도착했다"
               />
             </div>
-            <div className="field-inline">
-              <select
-                aria-label="정규식 적용 모드"
-                className="select-input"
-                style={{ maxWidth: 200 }}
+            <div className="field-inline" style={{ flexWrap: 'wrap' }}>
+              <Select
+                ariaLabel="정규식 적용 모드"
+                style={{ maxWidth: 224 }}
                 value={simMode}
-                onChange={(e) => setSimMode(e.target.value)}
-              >
-                <option value="editdisplay">화면 표시 (editdisplay)</option>
-                <option value="editoutput">AI 출력 (editoutput)</option>
-                <option value="editinput">유저 입력 (editinput)</option>
-                <option value="editprocess">요청 전처리 (editprocess)</option>
-              </select>
+                options={[
+                  { value: 'editdisplay', label: '화면 표시 (editdisplay)' },
+                  { value: 'editoutput', label: 'AI 출력 (editoutput)' },
+                  { value: 'editinput', label: '유저 입력 (editinput)' },
+                  { value: 'editprocess', label: '요청 전처리 (editprocess)' },
+                ]}
+                onChange={setSimMode}
+              />
               <button
                 type="button"
                 className="btn-primary"
@@ -456,7 +487,7 @@ export function DiagnosticsWorkspace({
                       {simResult.trigger_traces
                         .map(
                           (t) =>
-                            `[${t.executed ? '실행' : '건너뜀'}] ${t.name} (${t.event}) — ${t.reason}`,
+                            `[${t.executed ? '실행' : '건너뜀'}] ${t.name} (${t.event}): ${t.reason}`,
                         )
                         .join('\n')}
                     </div>
@@ -464,7 +495,7 @@ export function DiagnosticsWorkspace({
                 )}
                 <div className="field-row">
                   <label>
-                    활성화된 로어북 ({simResult.active_lore.length}건 / 추정 총{' '}
+                    활성화된 로어북 ({simResult.active_lore.length}건 · 추정 총{' '}
                     {simResult.estimated_tokens} 토큰)
                   </label>
                   <div className="regex-output">

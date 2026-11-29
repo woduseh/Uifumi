@@ -164,7 +164,7 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
         onKeyDown={handleKeyDown}
       >
         <div className="palette-input-wrap">
-          <Search size={17} style={{ color: 'var(--ink-muted)' }} />
+          <Search size={17} style={{ color: 'var(--ink-muted)', flexShrink: 0 }} />
           <input
             ref={inputRef}
             aria-label="빠른 이동 검색"
@@ -178,8 +178,7 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
           />
           <button
             type="button"
-            className="btn-ghost"
-            style={{ height: 28 }}
+            className="btn-subtle btn-compact"
             onClick={() => {
               onOpenDiagnostics();
               onClose();
@@ -191,7 +190,7 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
 
         <div className="palette-list">
           {filtered.length === 0 ? (
-            <div className="empty-state" style={{ padding: 24 }}>
+            <div className="empty-state" style={{ padding: 28 }}>
               일치하는 항목이 없습니다.
             </div>
           ) : (
@@ -212,6 +211,11 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
               </button>
             ))
           )}
+        </div>
+
+        <div className="palette-footer">
+          <span>↑↓ 이동 · Enter 열기 · Esc 닫기</span>
+          <span>{filtered.length}개 항목</span>
         </div>
       </dialog>
     </div>

@@ -34,6 +34,12 @@ use uifumi_core::{
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const MCP_INSTRUCTIONS: &str = "\
+Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 다룹니다.
+- 자유로운 파일 편집: 공방의 마크다운·YAML·Lua·텍스트 파일은 에이전트 기본 파일 도구로 직접 읽고 수정·추가합니다.
+- 자동 인식과 보존: 새 파일은 `_order.yaml`을 건드리지 않아도 로드되며(순서 지정이나 Lua 이벤트·조건 설정 시에만 편집), `.uifumi/raw.json`은 미지원 확장 필드를 자동 보존하므로 직접 수정할 필요가 없습니다.
+- 6개 도메인 도구: 해체·초기화(`risu_unpack`), 제본·동기화(`risu_pack`), 진단·왕복검증·비교·변수 변경(`risu_diagnose`), 실행 시뮬레이션(`risu_simulate`), 에셋 관리(`risu_assets`), 태그 조회(`danbooru_tag`)를 목적에 맞게 사용합니다.
+- 경로: 서버 작업 디렉터리와 무관하게 절대 경로를 사용합니다.";
 
 fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     match requested {
@@ -54,7 +60,7 @@ fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
             "name": "risu_unpack",
-            "description": "아카이브(.charx/.risum/.risup/PNG/JSON) 해체(unpack), 새 평문 공방 생성(init), 또는 Uimori 서재 목록 조회(uimori_list)·내려받기 해체(uimori_pull)를 수행합니다.",
+            "description": "아카이브(.charx/.risum/.risup/PNG/JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. action: unpack(source_path, target_dir) | init(target_dir, kind?, name?) | uimori_list | uimori_pull(target_dir, target_id, resource_kind?)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -63,16 +69,16 @@ fn tool_definitions() -> Value {
                         "enum": ["unpack", "init", "uimori_list", "uimori_pull"],
                         "description": "수행할 작업 (기본 unpack)"
                     },
-                    "source_path": { "type": "string", "description": "unpack 원본 아카이브 절대 경로" },
-                    "target_dir": { "type": "string", "description": "해체·초기화·풀 결과를 저장할 공방 폴더 절대 경로" },
-                    "verify": { "type": "boolean", "description": "unpack 후 왕복 무결성 검증 수행 여부 (기본 true)" },
+                    "source_path": { "type": "string", "description": "unpack 원본 아카이브 경로" },
+                    "target_dir": { "type": "string", "description": "해체·초기화·풀 결과를 저장할 공방 폴더 경로" },
+                    "verify": { "type": "boolean", "description": "unpack 후 왕복 무결성 검증 여부 (기본 true)" },
                     "kind": {
                         "type": "string",
                         "enum": ["charx", "risum", "risup"],
                         "description": "init 시 생성할 아티팩트 종류 (기본 charx)"
                     },
                     "name": { "type": "string", "description": "init 시 작품 표시 이름 (기본 '새 작품')" },
-                    "base_url": { "type": "string", "description": "uimori_list/uimori_pull 대상 Uimori URL (생략 시 UIMORI_URL 또는 http://127.0.0.1:4310)" },
+                    "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL 또는 http://127.0.0.1:4310)" },
                     "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수 조회)" },
                     "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                     "resource_kind": {
@@ -86,7 +92,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "risu_pack",
-            "description": "평문 공방 폴더를 .charx/.risum/.risup 아카이브로 단건·배치 제본(pack)하거나 Uimori 서재에 인플레이스 동기화·푸시(uimori_push)합니다.",
+            "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. action: pack(workspace_dir+output_path 또는 items) | uimori_push(workspace_dir 또는 workspace_dirs)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -95,11 +101,11 @@ fn tool_definitions() -> Value {
                         "enum": ["pack", "uimori_push"],
                         "description": "수행할 작업 (기본 pack)"
                     },
-                    "workspace_dir": { "type": "string", "description": "공방 폴더 절대 경로" },
-                    "output_path": { "type": "string", "description": "pack 출력 아카이브 절대 경로" },
+                    "workspace_dir": { "type": "string", "description": "단건 공방 폴더 경로" },
+                    "output_path": { "type": "string", "description": "pack 출력 아카이브 경로" },
                     "items": {
                         "type": "array",
-                        "description": "pack 배치 제본 목록 ([{ workspace_dir, output_path }])",
+                        "description": "배치 pack 목록 ([{ workspace_dir, output_path }])",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -112,9 +118,9 @@ fn tool_definitions() -> Value {
                     "workspace_dirs": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "uimori_push 배치 푸시할 공방 폴더 경로 목록"
+                        "description": "배치 uimori_push 대상 공방 폴더 경로 목록"
                     },
-                    "base_url": { "type": "string", "description": "uimori_push 대상 Uimori URL (생략 시 UIMORI_URL 또는 http://127.0.0.1:4310)" },
+                    "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL 또는 http://127.0.0.1:4310)" },
                     "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수 조회)" },
                     "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                     "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" }
@@ -123,7 +129,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "risu_diagnose",
-            "description": "단건·멀티코어 병렬 배치 정적 진단(diagnose), 무손실 왕복 점검(roundtrip), 두 아카이브·공방 비교(diff), 또는 변수명 전역 변경(rename_variable)을 수행합니다.",
+            "description": "공방·아카이브의 정적 오류 진단, 무손실 왕복 검증, 구조 비교, 전역 변수명 변경을 수행합니다. action: diagnose(workspace_dir|workspace_dirs|root_dir) | roundtrip(workspace_dir|archive_path|targets|root_dir) | diff(left_path, right_path) | rename_variable(workspace_dir, old_name+new_name 또는 renames)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -132,29 +138,29 @@ fn tool_definitions() -> Value {
                         "enum": ["diagnose", "roundtrip", "diff", "rename_variable"],
                         "description": "수행할 작업 (기본 diagnose)"
                     },
-                    "workspace_dir": { "type": "string", "description": "단건 공방 폴더 절대 경로" },
+                    "workspace_dir": { "type": "string", "description": "단건 공방 폴더 경로" },
                     "workspace_dirs": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "병렬 배치 진단·왕복 검증할 공방 폴더 경로 목록"
+                        "description": "배치 진단·왕복 검증할 공방 폴더 경로 목록"
                     },
-                    "root_dir": { "type": "string", "description": "하위 uifumi.yaml 공방들을 자동 탐색해 일괄 병렬 진단·왕복 검증할 루트 폴더 절대 경로" },
-                    "archive_path": { "type": "string", "description": "단건 roundtrip 검증할 아카이브 절대 경로" },
+                    "root_dir": { "type": "string", "description": "하위 공방(uifumi.yaml)을 자동 탐색해 일괄 진단·왕복 검증할 루트 폴더 경로" },
+                    "archive_path": { "type": "string", "description": "단건 roundtrip 검증할 아카이브 경로" },
                     "targets": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "병렬 roundtrip 검증할 아카이브 또는 공방 경로 목록"
+                        "description": "배치 roundtrip 검증할 아카이브 또는 공방 경로 목록"
                     },
                     "include_var_refs": { "type": "boolean", "description": "diagnose 결과에 전체 변수 위치 맵(var_references) 포함 여부 (기본 false, 요약 var_count만 반환)" },
-                    "var_name": { "type": "string", "description": "diagnose에서 특정 변수명의 참조 위치만 필터링해 조회 (지정 시 해당 변수 var_references 자동 포함)" },
-                    "only_issues": { "type": "boolean", "description": "배치 diagnose/roundtrip에서 경고·오류·드리프트가 있는 항목만 상세 반환할지 여부 (기본 false)" },
-                    "left_path": { "type": "string", "description": "diff 기준(좌측) 아카이브 또는 공방 폴더 경로" },
-                    "right_path": { "type": "string", "description": "diff 비교(우측) 아카이브 또는 공방 폴더 경로" },
+                    "var_name": { "type": "string", "description": "특정 변수명의 참조 위치만 필터링 조회 (지정 시 해당 변수 var_references 자동 포함)" },
+                    "only_issues": { "type": "boolean", "description": "배치 diagnose/roundtrip에서 이슈가 있는 항목만 상세 반환할지 여부 (기본 false)" },
+                    "left_path": { "type": "string", "description": "diff 기준(좌측) 아카이브 또는 공방 경로" },
+                    "right_path": { "type": "string", "description": "diff 비교(우측) 아카이브 또는 공방 경로" },
                     "old_name": { "type": "string", "description": "rename_variable 기존 변수명" },
                     "new_name": { "type": "string", "description": "rename_variable 새 변수명" },
                     "renames": {
                         "type": "array",
-                        "description": "rename_variable 배치 목록 ([{ old_name, new_name }])",
+                        "description": "배치 rename_variable 목록 ([{ old_name, new_name }])",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -169,11 +175,11 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "risu_simulate",
-            "description": ".charx/.risum/.risup(프롬프트 블록 포함)의 Lua 트리거, 로어북 활성화, 1·2차 CBS 치환, 정규식 변환과 추정 토큰 수를 단건 또는 다중 토글·변수 케이스 배치로 시뮬레이션합니다.",
+            "description": "공방(.charx/.risum/.risup)의 Lua 트리거, 로어북, 1·2차 CBS, 정규식 결과와 추정 토큰 수를 단건 또는 다중 조건(cases)으로 확인합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspace_dir": { "type": "string", "description": "공방 폴더 절대 경로" },
+                    "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
                     "message": { "type": "string", "description": "유저 입력 메시지" },
                     "mode": {
                         "type": "string",
@@ -191,18 +197,18 @@ fn tool_definitions() -> Value {
                         "additionalProperties": { "type": "string" },
                         "description": "기본 토글 오버라이드 맵"
                     },
-                    "input_text": { "type": "string", "description": "변환 대상 원문 (생략 시 .risup은 prompts 블록 전체, .charx는 첫 메시지, .risum은 background.html 자동 사용)" },
+                    "input_text": { "type": "string", "description": "변환 대상 원문 (생략 시 .risup은 프롬프트 블록 전체, .charx는 첫 메시지, .risum은 background.html 자동 사용)" },
                     "prompt_id": { "type": "string", "description": ".risup 시뮬레이션 시 특정 프롬프트 블록 ID·파일명·이름만 필터링" },
-                    "run_lua": { "type": "boolean", "description": "샌드박스 Lua 트리거 실행 여부 (기본 true)" },
+                    "run_lua": { "type": "boolean", "description": "Lua 트리거 실행 여부 (기본 true)" },
                     "lua_event": {
                         "type": "string",
                         "enum": ["start", "input", "output", "display"],
                         "description": "Lua 실행 이벤트 오버라이드"
                     },
-                    "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs) 중복 사본까지 모두 포함할지 여부 (기본 false)" },
+                    "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs)까지 모두 포함할지 여부 (기본 false)" },
                     "cases": {
                         "type": "array",
-                        "description": "공방을 1회만 로드하여 일괄 비교할 다중 케이스 오버라이드 목록",
+                        "description": "여러 변수·토글·입력 조건을 한 번에 비교할 케이스 오버라이드 목록",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -231,11 +237,11 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "risu_assets",
-            "description": "공방 에셋 목록 조회, 멀티코어 병렬 WebP 입고·최적화, 단건·배치 이름 변경(단일 패스 본문 참조 갱신), 단건·배치 삭제, 출력식 마법사 분석·적용을 수행합니다.",
+            "description": "공방 에셋의 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제와 이미지 출력 규칙 분석·반영을 수행합니다. action: list | optimize_webp | analyze_wizard | apply_wizard(target?) | import(source_paths, subdir?, convert_webp?) | rename(rel_path+new_name 또는 renames) | delete(rel_path 또는 rel_paths)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspace_dir": { "type": "string", "description": "공방 폴더 절대 경로" },
+                    "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
                     "action": {
                         "type": "string",
                         "enum": ["list", "optimize_webp", "analyze_wizard", "apply_wizard", "import", "rename", "delete"],
@@ -249,7 +255,7 @@ fn tool_definitions() -> Value {
                     "source_paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "import할 원본 파일 절대 경로 목록"
+                        "description": "import할 원본 파일 경로 목록"
                     },
                     "subdir": {
                         "type": "string",
@@ -258,7 +264,7 @@ fn tool_definitions() -> Value {
                     },
                     "convert_webp": {
                         "type": "boolean",
-                        "description": "import 시 멀티코어 WebP 변환 여부 (기본 false)"
+                        "description": "import 시 WebP 변환 여부 (기본 false)"
                     },
                     "rel_path": {
                         "type": "string",
@@ -270,7 +276,7 @@ fn tool_definitions() -> Value {
                     },
                     "renames": {
                         "type": "array",
-                        "description": "배치 rename 목록 ([{ rel_path, new_name }]) — 공방 참조를 단일 패스로 일괄 갱신",
+                        "description": "배치 rename 목록 ([{ rel_path, new_name }]) — 본문 참조도 함께 갱신",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -291,7 +297,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "danbooru_tag",
-            "description": "내장 Danbooru 태그 사전으로 단건·배치 태그 검색 또는 어순·단복수 퍼지 보정 포함 유효성 검증을 수행합니다.",
+            "description": "오프라인 Danbooru 태그 사전에서 태그를 검색하거나 유효성 및 유사 태그를 검증합니다. action: search(query 또는 queries, category?, limit?) | validate(tags)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -304,7 +310,7 @@ fn tool_definitions() -> Value {
                     "queries": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "배치 search 검색어 목록 (1회 호출로 다중 개념 동시 조회)"
+                        "description": "배치 search 검색어 목록"
                     },
                     "tags": {
                         "type": "array",
@@ -1114,7 +1120,8 @@ fn handle_jsonrpc_line(
                     "serverInfo": {
                         "name": "uifumi",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": MCP_INSTRUCTIONS
                 }
             })
         }
@@ -1217,6 +1224,9 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(init_old["result"]["protocolVersion"], json!("2024-11-05"));
+        assert!(init_old["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()));
         let call_old = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"danbooru_tag","arguments":{"action":"search","query":"smile","limit":1}}}"#,
             &mut ver,

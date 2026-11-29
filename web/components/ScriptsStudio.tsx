@@ -1,6 +1,17 @@
-import { ArrowDown, ArrowUp, Plus, SplitSquareHorizontal, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  GripVertical,
+  Plus,
+  SplitSquareHorizontal,
+  Trash2,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useResizablePane } from '../hooks/useResizablePane';
+import { filterFindingsForFile } from '../lib/cm-diagnostics';
+import { remapSelectedIndex, reorderList } from '../lib/reorder';
 import type {
+  DiagnosticFinding,
   FocusRequest,
   LuaTriggerItem,
   RegexItem,
@@ -9,18 +20,21 @@ import type {
 } from '../lib/types';
 import { LuaTriggerPane } from './LuaTriggerPane';
 import { RegexRulePane } from './RegexRulePane';
+import { ResizeHandle } from './ResizeHandle';
 
 interface ScriptsStudioProps {
   doc: WorkspaceDocument;
   focusRequest?: FocusRequest | null;
+  findings?: DiagnosticFinding[];
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
-  onJumpFile: (file: string) => void;
+  onJumpFile: (file: string, line?: number) => void;
 }
 
 export function ScriptsStudio({
   doc,
   focusRequest,
+  findings,
   onChange,
   varReferences,
   onJumpFile,
@@ -31,7 +45,19 @@ export function ScriptsStudio({
   );
   const [selectedLua, setSelectedLua] = useState(0);
   const [selectedRegex, setSelectedRegex] = useState(0);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ index: number; pos: 'before' | 'after' } | null>(
+    null,
+  );
   const lastFocusNonceRef = useRef<number | null>(null);
+
+  const masterPane = useResizablePane({
+    storageKey: 'uifumi.pane.master.v1',
+    defaultWidth: 296,
+    minWidth: 220,
+    maxWidth: 440,
+    direction: 'right',
+  });
 
   useEffect(() => {
     if (!hasLua && subTab === 'lua') {
@@ -58,6 +84,29 @@ export function ScriptsStudio({
 
   const activeLua = doc.lua_triggers[selectedLua] ?? null;
   const activeRegex = doc.regex_scripts[selectedRegex] ?? null;
+
+  const activeLuaFile = activeLua
+    ? activeLua.file_path || `scripts/lua/${activeLua.name || `script_${selectedLua + 1}`}.lua`
+    : '';
+  const activeRegexFile = activeRegex ? activeRegex.file_path : '';
+
+  const luaDiags = useMemo(
+    () => filterFindingsForFile(findings, activeLuaFile),
+    [findings, activeLuaFile],
+  );
+  const regexDiags = useMemo(
+    () => filterFindingsForFile(findings, activeRegexFile),
+    [findings, activeRegexFile],
+  );
+
+  const luaFocusLine =
+    focusRequest && activeLuaFile && focusRequest.file === activeLuaFile && focusRequest.line
+      ? { line: focusRequest.line, nonce: focusRequest.nonce }
+      : null;
+  const regexFocusLine =
+    focusRequest && activeRegexFile && focusRequest.file === activeRegexFile && focusRequest.line
+      ? { line: focusRequest.line, nonce: focusRequest.nonce }
+      : null;
 
   const addLuaTrigger = (shareCurrentTrigger: boolean) => {
     const uid = crypto.randomUUID().slice(0, 8);
@@ -91,6 +140,19 @@ export function ScriptsStudio({
       return { ...prev, lua_triggers: copy };
     });
     setSelectedLua((cur) => (cur === idx ? target : cur === target ? idx : cur));
+  };
+
+  const dropLua = (targetIndex: number, pos: 'before' | 'after') => {
+    if (dragIdx === null || dragIdx === targetIndex) {
+      setDragIdx(null);
+      setDropTarget(null);
+      return;
+    }
+    const { next, insertedIndex } = reorderList(doc.lua_triggers, dragIdx, targetIndex, pos);
+    onChange((prev) => ({ ...prev, lua_triggers: next }));
+    setSelectedLua((cur) => remapSelectedIndex(cur, dragIdx, insertedIndex));
+    setDragIdx(null);
+    setDropTarget(null);
   };
 
   const removeLua = (idx: number) => {
@@ -165,6 +227,19 @@ export function ScriptsStudio({
     setSelectedRegex((cur) => (cur === idx ? target : cur === target ? idx : cur));
   };
 
+  const dropRegex = (targetIndex: number, pos: 'before' | 'after') => {
+    if (dragIdx === null || dragIdx === targetIndex) {
+      setDragIdx(null);
+      setDropTarget(null);
+      return;
+    }
+    const { next, insertedIndex } = reorderList(doc.regex_scripts, dragIdx, targetIndex, pos);
+    onChange((prev) => ({ ...prev, regex_scripts: next }));
+    setSelectedRegex((cur) => remapSelectedIndex(cur, dragIdx, insertedIndex));
+    setDragIdx(null);
+    setDropTarget(null);
+  };
+
   const removeRegex = (idx: number) => {
     const nextLen = doc.regex_scripts.length - 1;
     onChange((prev) => ({
@@ -188,16 +263,20 @@ export function ScriptsStudio({
 
   return (
     <div className="master-detail">
-      <div className="master-list">
+      <div className="master-list" style={{ width: masterPane.width }}>
         <div className="master-toolbar">
           {hasLua && (
-            <div className="segmented" role="tablist" aria-label="스크립트 종류">
+            <div className="segmented full-width" role="tablist" aria-label="스크립트 종류">
               <button
                 type="button"
                 role="tab"
                 className="segmented-item"
                 aria-selected={subTab === 'lua'}
-                onClick={() => setSubTab('lua')}
+                onClick={() => {
+                  setSubTab('lua');
+                  setDragIdx(null);
+                  setDropTarget(null);
+                }}
               >
                 Lua ({doc.lua_triggers.length})
               </button>
@@ -206,7 +285,11 @@ export function ScriptsStudio({
                 role="tab"
                 className="segmented-item"
                 aria-selected={subTab === 'regex'}
-                onClick={() => setSubTab('regex')}
+                onClick={() => {
+                  setSubTab('regex');
+                  setDragIdx(null);
+                  setDropTarget(null);
+                }}
               >
                 정규식 ({doc.regex_scripts.length})
               </button>
@@ -214,14 +297,18 @@ export function ScriptsStudio({
           )}
           {subTab === 'lua' ? (
             <div className="master-toolbar-row">
-              <button type="button" className="btn-subtle" onClick={() => addLuaTrigger(false)}>
+              <button
+                type="button"
+                className="btn-subtle btn-grow"
+                onClick={() => addLuaTrigger(false)}
+              >
                 <Plus size={15} />
                 <span>Lua 트리거</span>
               </button>
               {activeLua && (
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className="btn-subtle"
                   title="현재 트리거에 코드 섹션 분할 추가"
                   onClick={() => addLuaTrigger(true)}
                 >
@@ -231,7 +318,12 @@ export function ScriptsStudio({
               )}
             </div>
           ) : (
-            <button type="button" className="btn-subtle" onClick={addRegex}>
+            <button
+              type="button"
+              className="btn-subtle"
+              style={{ width: '100%' }}
+              onClick={addRegex}
+            >
               <Plus size={15} />
               <span>정규식 추가</span>
             </button>
@@ -240,92 +332,170 @@ export function ScriptsStudio({
 
         <div className="master-items">
           {subTab === 'lua'
-            ? doc.lua_triggers.map((sec, idx) => (
-                <div
-                  key={sec.id || sec.file_path || `lua-${idx}`}
-                  className={`list-item${selectedLua === idx ? ' selected' : ''}`}
-                  onClick={() => setSelectedLua(idx)}
-                >
-                  <div className="list-item-main">
-                    <span className="list-item-title">{sec.name || '(이름 없음)'}</span>
-                    <span className="list-item-sub">
-                      {sec.event}
-                      {sec.low_level_access ? ' · LLA' : ''} · {sec.content.split('\n').length}줄
-                    </span>
+            ? doc.lua_triggers.map((sec, idx) => {
+                const dropClass =
+                  dropTarget?.index === idx
+                    ? dropTarget.pos === 'before'
+                      ? ' drop-before'
+                      : ' drop-after'
+                    : '';
+                return (
+                  <div
+                    key={sec.id || sec.file_path || `lua-${idx}`}
+                    draggable
+                    className={`list-item${selectedLua === idx ? ' selected' : ''}${dragIdx === idx ? ' dragging' : ''}${dropClass}`}
+                    onClick={() => setSelectedLua(idx)}
+                    onDragStart={(e) => {
+                      setDragIdx(idx);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(idx));
+                    }}
+                    onDragOver={(e) => {
+                      if (dragIdx === null || dragIdx === idx) return;
+                      e.preventDefault();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                      setDropTarget({ index: idx, pos });
+                    }}
+                    onDragLeave={() => {
+                      if (dropTarget?.index === idx) setDropTarget(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      if (dropTarget) dropLua(dropTarget.index, dropTarget.pos);
+                    }}
+                    onDragEnd={() => {
+                      setDragIdx(null);
+                      setDropTarget(null);
+                    }}
+                  >
+                    <GripVertical size={13} className="drag-grip" aria-hidden="true" />
+                    <div className="list-item-main">
+                      <span className="list-item-title">{sec.name || '(이름 없음)'}</span>
+                      <span className="list-item-sub">
+                        {sec.event}
+                        {sec.low_level_access ? ' · LLA' : ''} · {sec.content.split('\n').length}줄
+                      </span>
+                    </div>
+                    <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="icon-mini"
+                        aria-label="위로 이동"
+                        disabled={idx === 0}
+                        onClick={() => moveLua(idx, -1)}
+                      >
+                        <ArrowUp size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-mini"
+                        aria-label="아래로 이동"
+                        disabled={idx === doc.lua_triggers.length - 1}
+                        onClick={() => moveLua(idx, 1)}
+                      >
+                        <ArrowDown size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-mini danger"
+                        aria-label="삭제"
+                        onClick={() => removeLua(idx)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
                   </div>
-                  <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="icon-mini"
-                      aria-label="위로 이동"
-                      onClick={() => moveLua(idx, -1)}
-                    >
-                      <ArrowUp size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-mini"
-                      aria-label="아래로 이동"
-                      onClick={() => moveLua(idx, 1)}
-                    >
-                      <ArrowDown size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-mini"
-                      aria-label="삭제"
-                      onClick={() => removeLua(idx)}
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                );
+              })
+            : doc.regex_scripts.map((rule, idx) => {
+                const dropClass =
+                  dropTarget?.index === idx
+                    ? dropTarget.pos === 'before'
+                      ? ' drop-before'
+                      : ' drop-after'
+                    : '';
+                return (
+                  <div
+                    key={rule.id || rule.file_path || `rx-${idx}`}
+                    draggable
+                    className={`list-item${selectedRegex === idx ? ' selected' : ''}${dragIdx === idx ? ' dragging' : ''}${dropClass}`}
+                    onClick={() => setSelectedRegex(idx)}
+                    onDragStart={(e) => {
+                      setDragIdx(idx);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(idx));
+                    }}
+                    onDragOver={(e) => {
+                      if (dragIdx === null || dragIdx === idx) return;
+                      e.preventDefault();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                      setDropTarget({ index: idx, pos });
+                    }}
+                    onDragLeave={() => {
+                      if (dropTarget?.index === idx) setDropTarget(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      if (dropTarget) dropRegex(dropTarget.index, dropTarget.pos);
+                    }}
+                    onDragEnd={() => {
+                      setDragIdx(null);
+                      setDropTarget(null);
+                    }}
+                  >
+                    <GripVertical size={13} className="drag-grip" aria-hidden="true" />
+                    <div className="list-item-main">
+                      <span className="list-item-title">{rule.comment || '(이름 없음)'}</span>
+                      <span className="list-item-sub">{rule.type}</span>
+                    </div>
+                    <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="icon-mini"
+                        aria-label="위로 이동"
+                        disabled={idx === 0}
+                        onClick={() => moveRegex(idx, -1)}
+                      >
+                        <ArrowUp size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-mini"
+                        aria-label="아래로 이동"
+                        disabled={idx === doc.regex_scripts.length - 1}
+                        onClick={() => moveRegex(idx, 1)}
+                      >
+                        <ArrowDown size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-mini danger"
+                        aria-label="삭제"
+                        onClick={() => removeRegex(idx)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))
-            : doc.regex_scripts.map((rule, idx) => (
-                <div
-                  key={rule.id || rule.file_path || `rx-${idx}`}
-                  className={`list-item${selectedRegex === idx ? ' selected' : ''}`}
-                  onClick={() => setSelectedRegex(idx)}
-                >
-                  <div className="list-item-main">
-                    <span className="list-item-title">{rule.comment || '(이름 없음)'}</span>
-                    <span className="list-item-sub">{rule.type}</span>
-                  </div>
-                  <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="icon-mini"
-                      aria-label="위로 이동"
-                      onClick={() => moveRegex(idx, -1)}
-                    >
-                      <ArrowUp size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-mini"
-                      aria-label="아래로 이동"
-                      onClick={() => moveRegex(idx, 1)}
-                    >
-                      <ArrowDown size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-mini"
-                      aria-label="삭제"
-                      onClick={() => removeRegex(idx)}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
         </div>
       </div>
+
+      <ResizeHandle label="스크립트 목록 폭 조절" {...masterPane.handleProps} />
 
       <div className="detail-pane">
         {subTab === 'lua' ? (
           activeLua ? (
-            <LuaTriggerPane doc={doc} activeLua={activeLua} onUpdate={updateActiveLua} />
+            <LuaTriggerPane
+              doc={doc}
+              activeLua={activeLua}
+              diagnostics={luaDiags}
+              focusLine={luaFocusLine}
+              onUpdate={updateActiveLua}
+            />
           ) : (
             <div className="empty-state">
               Lua 트리거가 없습니다. 왼쪽에서 새 트리거를 추가해 주세요.
@@ -335,6 +505,8 @@ export function ScriptsStudio({
           <RegexRulePane
             doc={doc}
             activeRegex={activeRegex}
+            diagnostics={regexDiags}
+            focusLine={regexFocusLine}
             onUpdate={updateActiveRegex}
             varReferences={varReferences}
             onJumpFile={onJumpFile}

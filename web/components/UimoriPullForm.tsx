@@ -164,7 +164,7 @@ export function UimoriPullForm({
       )}
 
       {libItems.length === 0 && selectedItem && (
-        <div className="diag-item" style={{ cursor: 'default' }}>
+        <div className="diag-item diag-item-static">
           <div className="diag-head">
             <span style={{ fontWeight: 600 }}>{selectedItem.title}</span>
             <span className="diag-file">

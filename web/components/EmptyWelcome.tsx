@@ -1,4 +1,4 @@
-import { BookOpen, Download, FolderOpen, PackageOpen, Plus, X } from 'lucide-react';
+import { Download, FolderOpen, PackageOpen, Plus, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { isTauriRuntime, pickPath } from '../lib/api';
 import { maskUserPath } from '../lib/format';
@@ -9,6 +9,7 @@ import type {
   UimoriDeepLink,
   UimoriLibraryItem,
 } from '../lib/types';
+import { Select } from './Select';
 import { UimoriPullForm } from './UimoriPullForm';
 
 interface EmptyWelcomeProps {
@@ -129,27 +130,21 @@ export function EmptyWelcome({
     <main className="welcome-screen">
       <div className="welcome-container">
         <div className="welcome-masthead">
-          <div>
-            <h1>조용한 서고에서 작품을 펼치고 다듬으세요</h1>
-            <p>
-              아카이브를 마크다운과 YAML 폴더로 해체해 편집하고, 언제든 원본 규격으로 제본하거나
-              Uimori 서재와 실시간 동기화합니다.
-            </p>
-          </div>
-          <button type="button" className="btn-subtle" onClick={onOpenOnboarding}>
-            <BookOpen size={15} />
-            <span>공방 안내 및 MCP 설정</span>
-          </button>
+          <h1>평문 폴더로 작품을 펼치고 다듬으세요</h1>
+          <p>
+            아카이브를 마크다운과 YAML 폴더로 해체해 편집하고, 원본 규격으로 제본하거나 Uimori
+            서재와 바로 동기화합니다.
+          </p>
         </div>
 
         {showFirstRunBanner && (
           <div className="welcome-callout">
             <span>
-              Uifumi가 처음이신가요? 평문 폴더 구조와 외부 AI 에이전트(MCP) 연결 방법을 1분 안내로
-              살펴볼 수 있습니다.
+              처음이신가요? 평문 폴더 구조와 외부 AI 에이전트(MCP) 연결 방법을 짧게 살펴볼 수
+              있습니다.
             </span>
-            <div className="header-right">
-              <button type="button" className="btn-subtle" onClick={onOpenOnboarding}>
+            <div className="header-cluster">
+              <button type="button" className="btn-subtle btn-compact" onClick={onOpenOnboarding}>
                 안내 보기
               </button>
               <button
@@ -165,50 +160,47 @@ export function EmptyWelcome({
         )}
 
         <section className="welcome-desk" aria-label="공방 열기">
-          <div className="welcome-tabs-row">
-            <div className="segmented" role="tablist" aria-label="작업 시작 방식">
-              <button
-                type="button"
-                role="tab"
-                className="segmented-item"
-                aria-selected={mode === 'unpack'}
-                onClick={() => setMode('unpack')}
-              >
-                아카이브 풀어 열기
-              </button>
-              <button
-                type="button"
-                role="tab"
-                className="segmented-item"
-                aria-selected={mode === 'open'}
-                onClick={() => setMode('open')}
-              >
-                공방 폴더 열기
-              </button>
-              <button
-                type="button"
-                role="tab"
-                className="segmented-item"
-                aria-selected={mode === 'create'}
-                onClick={() => setMode('create')}
-              >
-                새 공방 만들기
-              </button>
-              <button
-                type="button"
-                role="tab"
-                className="segmented-item"
-                aria-selected={mode === 'uimori'}
-                onClick={() => setMode('uimori')}
-              >
-                Uimori에서 가져오기
-              </button>
-            </div>
-            {nativeDialog && (
-              <span className="welcome-drop-hint">
-                파일이나 공방 폴더를 창에 끌어다 놓아도 바로 열립니다
-              </span>
-            )}
+          <div
+            className="segmented full-width welcome-mode-tabs"
+            role="tablist"
+            aria-label="작업 시작 방식"
+          >
+            <button
+              type="button"
+              role="tab"
+              className="segmented-item"
+              aria-selected={mode === 'unpack'}
+              onClick={() => setMode('unpack')}
+            >
+              아카이브 풀어 열기
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="segmented-item"
+              aria-selected={mode === 'open'}
+              onClick={() => setMode('open')}
+            >
+              공방 폴더 열기
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="segmented-item"
+              aria-selected={mode === 'create'}
+              onClick={() => setMode('create')}
+            >
+              새 공방 만들기
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="segmented-item"
+              aria-selected={mode === 'uimori'}
+              onClick={() => setMode('uimori')}
+            >
+              Uimori에서 가져오기
+            </button>
           </div>
 
           <form className="welcome-form" onSubmit={handleSubmit}>
@@ -300,16 +292,16 @@ export function EmptyWelcome({
                   </div>
                   <div className="field-row">
                     <label htmlFor="new-kind-select">포맷 종류</label>
-                    <select
+                    <Select
                       id="new-kind-select"
-                      className="select-input"
                       value={newKind}
-                      onChange={(e) => setNewKind(e.target.value as ArtifactKind)}
-                    >
-                      <option value="charx">캐릭터 카드 (.charx)</option>
-                      <option value="risum">모듈 (.risum)</option>
-                      <option value="risup">프롬프트 프리셋 (.risup)</option>
-                    </select>
+                      options={[
+                        { value: 'charx', label: '캐릭터 카드 (.charx)' },
+                        { value: 'risum', label: '모듈 (.risum)' },
+                        { value: 'risup', label: '프롬프트 프리셋 (.risup)' },
+                      ]}
+                      onChange={(val) => setNewKind(val as ArtifactKind)}
+                    />
                   </div>
                 </div>
                 <div className="field-row">
@@ -352,25 +344,32 @@ export function EmptyWelcome({
               />
             )}
 
-            <div className="form-actions">
+            <div className="welcome-form-footer">
+              <span className="welcome-drop-hint">
+                {nativeDialog
+                  ? '파일이나 공방 폴더를 창에 끌어다 놓아도 바로 열립니다.'
+                  : '공방 경로를 입력해 로컬 브리지에서 바로 열 수 있습니다.'}
+              </span>
               <button
                 type="submit"
                 className="btn-primary"
                 disabled={busy || (mode === 'uimori' && (!selectedItem || !pullDir.trim()))}
               >
-                {mode === 'open' && <FolderOpen size={16} />}
-                {mode === 'unpack' && <PackageOpen size={16} />}
-                {mode === 'create' && <Plus size={16} />}
-                {mode === 'uimori' && <Download size={16} />}
-                {busy
-                  ? '처리 중...'
-                  : mode === 'open'
-                    ? '공방 열기'
-                    : mode === 'unpack'
-                      ? '해체하고 열기'
-                      : mode === 'uimori'
-                        ? '가져와서 공방 열기'
-                        : '새 공방 만들기'}
+                {mode === 'open' && <FolderOpen size={15} />}
+                {mode === 'unpack' && <PackageOpen size={15} />}
+                {mode === 'create' && <Plus size={15} />}
+                {mode === 'uimori' && <Download size={15} />}
+                <span>
+                  {busy
+                    ? '처리 중...'
+                    : mode === 'open'
+                      ? '공방 열기'
+                      : mode === 'unpack'
+                        ? '해체하고 열기'
+                        : mode === 'uimori'
+                          ? '가져와서 공방 열기'
+                          : '새 공방 만들기'}
+                </span>
               </button>
             </div>
           </form>
@@ -395,7 +394,7 @@ export function EmptyWelcome({
                     <span className="recent-meta">{item.kind.toUpperCase()}</span>
                     <button
                       type="button"
-                      className="icon-mini"
+                      className="icon-mini danger recent-remove"
                       aria-label={`${item.name} 목록에서 제거`}
                       onClick={() => onRemoveRecent(item.workspace_dir)}
                     >

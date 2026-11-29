@@ -10,20 +10,24 @@ interface OnboardingViewProps {
 }
 
 const FOLDER_TREE = `my-bot/
-├── uifumi.yaml              # 작품 이름, 포맷 종류, 태그, 프리셋 파라미터
-├── description.md           # 캐릭터 설명 / 메인 프롬프트
+├── uifumi.yaml              # 포맷 v2 매니페스트: 작품 이름, 포맷 종류, 태그, 프리셋 파라미터
+├── description.md           # 캐릭터/모듈 설명 (.risup은 main-prompt.md / jailbreak.md / prompts/)
 ├── first-message.md         # 첫 메시지 (.charx)
 ├── global-note.md           # 글로벌 노트
+├── creator-notes.md         # 제작자 코멘트
 ├── variables.txt            # 기본 변수 (key=value)
 ├── toggles.txt              # 커스텀 토글 정의
-├── greetings/               # 대체 인사말 (001.md, 002.md ...)
-├── lorebook/                # 폴더 = OS 하위 디렉토리, 항목 = YAML 프론트매터 + .md
+├── greetings/               # 대체 인사말 (.md) + _order.yaml
+├── lorebook/                # 폴더 = OS 하위 디렉터리, 항목 = YAML 프론트매터 .md + _order.yaml
 ├── scripts/
-│   ├── lua/                 # Lua 섹션별 .lua 파일
-│   └── regex/               # 정규식 규칙별 .yaml 파일
+│   ├── lua/                 # Lua 트리거·섹션 (.lua) + _order.yaml
+│   ├── regex/               # 정규식 규칙 (.yaml) + _order.yaml
+│   └── triggers.json        # 비-Lua 구조화 트리거 (존재 시)
 ├── styles/background.html   # 배경 HTML 및 CSS
-├── assets/                  # 원본 이름과 확장자가 유지된 이미지 에셋
-└── .uifumi/raw.json         # 미지원 확장 필드 무손실 보존 스냅샷`;
+├── assets/                  # 원본 이름과 확장자가 유지된 이미지/미디어 에셋
+└── .uifumi/
+    ├── raw.json             # 미지원 확장 필드·압축 메타데이터 무손실 보존 스냅샷
+    └── uimori-link.json     # Uimori 서재 연결 정보 및 에셋 해시 캐시 (연결 시)`;
 
 export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: OnboardingViewProps) {
   const [copied, setCopied] = useState(false);
@@ -86,7 +90,7 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
         </div>
 
         <section className="onboarding-section">
-          <h2>1. 평문 공방 작업 흐름</h2>
+          <h2>평문 공방 작업 흐름</h2>
           <div className="flow-steps">
             <div className="flow-step">
               <span className="flow-step-title">아카이브 해체</span>
@@ -103,10 +107,10 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
               </span>
             </div>
             <div className="flow-step">
-              <span className="flow-step-title">진단 후 원본 규격 제본</span>
+              <span className="flow-step-title">실시간 진단 후 원본 규격 제본</span>
               <span className="flow-step-desc">
-                F6 전체화면 진단실에서 CBS·Lua·에셋 참조를 점검한 뒤 Ctrl+E로 원본 확장 필드가
-                보존된 아카이브를 생성합니다.
+                편집기 밑줄과 우측 인스펙터(또는 F6 전체화면 진단실)로 CBS·Lua·에셋 참조를 점검한 뒤
+                Ctrl+E로 원본 확장 필드가 보존된 아카이브를 생성합니다.
               </span>
             </div>
           </div>
@@ -120,7 +124,7 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
         </section>
 
         <section className="onboarding-section">
-          <h2>2. 외부 AI 에이전트(MCP) 연결</h2>
+          <h2>외부 AI 에이전트(MCP) 연결</h2>
           <p>
             파일 읽기와 수정은 에이전트의 기본 파일 도구가 처리하고, Uifumi MCP 서버는
             해체·제본·정적 진단·시뮬레이션·에셋 최적화·Danbooru 태그 검색 6가지 도메인 작업만 가볍게
@@ -130,12 +134,7 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
           <div className="code-block-box">
             <div className="code-block-head">
               <span>Antigravity, Claude Code, Codex 설정 예시</span>
-              <button
-                type="button"
-                className="btn-ghost"
-                style={{ height: 28 }}
-                onClick={handleCopy}
-              >
+              <button type="button" className="btn-ghost btn-compact" onClick={handleCopy}>
                 {copied ? <Check size={14} /> : <Copy size={14} />}
                 <span>{copied ? '복사됨' : '실제 경로 JSON 복사'}</span>
               </button>
@@ -153,30 +152,41 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
             <tbody>
               <tr>
                 <td className="mono-cell">risu_unpack / risu_pack</td>
-                <td>아카이브와 평문 공방 폴더 간 무손실 해체 및 제본</td>
+                <td>
+                  아카이브 무손실 해체·제본(단건·배치), 새 공방 초기화, Uimori 서재
+                  조회·가져오기·동기화
+                </td>
               </tr>
               <tr>
                 <td className="mono-cell">risu_diagnose</td>
-                <td>CBS 문법, Lua AST 문법, 정규식, 누락 에셋, 미정의 변수 일괄 진단</td>
+                <td>
+                  정적 진단(CBS·Lua·정규식·에셋·변수), 무손실 왕복 검증, 구조 비교, 전역 변수명 변경
+                </td>
               </tr>
               <tr>
                 <td className="mono-cell">risu_simulate</td>
-                <td>유저 입력에 따른 로어북 활성화, CBS 치환, 정규식 변환 및 토큰 추정</td>
+                <td>
+                  .charx/.risum/.risup Lua·로어북·CBS·정규식 결과 및 추정 토큰 수 단건·다중 조건
+                  시뮬레이션
+                </td>
               </tr>
               <tr>
                 <td className="mono-cell">risu_assets</td>
-                <td>에셋 목록 조회, 일괄 WebP 용량 최적화, 출력식 마법사 분석 및 적용</td>
+                <td>
+                  에셋 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제, 이미지 출력 규칙
+                  분석·반영
+                </td>
               </tr>
               <tr>
                 <td className="mono-cell">danbooru_tag</td>
-                <td>내장 오프라인 Danbooru 태그 사전 검색 및 유효성 검증</td>
+                <td>오프라인 Danbooru 태그 사전 단건·배치 검색 및 유효성·유사 태그 검증</td>
               </tr>
             </tbody>
           </table>
         </section>
 
         <section className="onboarding-section">
-          <h2>3. 핵심 단축키</h2>
+          <h2>핵심 단축키</h2>
           <table className="plain-table">
             <thead>
               <tr>

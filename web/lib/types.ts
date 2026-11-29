@@ -69,6 +69,7 @@ export interface WebpOptimizeReport extends GeneratedWebpOptimizeReport {
 export type ThemeMode = 'light' | 'dark';
 export type SaveState = 'saved' | 'saving' | 'dirty';
 export type PreviewMode = 'closed' | 'fullscreen' | 'dock';
+export type InspectorTab = 'preview' | 'diagnostics';
 export type LuaEvent = 'start' | 'output' | 'input' | 'display' | 'manual' | 'request';
 export type RegexType =
   | 'editdisplay'
@@ -80,6 +81,7 @@ export type RegexType =
 
 export interface FocusRequest {
   file: string;
+  line?: number;
   nonce: number;
 }
 

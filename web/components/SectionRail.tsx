@@ -103,39 +103,48 @@ export function SectionRail({ doc, active, onSelect }: SectionRailProps) {
   const items = sectionsForDocument(doc);
   return (
     <>
-      <div className="mobile-section-bar">
-        <select
-          aria-label="편집 섹션 선택"
-          className="select-input"
-          value={active}
-          onChange={(e) => onSelect(e.target.value as StudioSection)}
-        >
+      <nav className="mobile-section-bar" aria-label="편집 섹션 선택">
+        <div className="mobile-section-pills">
           {items.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.label}
-              {item.count !== undefined ? ` (${item.count})` : ''}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      <nav className="section-rail" aria-label="문서 섹션">
-        {items.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className="rail-btn"
-            aria-current={active === item.id ? 'page' : undefined}
-            onClick={() => onSelect(item.id)}
-          >
-            <span className="rail-btn-left">
+            <button
+              key={item.id}
+              type="button"
+              className="mobile-section-pill"
+              aria-current={active === item.id ? 'page' : undefined}
+              onClick={() => onSelect(item.id)}
+            >
               {item.icon}
               <span>{item.label}</span>
-            </span>
-            {item.count !== undefined && <span className="rail-count">{item.count}</span>}
-          </button>
-        ))}
+              {item.count !== undefined && <span className="rail-count">{item.count}</span>}
+            </button>
+          ))}
+        </div>
       </nav>
+
+      <aside className="section-rail" aria-label="문서 섹션">
+        <nav className="section-rail-nav">
+          {items.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className="rail-btn"
+              aria-current={active === item.id ? 'page' : undefined}
+              onClick={() => onSelect(item.id)}
+            >
+              <span className="rail-btn-left">
+                {item.icon}
+                <span>{item.label}</span>
+              </span>
+              {item.count !== undefined && <span className="rail-count">{item.count}</span>}
+            </button>
+          ))}
+        </nav>
+
+        <div className="rail-footer">
+          <span>항목 빠르게 찾기</span>
+          <kbd className="kbd-hint">Ctrl K</kbd>
+        </div>
+      </aside>
     </>
   );
 }

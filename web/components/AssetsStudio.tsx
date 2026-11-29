@@ -1,4 +1,4 @@
-import { Copy, PenSquare, Plus, Sparkles, Trash2, Upload, Wand2 } from 'lucide-react';
+import { Copy, PenSquare, Plus, Search, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import {
   analyzeAssetWizard,
@@ -238,8 +238,41 @@ export function AssetsStudio({
       />
 
       <div className="detail-header">
-        <div className="header-left" style={{ flexWrap: 'wrap' }}>
-          <h2>에셋 ({filtered.length})</h2>
+        <div className="detail-header-title">
+          <h2>에셋</h2>
+          <span className="save-state-text">{filtered.length}개</span>
+        </div>
+
+        <div className="header-right" style={{ flexWrap: 'wrap' }}>
+          <div className="search-input-wrap" style={{ width: 200 }}>
+            <Search size={14} className="search-input-icon" aria-hidden="true" />
+            <input
+              aria-label="에셋 검색"
+              className="text-input"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="파일명 검색"
+            />
+            {query && (
+              <button
+                type="button"
+                className="icon-mini search-input-clear"
+                aria-label="검색어 지우기"
+                onClick={() => setQuery('')}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+          <button type="button" className="btn-primary" disabled={busy} onClick={handleAddFiles}>
+            <Plus size={15} />
+            <span>에셋 추가</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="detail-subbar">
+        <div className="header-cluster" style={{ gap: 14, flexWrap: 'wrap' }}>
           <div className="segmented" role="tablist" aria-label="에셋 보기 방식">
             <button
               type="button"
@@ -260,49 +293,45 @@ export function AssetsStudio({
               목록
             </button>
           </div>
-          <label className="prop-check" style={{ paddingTop: 0 }}>
+          <label className="prop-check">
             <input
               type="checkbox"
               checked={convertWebpOnImport}
               onChange={(e) => onChangeConvertWebp(e.target.checked)}
             />
-            <span>입고 시 WebP 변환</span>
+            <span>입고 시 WebP 자동 변환</span>
           </label>
         </div>
 
-        <div className="header-right" style={{ flexWrap: 'wrap' }}>
-          <input
-            aria-label="에셋 검색"
-            className="text-input"
-            style={{ width: 160 }}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="파일명 검색"
-          />
-          <button type="button" className="btn-primary" disabled={busy} onClick={handleAddFiles}>
-            <Plus size={15} />
-            <span>에셋 추가</span>
-          </button>
-          <button type="button" className="btn-ghost" disabled={busy} onClick={handleOpenWizard}>
-            <Wand2 size={15} />
+        <div className="header-cluster" style={{ flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn-ghost btn-compact"
+            disabled={busy}
+            onClick={handleOpenWizard}
+          >
+            <Wand2 size={14} />
             <span>출력식 마법사</span>
           </button>
-          <button type="button" className="btn-subtle" disabled={busy} onClick={handleOptimize}>
-            <Sparkles size={15} />
-            <span>WebP 최적화</span>
+          <button
+            type="button"
+            className="btn-subtle btn-compact"
+            disabled={busy}
+            onClick={handleOptimize}
+          >
+            <Sparkles size={14} />
+            <span>WebP 일괄 최적화</span>
           </button>
         </div>
       </div>
 
       {filtered.length === 0 ? (
         <div className="asset-empty-drop">
-          <Upload size={24} style={{ color: 'var(--ink-muted)' }} />
-          <p style={{ margin: '8px 0 4px', fontWeight: 600 }}>
-            이미지 파일을 이곳에 끌어다 놓거나 [에셋 추가]를 눌러 입고하세요
-          </p>
-          <span style={{ color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
-            PNG · JPG · WebP · GIF · 오디오/비디오 파일이 assets/other/에 바로 정리됩니다.
-          </span>
+          <div className="asset-empty-icon" aria-hidden="true">
+            <Upload size={22} />
+          </div>
+          <p>이미지 파일을 이곳에 끌어다 놓거나 에셋 추가를 눌러 입고하세요</p>
+          <span>PNG · JPG · WebP · GIF · 오디오/비디오 파일이 assets/other/에 정리됩니다.</span>
         </div>
       ) : viewMode === 'grid' ? (
         <div className="asset-grid">
@@ -341,7 +370,7 @@ export function AssetsStudio({
                     </button>
                     <button
                       type="button"
-                      className="icon-mini"
+                      className="icon-mini danger"
                       title="에셋 삭제"
                       aria-label={`${a.name} 삭제`}
                       onClick={() => void handleDelete(a)}
@@ -387,7 +416,7 @@ export function AssetsStudio({
                   </button>
                   <button
                     type="button"
-                    className="icon-mini"
+                    className="icon-mini danger"
                     title="삭제"
                     aria-label={`${a.name} 삭제`}
                     onClick={() => void handleDelete(a)}

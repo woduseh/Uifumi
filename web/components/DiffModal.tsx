@@ -188,7 +188,7 @@ export function DiffModal({ defaultLeftPath, onClose }: DiffModalProps) {
               <div className="diff-code-pane">
                 {activeFile?.kind === 'asset' ? (
                   <div className="empty-state">
-                    바이너리 에셋 파일 ({activeFile.path}) —{' '}
+                    바이너리 에셋 파일 ({activeFile.path}) ·{' '}
                     {activeFile.status === 'added'
                       ? '새로 추가됨'
                       : activeFile.status === 'removed'

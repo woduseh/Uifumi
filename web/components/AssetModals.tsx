@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { searchDanbooru } from '../lib/api';
 import type { AssetEntry, AssetWizardAnalysis, DanbooruTagHit } from '../lib/types';
 import { Modal } from './Modal';
+import { Select } from './Select';
 
 interface AssetRenameModalProps {
   asset: AssetEntry;
@@ -135,15 +136,15 @@ export function AssetWizardModal({
           </p>
           <div className="field-row">
             <label htmlFor="wiz-target">삽입 대상</label>
-            <select
+            <Select
               id="wiz-target"
-              className="select-input"
               value={target}
-              onChange={(e) => onChangeTarget(e.target.value as 'global_note' | 'lorebook')}
-            >
-              <option value="global_note">글로벌 노트 (global-note.md)</option>
-              <option value="lorebook">전용 상시 로어북 (에셋 출력 규칙)</option>
-            </select>
+              options={[
+                { value: 'global_note', label: '글로벌 노트 (global-note.md)' },
+                { value: 'lorebook', label: '전용 상시 로어북 (에셋 출력 규칙)' },
+              ]}
+              onChange={(val) => onChangeTarget(val as 'global_note' | 'lorebook')}
+            />
           </div>
           <div className="field-row">
             <label>생성될 출력 규칙 블록</label>

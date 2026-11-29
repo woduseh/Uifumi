@@ -1,5 +1,14 @@
 import { X } from 'lucide-react';
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  Suspense,
+  lazy,
+  startTransition,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { CommandPalette, type PaletteEntry } from './components/CommandPalette';
 import { EmptyWelcome } from './components/EmptyWelcome';
 import { PackModal } from './components/PackModal';
@@ -14,13 +23,16 @@ import {
   getAppInfo,
   importAssetFiles,
   inspectDroppedPath,
+  isTauriRuntime,
   openInOs,
   subscribeDeepLink,
   subscribeDragDrop,
 } from './lib/api';
+import { filterFindingsForFile } from './lib/cm-diagnostics';
 import type {
   ArtifactKind,
   FocusRequest,
+  InspectorTab,
   PreviewMode,
   StudioSection,
   ThemeMode,
@@ -48,8 +60,8 @@ const AssetsStudio = lazy(() =>
 const RisupStudio = lazy(() =>
   import('./components/RisupStudio').then((m) => ({ default: m.RisupStudio })),
 );
-const PreviewDock = lazy(() =>
-  import('./components/PreviewDock').then((m) => ({ default: m.PreviewDock })),
+const InspectorDock = lazy(() =>
+  import('./components/InspectorDock').then((m) => ({ default: m.InspectorDock })),
 );
 const DiagnosticsWorkspace = lazy(() =>
   import('./components/DiagnosticsWorkspace').then((m) => ({ default: m.DiagnosticsWorkspace })),
@@ -80,6 +92,7 @@ export function App() {
   const [section, setSection] = useState<StudioSection>('overview');
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [previewMode, setPreviewMode] = useState<PreviewMode>('closed');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('preview');
   const [activeGreetingIdx, setActiveGreetingIdx] = useState<number>(-1);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -374,30 +387,32 @@ export function App() {
     if (ok) setPackModalOpen(false);
   };
 
-  const emitFocusFile = useCallback((file: string) => {
+  const emitFocusFile = useCallback((file: string, line?: number) => {
     focusNonceRef.current += 1;
-    setFocusRequest({ file, nonce: focusNonceRef.current });
+    setFocusRequest({ file, line, nonce: focusNonceRef.current });
   }, []);
 
   const handleJumpFile = useCallback(
-    (file: string) => {
-      setDiagnosticsOpen(false);
-      setOnboardingOpen(false);
-      setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
-      emitFocusFile(file);
-      if (file.startsWith('lorebook/')) setSection('lorebook');
-      else if (file === 'first-message.md') {
-        setActiveGreetingIdx(-1);
-        setSection('greetings');
-      } else if (file.startsWith('greetings/')) {
-        const idx = docRef.current?.greetings.findIndex((g) => g.file_path === file) ?? -1;
-        setActiveGreetingIdx(idx);
-        setSection('greetings');
-      } else if (file.startsWith('scripts/')) setSection('scripts');
-      else if (file.startsWith('styles/')) setSection('styles');
-      else if (file.startsWith('prompts/')) setSection('prompts');
-      else if (file === 'toggles.txt') setSection('toggles');
-      else setSection('overview');
+    (file: string, line?: number) => {
+      startTransition(() => {
+        setDiagnosticsOpen(false);
+        setOnboardingOpen(false);
+        setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
+        emitFocusFile(file, line);
+        if (file.startsWith('lorebook/')) setSection('lorebook');
+        else if (file === 'first-message.md') {
+          setActiveGreetingIdx(-1);
+          setSection('greetings');
+        } else if (file.startsWith('greetings/')) {
+          const idx = docRef.current?.greetings.findIndex((g) => g.file_path === file) ?? -1;
+          setActiveGreetingIdx(idx);
+          setSection('greetings');
+        } else if (file.startsWith('scripts/')) setSection('scripts');
+        else if (file.startsWith('styles/')) setSection('styles');
+        else if (file.startsWith('prompts/')) setSection('prompts');
+        else if (file === 'toggles.txt') setSection('toggles');
+        else setSection('overview');
+      });
     },
     [docRef, emitFocusFile],
   );
@@ -427,14 +442,22 @@ export function App() {
     setOnboardingOpen(false);
   };
 
+  const tauriFrameless = isTauriRuntime();
+  const previewButtonActive =
+    previewMode === 'fullscreen' || (previewMode === 'dock' && inspectorTab === 'preview');
+  const diagnosticsButtonActive =
+    diagnosticsOpen || (previewMode === 'dock' && inspectorTab === 'diagnostics');
+
   return (
-    <div className={`uifumi-shell${dragging ? ' dragging' : ''}`}>
+    <div
+      className={`uifumi-shell${dragging ? ' dragging' : ''}${tauriFrameless ? ' tauri-frameless' : ''}`}
+    >
       <StudioHeader
         doc={doc}
         saveState={saveState}
         theme={theme}
-        previewOpen={previewMode !== 'closed'}
-        diagnosticsOpen={diagnosticsOpen}
+        previewOpen={previewButtonActive}
+        diagnosticsOpen={diagnosticsButtonActive}
         onboardingOpen={onboardingOpen}
         pushingUimori={uimori.pushingUimori}
         uimoriLink={uimori.uimoriLink}
@@ -443,19 +466,38 @@ export function App() {
         onGoHome={() => void closeWorkspace()}
         onRename={(name) => mutateDoc((p) => ({ ...p, manifest: { ...p.manifest, name } }))}
         onTogglePreview={() => {
-          setDiagnosticsOpen(false);
-          setOnboardingOpen(false);
-          setPreviewMode((m) => (m === 'closed' ? 'fullscreen' : 'closed'));
+          startTransition(() => {
+            setOnboardingOpen(false);
+            setDiagnosticsOpen(false);
+            if (previewMode === 'fullscreen') {
+              setPreviewMode('closed');
+            } else if (previewMode === 'dock' && inspectorTab === 'preview') {
+              setPreviewMode('closed');
+            } else {
+              setInspectorTab('preview');
+              setPreviewMode('dock');
+            }
+          });
         }}
         onToggleDiagnostics={() => {
-          setOnboardingOpen(false);
-          setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
-          setDiagnosticsOpen((v) => !v);
+          startTransition(() => {
+            setOnboardingOpen(false);
+            if (diagnosticsOpen) {
+              setDiagnosticsOpen(false);
+            } else if (previewMode === 'dock' && inspectorTab === 'diagnostics') {
+              setPreviewMode('closed');
+            } else {
+              setInspectorTab('diagnostics');
+              setPreviewMode('dock');
+            }
+          });
         }}
         onToggleOnboarding={() => {
-          setDiagnosticsOpen(false);
-          setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
-          setOnboardingOpen((v) => !v);
+          startTransition(() => {
+            setDiagnosticsOpen(false);
+            setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
+            setOnboardingOpen((v) => !v);
+          });
         }}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenDiff={() => setDiffModalOpen(true)}
@@ -476,8 +518,7 @@ export function App() {
           <span>{errorAlert}</span>
           <button
             type="button"
-            className="btn-ghost"
-            style={{ height: 26 }}
+            className="btn-ghost btn-compact"
             onClick={() => setErrorAlert(null)}
           >
             닫기
@@ -524,6 +565,13 @@ export function App() {
             doc={doc}
             diagnosis={diagnosis}
             onClose={() => setDiagnosticsOpen(false)}
+            onSwitchToDock={() => {
+              startTransition(() => {
+                setDiagnosticsOpen(false);
+                setInspectorTab('diagnostics');
+                setPreviewMode('dock');
+              });
+            }}
             onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
             onSyncDocument={syncBackendDocument}
             onNotify={showNotice}
@@ -541,18 +589,29 @@ export function App() {
               setSection('greetings');
               setPreviewMode('closed');
             }}
-            onSwitchToDock={() => setPreviewMode('dock')}
+            onSwitchToDock={() => {
+              startTransition(() => {
+                setInspectorTab('preview');
+                setPreviewMode('dock');
+              });
+            }}
             onClose={() => setPreviewMode('closed')}
           />
         ) : (
           <div className="studio-body">
-            <SectionRail doc={doc} active={section} onSelect={setSection} />
+            <SectionRail
+              doc={doc}
+              active={section}
+              onSelect={(next) => startTransition(() => setSection(next))}
+            />
 
             <main className="studio-canvas">
               <Suspense fallback={<div className="empty-state">편집 화면을 불러오는 중...</div>}>
                 {section === 'overview' && (
                   <OverviewEditor
                     doc={doc}
+                    focusRequest={focusRequest}
+                    findings={diagnosis?.findings}
                     onChange={mutateDoc}
                     varReferences={diagnosis?.var_references}
                     onJumpFile={handleJumpFile}
@@ -562,6 +621,8 @@ export function App() {
                   <GreetingsStudio
                     doc={doc}
                     selectedIdx={activeGreetingIdx}
+                    focusRequest={focusRequest}
+                    findings={diagnosis?.findings}
                     onSelectIdx={setActiveGreetingIdx}
                     onOpenFullscreenPreview={(idx) => {
                       setActiveGreetingIdx(idx);
@@ -577,6 +638,7 @@ export function App() {
                   <LorebookStudio
                     doc={doc}
                     focusRequest={focusRequest}
+                    findings={diagnosis?.findings}
                     onChange={mutateDoc}
                     varReferences={diagnosis?.var_references}
                     onJumpFile={handleJumpFile}
@@ -586,6 +648,7 @@ export function App() {
                   <ScriptsStudio
                     doc={doc}
                     focusRequest={focusRequest}
+                    findings={diagnosis?.findings}
                     onChange={mutateDoc}
                     varReferences={diagnosis?.var_references}
                     onJumpFile={handleJumpFile}
@@ -594,7 +657,10 @@ export function App() {
                 {section === 'styles' && (
                   <div className="detail-pane">
                     <div className="detail-header">
-                      <h2>배경 HTML 및 CSS (styles/background.html)</h2>
+                      <div className="detail-header-title">
+                        <h2>배경 HTML 및 CSS</h2>
+                        <span className="field-filename">styles/background.html</span>
+                      </div>
                     </div>
                     <CodeEditor
                       docKey={`${doc.workspace_dir}:styles`}
@@ -602,6 +668,15 @@ export function App() {
                       onChange={(val) => mutateDoc((p) => ({ ...p, background_html: val }))}
                       language="html"
                       varReferences={diagnosis?.var_references}
+                      diagnostics={filterFindingsForFile(
+                        diagnosis?.findings,
+                        'styles/background.html',
+                      )}
+                      focusLine={
+                        focusRequest?.file === 'styles/background.html' && focusRequest.line
+                          ? { line: focusRequest.line, nonce: focusRequest.nonce }
+                          : null
+                      }
                       onJumpFile={handleJumpFile}
                     />
                   </div>
@@ -620,6 +695,7 @@ export function App() {
                     doc={doc}
                     mode={section}
                     focusRequest={focusRequest}
+                    findings={diagnosis?.findings}
                     onChange={mutateDoc}
                     varReferences={diagnosis?.var_references}
                     onJumpFile={handleJumpFile}
@@ -630,12 +706,28 @@ export function App() {
 
             {previewMode === 'dock' && (
               <Suspense fallback={null}>
-                <PreviewDock
+                <InspectorDock
                   doc={doc}
+                  diagnosis={diagnosis}
                   theme={theme}
+                  activeTab={inspectorTab}
                   greetingIndex={activeGreetingIdx}
+                  onChangeTab={setInspectorTab}
                   onChangeGreetingIndex={setActiveGreetingIdx}
-                  onExpandFullscreen={() => setPreviewMode('fullscreen')}
+                  onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
+                  onJumpFile={handleJumpFile}
+                  onExpandPreview={() => {
+                    startTransition(() => {
+                      setDiagnosticsOpen(false);
+                      setPreviewMode('fullscreen');
+                    });
+                  }}
+                  onExpandDiagnostics={() => {
+                    startTransition(() => {
+                      setPreviewMode('closed');
+                      setDiagnosticsOpen(true);
+                    });
+                  }}
                   onClose={() => setPreviewMode('closed')}
                 />
               </Suspense>

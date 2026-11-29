@@ -222,7 +222,7 @@ pub fn analyze_asset_wizard(workspace_dir: &Path) -> Result<AssetWizardAnalysis>
         }
     }
 
-    let labels = ["이름", "복장", "감정"];
+    let labels = ["character", "outfit", "emotion"];
     let dimensions: Vec<AssetDimension> = dim_sets
         .into_iter()
         .enumerate()
@@ -231,7 +231,7 @@ pub fn analyze_asset_wizard(workspace_dir: &Path) -> Result<AssetWizardAnalysis>
             suggested_label: labels
                 .get(i)
                 .map(|s| (*s).to_string())
-                .unwrap_or_else(|| format!("차원 {}", i + 1)),
+                .unwrap_or_else(|| format!("dim_{}", i + 1)),
             values: set.into_iter().collect(),
         })
         .collect();
@@ -767,6 +767,17 @@ mod tests {
         assert_eq!(analysis.delimiter, "_");
         assert_eq!(analysis.segment_count, 3);
         assert_eq!(analysis.matched_files.len(), 2);
+        assert_eq!(
+            analysis
+                .dimensions
+                .iter()
+                .map(|d| d.suggested_label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["character", "outfit", "emotion"]
+        );
+        assert!(analysis
+            .generated_block
+            .contains("<img src=\"{character}_{outfit}_{emotion}\">"));
 
         let reversed = format!("prefix {ASSET_OUTPUT_END} middle {ASSET_OUTPUT_START} tail");
         let updated = upsert_wizard_block(&reversed, &analysis.generated_block);

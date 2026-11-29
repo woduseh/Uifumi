@@ -13,6 +13,7 @@ import { usePreviewSimulation } from '../hooks/usePreviewSimulation';
 import { parseDefaultVars, parseToggleLines } from '../lib/toggle-model';
 import type { DiagnosisReport, ThemeMode, WorkspaceDocument } from '../lib/types';
 import { PreviewFrame } from './PreviewFrame';
+import { Select } from './Select';
 
 interface PreviewWorkspaceProps {
   doc: WorkspaceDocument;
@@ -95,19 +96,19 @@ export function PreviewWorkspace({
             <span>편집으로</span>
           </button>
           <span className="header-divider" aria-hidden="true" />
-          <select
-            aria-label="미리볼 인사말"
-            className="select-input preview-greeting-select"
-            value={safeIndex}
-            onChange={(e) => onChangeGreetingIndex(Number(e.target.value))}
-          >
-            <option value={-1}>첫 메시지 (기본)</option>
-            {doc.greetings.map((g, idx) => (
-              <option key={g.id || g.file_path || `greet-${idx}`} value={idx}>
-                대체 인사말 {idx + 1}
-              </option>
-            ))}
-          </select>
+          <Select
+            ariaLabel="미리볼 인사말"
+            className="preview-greeting-select"
+            value={String(safeIndex)}
+            options={[
+              { value: '-1', label: '첫 메시지 (기본)' },
+              ...doc.greetings.map((_, idx) => ({
+                value: String(idx),
+                label: `대체 인사말 ${idx + 1}`,
+              })),
+            ]}
+            onChange={(val) => onChangeGreetingIndex(Number(val))}
+          />
           {doc.kind === 'charx' && (
             <button type="button" className="btn-subtle" onClick={() => onEditGreeting(safeIndex)}>
               <PenSquare size={14} />
@@ -135,8 +136,8 @@ export function PreviewWorkspace({
               aria-selected={viewport === 'desktop'}
               onClick={() => setViewport('desktop')}
             >
-              <Monitor size={13} style={{ marginRight: 5, verticalAlign: '-2px' }} />
-              데스크톱 전체폭
+              <Monitor size={14} />
+              <span>데스크톱</span>
             </button>
             <button
               type="button"
@@ -145,8 +146,8 @@ export function PreviewWorkspace({
               aria-selected={viewport === 'mobile'}
               onClick={() => setViewport('mobile')}
             >
-              <Smartphone size={13} style={{ marginRight: 5, verticalAlign: '-2px' }} />
-              모바일 390px
+              <Smartphone size={14} />
+              <span>모바일 390px</span>
             </button>
           </div>
           <button
@@ -156,7 +157,7 @@ export function PreviewWorkspace({
             title="편집 화면 우측 독으로 전환"
           >
             <PanelRight size={14} />
-            <span>우측 독으로 보기</span>
+            <span>우측 독</span>
           </button>
         </div>
       </div>
@@ -239,21 +240,16 @@ export function PreviewWorkspace({
               <div key={`tog-${item.key}`} className="preview-lab-field">
                 <label htmlFor={`lab-tog-${item.key}`}>{item.label || item.key}</label>
                 {item.type === 'select' ? (
-                  <select
+                  <Select
                     id={`lab-tog-${item.key}`}
-                    className="select-input"
                     style={{ height: 30 }}
                     value={mergedToggles[item.key] ?? '0'}
-                    onChange={(e) =>
-                      setToggleOverrides((prev) => ({ ...prev, [item.key]: e.target.value }))
-                    }
-                  >
-                    {item.options.map((opt, idx) => (
-                      <option key={`${item.key}-${idx}`} value={String(idx)}>
-                        {idx}: {opt}
-                      </option>
-                    ))}
-                  </select>
+                    options={item.options.map((opt, idx) => ({
+                      value: String(idx),
+                      label: `${idx}: ${opt}`,
+                    }))}
+                    onChange={(val) => setToggleOverrides((prev) => ({ ...prev, [item.key]: val }))}
+                  />
                 ) : item.type === 'toggle' ? (
                   <label className="prop-check" style={{ paddingTop: 0, height: 30 }}>
                     <input

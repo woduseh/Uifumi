@@ -1,9 +1,20 @@
-import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, GripVertical, Plus, Search, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useResizablePane } from '../hooks/useResizablePane';
+import { filterFindingsForFile } from '../lib/cm-diagnostics';
+import { remapSelectedIndex, reorderList } from '../lib/reorder';
 import { type ToggleItem, parseToggleLines, serializeToggleLines } from '../lib/toggle-model';
-import type { FocusRequest, PromptBlockItem, VarLocation, WorkspaceDocument } from '../lib/types';
+import type {
+  DiagnosticFinding,
+  FocusRequest,
+  PromptBlockItem,
+  VarLocation,
+  WorkspaceDocument,
+} from '../lib/types';
 import { CodeEditor } from './CodeEditor';
 import { DraftListInput } from './DraftListInput';
+import { ResizeHandle } from './ResizeHandle';
+import { Select } from './Select';
 
 const PROMPT_TYPE_LABELS: Record<string, string> = {
   plain: '일반 프롬프트',
@@ -24,15 +35,17 @@ interface RisupStudioProps {
   doc: WorkspaceDocument;
   mode: 'prompts' | 'toggles';
   focusRequest?: FocusRequest | null;
+  findings?: DiagnosticFinding[];
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
-  onJumpFile: (file: string) => void;
+  onJumpFile: (file: string, line?: number) => void;
 }
 
 export function RisupStudio({
   doc,
   mode,
   focusRequest,
+  findings,
   onChange,
   varReferences,
   onJumpFile,
@@ -40,7 +53,19 @@ export function RisupStudio({
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [toggleMode, setToggleMode] = useState<'visual' | 'raw'>('visual');
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ index: number; pos: 'before' | 'after' } | null>(
+    null,
+  );
   const lastFocusNonceRef = useRef<number | null>(null);
+
+  const masterPane = useResizablePane({
+    storageKey: 'uifumi.pane.master.v1',
+    defaultWidth: 296,
+    minWidth: 220,
+    maxWidth: 440,
+    direction: 'right',
+  });
 
   useEffect(() => {
     if (!focusRequest || focusRequest.nonce === lastFocusNonceRef.current) return;
@@ -272,6 +297,16 @@ export function RisupStudio({
   }
 
   const active = doc.prompts[selectedIdx] ?? null;
+  const activePromptFile = active ? active.file_path || `prompts/${active.id}` : '';
+  const activePromptDiags = useMemo(
+    () => filterFindingsForFile(findings, activePromptFile),
+    [findings, activePromptFile],
+  );
+  const activePromptFocusLine =
+    focusRequest && activePromptFile && focusRequest.file === activePromptFile && focusRequest.line
+      ? { line: focusRequest.line, nonce: focusRequest.nonce }
+      : null;
+
   const updateActive = (patch: Partial<PromptBlockItem>) => {
     onChange((prev) => ({
       ...prev,
@@ -309,6 +344,19 @@ export function RisupStudio({
     setSelectedIdx((cur) => (cur === idx ? target : cur === target ? idx : cur));
   };
 
+  const dropPrompt = (targetIndex: number, pos: 'before' | 'after') => {
+    if (dragIdx === null || dragIdx === targetIndex) {
+      setDragIdx(null);
+      setDropTarget(null);
+      return;
+    }
+    const { next, insertedIndex } = reorderList(doc.prompts, dragIdx, targetIndex, pos);
+    onChange((prev) => ({ ...prev, prompts: next }));
+    setSelectedIdx((cur) => remapSelectedIndex(cur, dragIdx, insertedIndex));
+    setDragIdx(null);
+    setDropTarget(null);
+  };
+
   const removePrompt = (idx: number) => {
     const nextLen = doc.prompts.length - 1;
     onChange((prev) => ({
@@ -325,67 +373,122 @@ export function RisupStudio({
 
   return (
     <div className="master-detail">
-      <div className="master-list">
+      <div className="master-list" style={{ width: masterPane.width }}>
         <div className="master-toolbar">
-          <input
-            aria-label="프롬프트 블록 검색"
-            className="text-input"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="블록 이름, 타입, 본문 검색"
-          />
-          <button type="button" className="btn-subtle" onClick={addPrompt}>
+          <div className="search-input-wrap">
+            <Search size={14} className="search-input-icon" aria-hidden="true" />
+            <input
+              aria-label="프롬프트 블록 검색"
+              className="text-input"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="블록 이름, 타입, 본문 검색"
+            />
+            {query && (
+              <button
+                type="button"
+                className="icon-mini search-input-clear"
+                aria-label="검색어 지우기"
+                onClick={() => setQuery('')}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn-subtle"
+            style={{ width: '100%' }}
+            onClick={addPrompt}
+          >
             <Plus size={15} />
             <span>프롬프트 블록 추가</span>
           </button>
         </div>
 
         <div className="master-items">
-          {visiblePrompts.map(({ item, index }) => (
-            <div
-              key={item.id || item.file_path || `prompt-${index}`}
-              className={`list-item${selectedIdx === index ? ' selected' : ''}`}
-              onClick={() => setSelectedIdx(index)}
-            >
-              <div className="list-item-main">
-                <span className="list-item-title">
-                  {item.name || PROMPT_TYPE_LABELS[item.type] || item.type}
-                </span>
-                <span className="list-item-sub">
-                  {PROMPT_TYPE_LABELS[item.type] ?? item.type}
-                  {item.role ? ` / ${item.role}` : ''}
-                </span>
+          {visiblePrompts.map(({ item, index }) => {
+            const dropClass =
+              dropTarget?.index === index
+                ? dropTarget.pos === 'before'
+                  ? ' drop-before'
+                  : ' drop-after'
+                : '';
+            return (
+              <div
+                key={item.id || item.file_path || `prompt-${index}`}
+                draggable
+                className={`list-item${selectedIdx === index ? ' selected' : ''}${dragIdx === index ? ' dragging' : ''}${dropClass}`}
+                onClick={() => setSelectedIdx(index)}
+                onDragStart={(e) => {
+                  setDragIdx(index);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', String(index));
+                }}
+                onDragOver={(e) => {
+                  if (dragIdx === null || dragIdx === index) return;
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                  setDropTarget({ index, pos });
+                }}
+                onDragLeave={() => {
+                  if (dropTarget?.index === index) setDropTarget(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dropTarget) dropPrompt(dropTarget.index, dropTarget.pos);
+                }}
+                onDragEnd={() => {
+                  setDragIdx(null);
+                  setDropTarget(null);
+                }}
+              >
+                <GripVertical size={13} className="drag-grip" aria-hidden="true" />
+                <div className="list-item-main">
+                  <span className="list-item-title">
+                    {item.name || PROMPT_TYPE_LABELS[item.type] || item.type}
+                  </span>
+                  <span className="list-item-sub">
+                    {PROMPT_TYPE_LABELS[item.type] ?? item.type}
+                    {item.role ? ` · ${item.role}` : ''}
+                  </span>
+                </div>
+                <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="icon-mini"
+                    aria-label="위로 이동"
+                    disabled={index === 0}
+                    onClick={() => movePrompt(index, -1)}
+                  >
+                    <ArrowUp size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-mini"
+                    aria-label="아래로 이동"
+                    disabled={index === doc.prompts.length - 1}
+                    onClick={() => movePrompt(index, 1)}
+                  >
+                    <ArrowDown size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-mini danger"
+                    aria-label="삭제"
+                    onClick={() => removePrompt(index)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               </div>
-              <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
-                <button
-                  type="button"
-                  className="icon-mini"
-                  aria-label="위로 이동"
-                  onClick={() => movePrompt(index, -1)}
-                >
-                  <ArrowUp size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-mini"
-                  aria-label="아래로 이동"
-                  onClick={() => movePrompt(index, 1)}
-                >
-                  <ArrowDown size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-mini"
-                  aria-label="삭제"
-                  onClick={() => removePrompt(index)}
-                >
-                  <Trash2 size={14} />
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
+
+      <ResizeHandle label="프롬프트 목록 폭 조절" {...masterPane.handleProps} />
 
       <div className="detail-pane">
         {!active ? (
@@ -393,60 +496,61 @@ export function RisupStudio({
         ) : (
           <>
             <div className="detail-header">
-              <h2>{active.name || PROMPT_TYPE_LABELS[active.type] || active.type}</h2>
-              {active.file_path && <span className="doc-kind-text">{active.file_path}</span>}
+              <div className="detail-header-title">
+                <h2>{active.name || PROMPT_TYPE_LABELS[active.type] || active.type}</h2>
+                {active.file_path && <span className="field-filename">{active.file_path}</span>}
+              </div>
             </div>
 
             <div className="props-panel">
-              <div className="field-row">
-                <label htmlFor="pr-name">블록 이름</label>
-                <input
-                  id="pr-name"
-                  className="text-input"
-                  value={active.name ?? ''}
-                  onChange={(e) => updateActive({ name: e.target.value })}
-                />
-              </div>
-              <div className="field-row">
-                <label htmlFor="pr-type">블록 타입</label>
-                <select
-                  id="pr-type"
-                  className="select-input"
-                  value={active.type}
-                  onChange={(e) => updateActive({ type: e.target.value })}
-                >
-                  {Object.entries(PROMPT_TYPE_LABELS).map(([k, label]) => (
-                    <option key={k} value={k}>
-                      {label} ({k})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field-row">
-                <label htmlFor="pr-role">역할 (Role)</label>
-                <select
-                  id="pr-role"
-                  className="select-input"
-                  value={active.role ?? 'system'}
-                  onChange={(e) => updateActive({ role: e.target.value })}
-                >
-                  <option value="system">system</option>
-                  <option value="user">user</option>
-                  <option value="bot">bot</option>
-                </select>
-              </div>
-              <div className="field-row">
-                <label htmlFor="pr-type2">세부 분류 (type2)</label>
-                <select
-                  id="pr-type2"
-                  className="select-input"
-                  value={active.type2 ?? 'normal'}
-                  onChange={(e) => updateActive({ type2: e.target.value })}
-                >
-                  <option value="normal">normal</option>
-                  <option value="main">main</option>
-                  <option value="globalNote">globalNote</option>
-                </select>
+              <div className="props-grid">
+                <div className="field-row">
+                  <label htmlFor="pr-name">블록 이름</label>
+                  <input
+                    id="pr-name"
+                    className="text-input"
+                    value={active.name ?? ''}
+                    onChange={(e) => updateActive({ name: e.target.value })}
+                  />
+                </div>
+                <div className="field-row">
+                  <label htmlFor="pr-type">블록 타입</label>
+                  <Select
+                    id="pr-type"
+                    value={active.type}
+                    options={Object.entries(PROMPT_TYPE_LABELS).map(([k, label]) => ({
+                      value: k,
+                      label: `${label} (${k})`,
+                    }))}
+                    onChange={(val) => updateActive({ type: val })}
+                  />
+                </div>
+                <div className="field-row">
+                  <label htmlFor="pr-role">역할 (Role)</label>
+                  <Select
+                    id="pr-role"
+                    value={active.role ?? 'system'}
+                    options={[
+                      { value: 'system', label: 'system' },
+                      { value: 'user', label: 'user' },
+                      { value: 'bot', label: 'bot' },
+                    ]}
+                    onChange={(val) => updateActive({ role: val })}
+                  />
+                </div>
+                <div className="field-row">
+                  <label htmlFor="pr-type2">세부 분류 (type2)</label>
+                  <Select
+                    id="pr-type2"
+                    value={active.type2 ?? 'normal'}
+                    options={[
+                      { value: 'normal', label: 'normal' },
+                      { value: 'main', label: 'main' },
+                      { value: 'globalNote', label: 'globalNote' },
+                    ]}
+                    onChange={(val) => updateActive({ type2: val })}
+                  />
+                </div>
               </div>
             </div>
 
@@ -485,6 +589,8 @@ export function RisupStudio({
               onChange={(val) => updateActive({ text: val })}
               prose
               varReferences={varReferences}
+              diagnostics={activePromptDiags}
+              focusLine={activePromptFocusLine}
               onJumpFile={onJumpFile}
             />
           </>

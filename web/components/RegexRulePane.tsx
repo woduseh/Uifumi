@@ -1,19 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { simulateSingleRegex } from '../lib/api';
-import type { RegexItem, VarLocation, WorkspaceDocument } from '../lib/types';
+import type { DiagnosticFinding, RegexItem, VarLocation, WorkspaceDocument } from '../lib/types';
 import { CodeEditor } from './CodeEditor';
+import { Select } from './Select';
 
 interface RegexRulePaneProps {
   doc: WorkspaceDocument;
   activeRegex: RegexItem;
+  diagnostics?: DiagnosticFinding[];
+  focusLine?: { line: number; nonce: number } | null;
   onUpdate: (patch: Partial<RegexItem>) => void;
   varReferences?: Record<string, VarLocation[]>;
-  onJumpFile: (file: string) => void;
+  onJumpFile: (file: string, line?: number) => void;
 }
 
 export function RegexRulePane({
   doc,
   activeRegex,
+  diagnostics,
+  focusLine,
   onUpdate,
   varReferences,
   onJumpFile,
@@ -67,49 +72,53 @@ export function RegexRulePane({
   return (
     <>
       <div className="props-panel">
-        <div className="field-row">
-          <label htmlFor="rx-comment">규칙 이름</label>
-          <input
-            id="rx-comment"
-            className="text-input"
-            value={activeRegex.comment}
-            onChange={(e) => onUpdate({ comment: e.target.value })}
-          />
+        <div className="props-grid">
+          <div className="field-row">
+            <label htmlFor="rx-comment">규칙 이름</label>
+            <input
+              id="rx-comment"
+              className="text-input"
+              value={activeRegex.comment}
+              onChange={(e) => onUpdate({ comment: e.target.value })}
+            />
+          </div>
+          <div className="field-row">
+            <label htmlFor="rx-type">적용 시점</label>
+            <Select
+              id="rx-type"
+              value={activeRegex.type}
+              options={[
+                { value: 'editdisplay', label: '화면 표시 (editdisplay)' },
+                { value: 'editoutput', label: 'AI 출력 (editoutput)' },
+                { value: 'editinput', label: '유저 입력 (editinput)' },
+                { value: 'editprocess', label: '요청 전처리 (editprocess)' },
+                { value: 'edittrans', label: '번역 (edittrans)' },
+                { value: 'disabled', label: '비활성 (disabled)' },
+              ]}
+              onChange={(val) => onUpdate({ type: val })}
+            />
+          </div>
+          <div className="field-row">
+            <label htmlFor="rx-flag">플래그</label>
+            <input
+              id="rx-flag"
+              className="text-input mono"
+              value={activeRegex.flag}
+              onChange={(e) => onUpdate({ flag: e.target.value })}
+              placeholder="예: gs"
+            />
+          </div>
         </div>
-        <div className="field-row">
-          <label htmlFor="rx-type">적용 시점</label>
-          <select
-            id="rx-type"
-            className="select-input"
-            value={activeRegex.type}
-            onChange={(e) => onUpdate({ type: e.target.value })}
-          >
-            <option value="editdisplay">화면 표시 (editdisplay)</option>
-            <option value="editoutput">AI 출력 (editoutput)</option>
-            <option value="editinput">유저 입력 (editinput)</option>
-            <option value="editprocess">요청 전처리 (editprocess)</option>
-            <option value="edittrans">번역 (edittrans)</option>
-            <option value="disabled">비활성 (disabled)</option>
-          </select>
+        <div className="props-switches">
+          <label className="prop-check">
+            <input
+              type="checkbox"
+              checked={activeRegex.able_flag}
+              onChange={(e) => onUpdate({ able_flag: e.target.checked })}
+            />
+            <span>커스텀 플래그 활성</span>
+          </label>
         </div>
-        <div className="field-row">
-          <label htmlFor="rx-flag">플래그</label>
-          <input
-            id="rx-flag"
-            className="text-input mono"
-            value={activeRegex.flag}
-            onChange={(e) => onUpdate({ flag: e.target.value })}
-            placeholder="예: gs"
-          />
-        </div>
-        <label className="prop-check">
-          <input
-            type="checkbox"
-            checked={activeRegex.able_flag}
-            onChange={(e) => onUpdate({ able_flag: e.target.checked })}
-          />
-          <span>커스텀 플래그 활성</span>
-        </label>
       </div>
 
       <div className="sheet-scroll" style={{ padding: '14px 18px' }}>
@@ -133,6 +142,8 @@ export function RegexRulePane({
               language="html"
               bordered
               varReferences={varReferences}
+              diagnostics={diagnostics}
+              focusLine={focusLine}
               onJumpFile={onJumpFile}
             />
           </div>

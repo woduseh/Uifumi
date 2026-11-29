@@ -171,7 +171,7 @@ enum Commands {
         /// 토글 오버라이드 (KEY=VAL, 반복 지정 가능)
         #[arg(long = "toggle", value_name = "KEY=VAL")]
         toggles: Vec<String>,
-        /// 변환 대상 원문 (생략 시 첫 메시지)
+        /// 변환 대상 원문 (생략 시 .risup은 프롬프트 블록 전체, .charx는 첫 메시지, .risum은 background.html 자동 사용)
         #[arg(long)]
         input: Option<String>,
         /// Lua 트리거 이벤트 오버라이드

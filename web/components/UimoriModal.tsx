@@ -76,7 +76,7 @@ export function UimoriModal({
       </p>
 
       {link && (
-        <div className="diag-item" style={{ cursor: 'default' }}>
+        <div className="diag-item diag-item-static">
           <div className="diag-head">
             <span style={{ fontWeight: 600 }}>
               <Radio size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} />

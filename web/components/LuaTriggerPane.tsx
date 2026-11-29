@@ -1,8 +1,14 @@
 import { Play } from 'lucide-react';
 import { useState } from 'react';
 import { simulateWorkspace } from '../lib/api';
-import type { LuaTriggerItem, SimulateResult, WorkspaceDocument } from '../lib/types';
+import type {
+  DiagnosticFinding,
+  LuaTriggerItem,
+  SimulateResult,
+  WorkspaceDocument,
+} from '../lib/types';
 import { CodeEditor } from './CodeEditor';
+import { Select } from './Select';
 
 export const LUA_EVENTS = [
   { value: 'start', label: '시작 (start)' },
@@ -16,10 +22,18 @@ export const LUA_EVENTS = [
 interface LuaTriggerPaneProps {
   doc: WorkspaceDocument;
   activeLua: LuaTriggerItem;
+  diagnostics?: DiagnosticFinding[];
+  focusLine?: { line: number; nonce: number } | null;
   onUpdate: (patch: Partial<LuaTriggerItem>) => void;
 }
 
-export function LuaTriggerPane({ doc, activeLua, onUpdate }: LuaTriggerPaneProps) {
+export function LuaTriggerPane({
+  doc,
+  activeLua,
+  diagnostics,
+  focusLine,
+  onUpdate,
+}: LuaTriggerPaneProps) {
   const [luaTestEvent, setLuaTestEvent] = useState('output');
   const [luaTestMsg, setLuaTestMsg] = useState('');
   const [luaTestBusy, setLuaTestBusy] = useState(false);
@@ -55,64 +69,60 @@ export function LuaTriggerPane({ doc, activeLua, onUpdate }: LuaTriggerPaneProps
   return (
     <>
       <div className="props-panel">
-        <div className="field-row">
-          <label htmlFor="lua-name">트리거·섹션 이름</label>
-          <input
-            id="lua-name"
-            className="text-input"
-            value={activeLua.name}
-            onChange={(e) => onUpdate({ name: e.target.value })}
-          />
+        <div className="props-grid">
+          <div className="field-row">
+            <label htmlFor="lua-name">트리거·섹션 이름</label>
+            <input
+              id="lua-name"
+              className="text-input"
+              value={activeLua.name}
+              onChange={(e) => onUpdate({ name: e.target.value })}
+            />
+          </div>
+          <div className="field-row">
+            <label htmlFor="lua-event">실행 시점 (Event)</label>
+            <Select
+              id="lua-event"
+              value={activeLua.event}
+              options={LUA_EVENTS}
+              onChange={(val) => onUpdate({ event: val })}
+            />
+          </div>
         </div>
-        <div className="field-row">
-          <label htmlFor="lua-event">실행 시점 (Event)</label>
-          <select
-            id="lua-event"
-            className="select-input"
-            value={activeLua.event}
-            onChange={(e) => onUpdate({ event: e.target.value })}
-          >
-            {LUA_EVENTS.map((ev) => (
-              <option key={ev.value} value={ev.value}>
-                {ev.label}
-              </option>
-            ))}
-          </select>
+        <div className="props-switches">
+          <label className="prop-check">
+            <input
+              type="checkbox"
+              checked={activeLua.low_level_access}
+              onChange={(e) => onUpdate({ low_level_access: e.target.checked })}
+            />
+            <span>Low Level Access</span>
+          </label>
         </div>
-        <label className="prop-check">
-          <input
-            type="checkbox"
-            checked={activeLua.low_level_access}
-            onChange={(e) => onUpdate({ low_level_access: e.target.checked })}
-          />
-          <span>Low Level Access</span>
-        </label>
       </div>
+
       <CodeEditor
         docKey={`${doc.workspace_dir}:lua:${activeLua.id || activeLua.file_path}`}
         value={activeLua.content}
         onChange={(val) => onUpdate({ content: val })}
         language="lua"
+        diagnostics={diagnostics}
+        focusLine={focusLine}
       />
-      <div className="regex-tester">
+
+      <div className="lua-tester">
         <div className="field-row">
           <label htmlFor="lua-sim-input">
             샌드박스 Lua 5.4 실행 실험 (현재 편집본 기준 전체 트리거 실행)
           </label>
           <div className="field-inline" style={{ flexWrap: 'wrap' }}>
-            <select
-              aria-label="Lua 실험 이벤트"
-              className="select-input"
-              style={{ width: 'auto', minWidth: 150 }}
+            <Select
+              ariaLabel="Lua 실험 이벤트"
+              style={{ width: 'auto', minWidth: 168 }}
               value={luaTestEvent}
-              onChange={(e) => setLuaTestEvent(e.target.value)}
-            >
-              {LUA_EVENTS.map((ev) => (
-                <option key={ev.value} value={ev.value}>
-                  {ev.label}
-                </option>
-              ))}
-            </select>
+              options={LUA_EVENTS}
+              onChange={setLuaTestEvent}
+            />
             <input
               id="lua-sim-input"
               className="text-input mono"
@@ -132,10 +142,11 @@ export function LuaTriggerPane({ doc, activeLua, onUpdate }: LuaTriggerPaneProps
             </button>
           </div>
         </div>
+
         {luaTestResult && (
           <div className="field-row">
             <label>실행 결과 {luaTestResult.lua_error ? '(오류 발생)' : '(정상)'}</label>
-            <div className="regex-output" style={{ maxHeight: 140, overflowY: 'auto' }}>
+            <div className="regex-output" style={{ maxHeight: 150, overflowY: 'auto' }}>
               {luaTestResult.lua_error && `[오류] ${luaTestResult.lua_error}\n`}
               {luaTestResult.trigger_traces &&
                 luaTestResult.trigger_traces.length > 0 &&

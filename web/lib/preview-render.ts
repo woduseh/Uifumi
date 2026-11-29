@@ -112,8 +112,8 @@ function sanitizeAndRewriteImages(rawHtml: string, lookup: Map<string, string>):
 function readPreviewPalette(theme: ThemeMode): { bg: string; fg: string; muted: string } {
   const fallback =
     theme === 'dark'
-      ? { bg: '#20232d', fg: '#ebe7df', muted: '#aaa6a0' }
-      : { bg: '#faf8f4', fg: '#1e222d', muted: '#585960' };
+      ? { bg: '#141821', fg: '#f1f4f9', muted: '#939db0' }
+      : { bg: '#ffffff', fg: '#111827', muted: '#5b6475' };
   if (typeof window === 'undefined' || typeof document === 'undefined') return fallback;
   if (document.documentElement.dataset.theme !== theme) return fallback;
   const styles = getComputedStyle(document.documentElement);

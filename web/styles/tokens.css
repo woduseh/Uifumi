@@ -1,113 +1,118 @@
-@font-face {
-  font-family: "Gowun Batang";
-  src: url("../fonts/GowunBatang-Regular.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-
 :root {
   color-scheme: light;
-  --bg-page: #f5f2eb;
-  --bg-sheet: #faf8f4;
-  --bg-raised: #fdfcf9;
-  --bg-rail: #ede8df;
-  --bg-subtle: #f0ebe1;
-  --bg-hover: #e2dcd1;
-  --bg-selected: #e8e2d5;
+  --bg-page: #f3f5f8;
+  --bg-sheet: #ffffff;
+  --bg-raised: #ffffff;
+  --bg-rail: #f6f7fa;
+  --bg-subtle: #f8f9fc;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-selected: rgba(29, 78, 216, 0.085);
 
-  --ink-primary: #1e222d;
-  --ink-muted: #585960;
+  --ink-primary: #111827;
+  --ink-secondary: #374151;
+  --ink-muted: #5b6475;
 
-  --accent: #273046;
-  --accent-hover: #1e2638;
-  --accent-ink: #fbf3e4;
-  --accent-text: #2c385c;
-  --ribbon: #3d528c;
-  --ribbon-tint: #e4e9f6;
-  --gold-accent: #8a6a32;
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --accent-ink: #ffffff;
+  --accent-text: #1d4ed8;
+  --accent-tint: rgba(29, 78, 216, 0.09);
+  --accent-ring: rgba(37, 99, 235, 0.22);
+  --ribbon: #2563eb;
+  --ribbon-tint: rgba(37, 99, 235, 0.09);
+  --gold-accent: #8c6223;
 
-  --hairline: #d5cec2;
-  --hairline-strong: #aba396;
-  --focus-ring: #2c385c;
+  --hairline: #e5e8ef;
+  --hairline-strong: #cfd5e0;
+  --focus-ring: #2563eb;
 
-  --danger: #ce2c31;
-  --danger-tint: #feebec;
-  --warning: #7a4b1e;
-  --warning-tint: #fff7c2;
-  --ok: #1d5c46;
+  --danger: #dc2626;
+  --danger-tint: #fef2f2;
+  --warning: #b45309;
+  --warning-tint: #fffbeb;
+  --ok: #0f766e;
+  --ok-tint: #f0fdfa;
 
-  --cm-selection: #d5def2;
-  --syn-keyword: #364984;
-  --syn-string: #8a4b2a;
-  --syn-comment: #767470;
-  --syn-number: #1d5c46;
-  --syn-type: #2c5f6b;
-  --syn-prop: #6e4f28;
-  --syn-operator: #585960;
-  --syn-heading: #1e222d;
+  --cm-selection: rgba(37, 99, 235, 0.16);
+  --syn-keyword: #1d4ed8;
+  --syn-string: #9a4a1c;
+  --syn-comment: #6b7280;
+  --syn-number: #0f766e;
+  --syn-type: #0369a1;
+  --syn-prop: #7c4d14;
+  --syn-operator: #4b5563;
+  --syn-heading: #111827;
 
   --font-sans: "Pretendard Variable", "Pretendard", "SUIT Variable", "Segoe UI Variable Text",
     "Malgun Gothic", system-ui, sans-serif;
-  --font-serif: "Gowun Batang", "MaruBuri", "RIDIBatang", "Noto Serif KR", Georgia, serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
 
   --text-heading: 1.0625rem;
   --text-body: 0.9375rem;
   --text-sm: 0.8125rem;
 
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 10px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
 
-  --shadow-float: 0 12px 32px rgba(24, 27, 36, 0.14), 0 2px 6px rgba(24, 27, 36, 0.08);
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-float: 0 20px 44px -12px rgba(15, 23, 42, 0.16), 0 4px 14px rgba(15, 23, 42, 0.06);
+
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --motion-fast: 160ms;
-  --motion-panel: 220ms;
+  --motion-fast: 150ms;
+  --motion-panel: 210ms;
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg-page: #171920;
-  --bg-sheet: #20232d;
-  --bg-raised: #2a2f3c;
-  --bg-rail: #1d2029;
-  --bg-subtle: #262a36;
-  --bg-hover: #2c313f;
-  --bg-selected: #2f3546;
+  --bg-page: #0d1016;
+  --bg-sheet: #141821;
+  --bg-raised: #1e2432;
+  --bg-rail: #10131b;
+  --bg-subtle: #11151e;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-selected: rgba(96, 165, 250, 0.14);
 
-  --ink-primary: #ebe7df;
-  --ink-muted: #aaa6a0;
+  --ink-primary: #f1f4f9;
+  --ink-secondary: #cbd2df;
+  --ink-muted: #939db0;
 
-  --accent: #ecd3ad;
-  --accent-hover: #f5e0be;
-  --accent-ink: #181b24;
-  --accent-text: #f0d7b0;
-  --ribbon: #9eb2f0;
-  --ribbon-tint: #252c40;
-  --gold-accent: #ecd3ad;
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-ink: #ffffff;
+  --accent-text: #93c5fd;
+  --accent-tint: rgba(59, 130, 246, 0.16);
+  --accent-ring: rgba(96, 165, 250, 0.28);
+  --ribbon: #7eb6ff;
+  --ribbon-tint: rgba(96, 165, 250, 0.14);
+  --gold-accent: #e5be7d;
 
-  --hairline: #353a47;
-  --hairline-strong: #5c6274;
-  --focus-ring: #f0d7b0;
+  --hairline: rgba(255, 255, 255, 0.085);
+  --hairline-strong: rgba(255, 255, 255, 0.16);
+  --focus-ring: #60a5fa;
 
-  --danger: #ff9592;
-  --danger-tint: #3b1219;
-  --warning: #ffca16;
-  --warning-tint: #302008;
-  --ok: #1fd8a4;
+  --danger: #f87171;
+  --danger-tint: rgba(239, 68, 68, 0.14);
+  --warning: #fbbf24;
+  --warning-tint: rgba(245, 158, 11, 0.14);
+  --ok: #34d399;
+  --ok-tint: rgba(16, 185, 129, 0.14);
 
-  --cm-selection: #35415e;
-  --syn-keyword: #9eb2f0;
-  --syn-string: #e8b08a;
-  --syn-comment: #8b8882;
-  --syn-number: #6fd8b3;
-  --syn-type: #8ad0d8;
-  --syn-prop: #ecd3ad;
-  --syn-operator: #b5b0a8;
-  --syn-heading: #f0d7b0;
+  --cm-selection: rgba(96, 165, 250, 0.24);
+  --syn-keyword: #93c5fd;
+  --syn-string: #f3b58c;
+  --syn-comment: #8590a4;
+  --syn-number: #6ee7b7;
+  --syn-type: #7dd3fc;
+  --syn-prop: #fcd38d;
+  --syn-operator: #aeb7c6;
+  --syn-heading: #f3f6fb;
 
-  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.36);
+  --shadow-float: 0 24px 56px -12px rgba(0, 0, 0, 0.65), 0 4px 14px rgba(0, 0, 0, 0.42);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -139,6 +144,7 @@ body,
   line-height: 1.55;
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 button,
@@ -155,4 +161,27 @@ select:focus-visible,
 textarea:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--hairline-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--hairline-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
 }
