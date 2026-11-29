@@ -1,0 +1,123 @@
+:root {
+  /* Kozeki Ui Library Light — oatmeal cardigan, archival parchment, periwinkle ribbon, antique gold */
+  --bg-page: #f5f2ec;
+  --bg-sheet: #fcfbf8;
+  --bg-rail: #ece6dd;
+  --bg-subtle: #f1ece3;
+  --bg-hover: #e3dbd0;
+  --bg-selected: #dce1f0;
+
+  --ink-primary: #222026;
+  --ink-muted: #5f5a5e;
+
+  --accent: #4e619b;
+  --accent-hover: #3e4f82;
+  --accent-ink: #ffffff;
+  --accent-tint: #e7ecf6;
+  --gold-accent: #9e7b42;
+
+  --hairline: #ddd5c9;
+  --hairline-strong: #c5bbae;
+  --focus-ring: #4e619b;
+
+  --danger: #b42318;
+  --danger-tint: #fdf2f0;
+  --warning: #9a4a08;
+  --warning-tint: #fdf6e9;
+  --ok: #266b4c;
+
+  --font-sans: "Pretendard Variable", "Segoe UI Variable Text", "Malgun Gothic", system-ui,
+    sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+
+  --text-heading: 1.0625rem;
+  --text-body: 0.9375rem;
+  --text-sm: 0.8125rem;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  --shadow-float: 0 12px 32px rgba(34, 32, 38, 0.14);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-fast: 160ms;
+  --motion-panel: 220ms;
+}
+
+[data-theme="dark"] {
+  /* Kozeki Ui Library Night — aged dark wood, quiet espresso charcoal, periwinkle ribbon, champagne gold */
+  --bg-page: #181617;
+  --bg-sheet: #211e1f;
+  --bg-rail: #1c191a;
+  --bg-subtle: #282425;
+  --bg-hover: #332e30;
+  --bg-selected: #2d3246;
+
+  --ink-primary: #ede8e1;
+  --ink-muted: #a69e97;
+
+  --accent: #8296d4;
+  --accent-hover: #98aae0;
+  --accent-ink: #151419;
+  --accent-tint: #262b3d;
+  --gold-accent: #d4b886;
+
+  --hairline: #332e30;
+  --hairline-strong: #474043;
+  --focus-ring: #98aae0;
+
+  --danger: #f57c73;
+  --danger-tint: #331e20;
+  --warning: #e8b06b;
+  --warning-tint: #2f2519;
+  --ok: #6cc99f;
+
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.52);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  [data-theme="dark"] {
+    --motion-fast: 0ms;
+    --motion-panel: 0ms;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-page);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}

@@ -1,0 +1,83 @@
+export type ToggleItem =
+  | { type: 'group'; value: string }
+  | { type: 'groupEnd' }
+  | { type: 'divider'; value: string }
+  | { type: 'caption'; value: string }
+  | { type: 'select'; key: string; label: string; options: string[] }
+  | { type: 'text' | 'textarea' | 'toggle'; key: string; label: string };
+
+export function parseToggleLines(raw: string): ToggleItem[] {
+  const items: ToggleItem[] = [];
+  for (const rawLine of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line === '==groupEnd') {
+      items.push({ type: 'groupEnd' });
+      continue;
+    }
+    if (line.startsWith('=')) {
+      if (line.endsWith('=group')) {
+        items.push({ type: 'group', value: line.slice(1, -'=group'.length) });
+        continue;
+      }
+      if (line.endsWith('=divider')) {
+        items.push({ type: 'divider', value: line.slice(1, -'=divider'.length) });
+        continue;
+      }
+      if (line.endsWith('=caption')) {
+        items.push({ type: 'caption', value: line.slice(1, -'=caption'.length) });
+        continue;
+      }
+    }
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq);
+    const rest = line.slice(eq + 1);
+    if (rest.endsWith('=textarea')) {
+      items.push({ type: 'textarea', key, label: rest.slice(0, -'=textarea'.length) });
+    } else if (rest.endsWith('=text')) {
+      items.push({ type: 'text', key, label: rest.slice(0, -'=text'.length) });
+    } else {
+      const selIdx = rest.lastIndexOf('=select');
+      if (selIdx >= 0) {
+        const after = rest.slice(selIdx + '=select'.length);
+        const opts = after.startsWith('=')
+          ? after
+              .slice(1)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        items.push({ type: 'select', key, label: rest.slice(0, selIdx), options: opts });
+      } else {
+        items.push({ type: 'toggle', key, label: rest });
+      }
+    }
+  }
+  return items;
+}
+
+export function serializeToggleLines(items: ToggleItem[]): string {
+  return items
+    .map((item) => {
+      switch (item.type) {
+        case 'group':
+          return `=${item.value}=group`;
+        case 'groupEnd':
+          return '==groupEnd';
+        case 'divider':
+          return `=${item.value}=divider`;
+        case 'caption':
+          return `=${item.value}=caption`;
+        case 'text':
+          return `${item.key}=${item.label}=text`;
+        case 'textarea':
+          return `${item.key}=${item.label}=textarea`;
+        case 'select':
+          return `${item.key}=${item.label}=select=${item.options.join(',')}`;
+        case 'toggle':
+          return `${item.key}=${item.label}`;
+      }
+    })
+    .join('\n');
+}

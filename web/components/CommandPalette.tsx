@@ -1,0 +1,190 @@
+import { Search } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { StudioSection, WorkspaceDocument } from '../lib/types';
+
+export interface PaletteEntry {
+  id: string;
+  title: string;
+  subtitle: string;
+  section: StudioSection;
+  file?: string;
+}
+
+interface CommandPaletteProps {
+  doc: WorkspaceDocument;
+  onSelect: (entry: PaletteEntry) => void;
+  onOpenDiagnostics: () => void;
+  onClose: () => void;
+}
+
+export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: CommandPaletteProps) {
+  const [query, setQuery] = useState('');
+  const [cursor, setCursor] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  const entries = useMemo<PaletteEntry[]>(() => {
+    const list: PaletteEntry[] = [
+      { id: 'sec-overview', title: '개요', subtitle: '기본 정보 및 설명', section: 'overview' },
+    ];
+    if (doc.kind === 'charx') {
+      list.push({
+        id: 'sec-first',
+        title: '첫 메시지',
+        subtitle: 'first-message.md',
+        section: 'greetings',
+      });
+      doc.greetings.forEach((g, idx) => {
+        list.push({
+          id: `greet-${idx}`,
+          title: `대체 인사말 ${idx + 1}`,
+          subtitle: g.file_path,
+          section: 'greetings',
+          file: g.file_path,
+        });
+      });
+    }
+    doc.lorebook.forEach((l, idx) => {
+      if (l.mode === 'folder') return;
+      list.push({
+        id: `lore-${idx}`,
+        title: l.comment || '(제목 없는 로어북)',
+        subtitle: l.keys ? `로어북 / ${l.keys}` : `로어북 / ${l.file_path}`,
+        section: 'lorebook',
+        file: l.file_path,
+      });
+    });
+    doc.prompts.forEach((p, idx) => {
+      list.push({
+        id: `prompt-${idx}`,
+        title: p.name || p.type,
+        subtitle: `프롬프트 블록 / ${p.type}`,
+        section: 'prompts',
+        file: p.file_path,
+      });
+    });
+    doc.lua_sections.forEach((s, idx) => {
+      list.push({
+        id: `lua-${idx}`,
+        title: s.name,
+        subtitle: 'Lua 섹션',
+        section: 'scripts',
+      });
+    });
+    doc.regex_scripts.forEach((r, idx) => {
+      list.push({
+        id: `rx-${idx}`,
+        title: r.comment || '(이름 없는 정규식)',
+        subtitle: `정규식 / ${r.type}`,
+        section: 'scripts',
+      });
+    });
+    if (doc.kind === 'risup') {
+      list.push({
+        id: 'sec-toggles',
+        title: '토글 및 변수',
+        subtitle: 'toggles.txt / variables.txt',
+        section: 'toggles',
+      });
+    } else {
+      list.push({
+        id: 'sec-styles',
+        title: '배경 및 스타일',
+        subtitle: 'styles/background.html',
+        section: 'styles',
+      });
+      list.push({
+        id: 'sec-assets',
+        title: `에셋 (${doc.assets.length})`,
+        subtitle: '이미지 및 출력식 마법사',
+        section: 'assets',
+      });
+    }
+    return list;
+  }, [doc]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return entries.slice(0, 30);
+    return entries
+      .filter((e) => e.title.toLowerCase().includes(q) || e.subtitle.toLowerCase().includes(q))
+      .slice(0, 30);
+  }, [entries, query]);
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setCursor((c) => Math.min(c + 1, Math.max(filtered.length - 1, 0)));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setCursor((c) => Math.max(c - 1, 0));
+    } else if (e.key === 'Enter' && filtered[cursor]) {
+      e.preventDefault();
+      onSelect(filtered[cursor]);
+      onClose();
+    }
+  };
+
+  return (
+    <div className="palette-backdrop" onClick={onClose}>
+      <div className="palette-panel" onClick={(e) => e.stopPropagation()} onKeyDown={handleKeyDown}>
+        <div className="palette-input-wrap">
+          <Search size={17} style={{ color: 'var(--ink-muted)' }} />
+          <input
+            ref={inputRef}
+            aria-label="빠른 이동 검색"
+            className="palette-input"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setCursor(0);
+            }}
+            placeholder="로어북, 프롬프트 블록, 인사말, 정규식 검색..."
+          />
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ height: 28 }}
+            onClick={() => {
+              onOpenDiagnostics();
+              onClose();
+            }}
+          >
+            진단실 열기
+          </button>
+        </div>
+
+        <div className="palette-list">
+          {filtered.length === 0 ? (
+            <div className="empty-state" style={{ padding: 24 }}>
+              일치하는 항목이 없습니다.
+            </div>
+          ) : (
+            filtered.map((entry, idx) => (
+              <button
+                key={entry.id}
+                type="button"
+                className={`list-item${idx === cursor ? ' selected' : ''}`}
+                onClick={() => {
+                  onSelect(entry);
+                  onClose();
+                }}
+              >
+                <div className="list-item-main">
+                  <span className="list-item-title">{entry.title}</span>
+                  <span className="list-item-sub">{entry.subtitle}</span>
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
