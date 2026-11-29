@@ -5,10 +5,12 @@ pub mod codec_risum;
 pub mod codec_risup;
 pub mod danbooru;
 pub mod diagnose;
+pub mod diff;
 pub mod frontmatter;
 pub mod rpack;
 pub mod sections;
 pub mod simulate;
+pub mod uimori;
 pub mod workspace;
 
 use thiserror::Error;

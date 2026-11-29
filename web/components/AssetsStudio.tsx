@@ -1,10 +1,29 @@
-import { Sparkles, Wand2, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import { analyzeAssetWizard, applyAssetWizard, assetUrl, optimizeAssetsWebp } from '../lib/api';
-import type { AssetWizardAnalysis, WorkspaceDocument } from '../lib/types';
+import { Copy, PenSquare, Plus, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  analyzeAssetWizard,
+  applyAssetWizard,
+  assetUrl,
+  deleteAsset,
+  importAssetBytes,
+  importAssetFiles,
+  isTauriRuntime,
+  optimizeAssetsWebp,
+  pickAssetFiles,
+  renameAsset,
+  searchDanbooru,
+} from '../lib/api';
+import type {
+  AssetEntry,
+  AssetWizardAnalysis,
+  DanbooruTagHit,
+  WorkspaceDocument,
+} from '../lib/types';
 
 interface AssetsStudioProps {
   doc: WorkspaceDocument;
+  convertWebpOnImport: boolean;
+  onChangeConvertWebp: (val: boolean) => void;
   onReload: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -15,12 +34,35 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function AssetsStudio({ doc, onReload, onNotify }: AssetsStudioProps) {
+async function fileToBase64(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export function AssetsStudio({
+  doc,
+  convertWebpOnImport,
+  onChangeConvertWebp,
+  onReload,
+  onNotify,
+}: AssetsStudioProps) {
   const [query, setQuery] = useState('');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [busy, setBusy] = useState(false);
+  const [dropActive, setDropActive] = useState(false);
   const [wizard, setWizard] = useState<AssetWizardAnalysis | null>(null);
   const [wizardTarget, setWizardTarget] = useState<'global_note' | 'lorebook'>('global_note');
+
+  const [renaming, setRenaming] = useState<AssetEntry | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [tagHints, setTagHints] = useState<DanbooruTagHit[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -28,6 +70,75 @@ export function AssetsStudio({ doc, onReload, onNotify }: AssetsStudioProps) {
       (a) => !q || a.name.toLowerCase().includes(q) || a.path.toLowerCase().includes(q),
     );
   }, [doc.assets, query]);
+
+  useEffect(() => {
+    if (!renaming) {
+      setTagHints([]);
+      return;
+    }
+    const lastSeg =
+      renameDraft
+        .split(/[_\-\s]+/)
+        .pop()
+        ?.trim() ?? '';
+    if (lastSeg.length < 2) {
+      setTagHints([]);
+      return;
+    }
+    let cancelled = false;
+    void searchDanbooru(lastSeg, 6)
+      .then((hits) => {
+        if (!cancelled) setTagHints(hits);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [renaming, renameDraft]);
+
+  const handleAddFiles = async () => {
+    if (isTauriRuntime()) {
+      const picked = await pickAssetFiles();
+      if (!picked.length) return;
+      setBusy(true);
+      try {
+        const res = await importAssetFiles(doc.workspace_dir, picked, convertWebpOnImport);
+        await onReload();
+        onNotify(
+          `에셋 ${res.imported.length}개 입고 완료${res.converted_webp > 0 ? ` (WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감)` : ''}`,
+        );
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      fileInputRef.current?.click();
+    }
+  };
+
+  const handleUploadFileList = async (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    if (!arr.length) return;
+    setBusy(true);
+    try {
+      const items = await Promise.all(
+        arr.map(async (f) => ({
+          filename: f.name,
+          data_base64: await fileToBase64(f),
+        })),
+      );
+      const res = await importAssetBytes(doc.workspace_dir, items, convertWebpOnImport);
+      await onReload();
+      onNotify(
+        `에셋 ${res.imported.length}개 입고 완료${res.converted_webp > 0 ? ` (WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감)` : ''}`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleOptimize = async () => {
     setBusy(true);
@@ -37,6 +148,45 @@ export function AssetsStudio({ doc, onReload, onNotify }: AssetsStudioProps) {
       onNotify(
         `WebP 최적화 완료: ${report.converted}개 변환 (${formatBytes(report.saved_bytes)} 절감)`,
       );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyTag = async (asset: AssetEntry) => {
+    const snippet = `{{raw::${asset.name}}}`;
+    try {
+      await navigator.clipboard.writeText(snippet);
+      onNotify(`클립보드에 복사했습니다: ${snippet}`);
+    } catch {
+      onNotify(`복사 실패: ${snippet}`, true);
+    }
+  };
+
+  const handleConfirmRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renaming || !renameDraft.trim()) return;
+    setBusy(true);
+    try {
+      await renameAsset(doc.workspace_dir, renaming.path, renameDraft.trim());
+      await onReload();
+      setRenaming(null);
+      onNotify('에셋 이름을 변경했습니다.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async (asset: AssetEntry) => {
+    setBusy(true);
+    try {
+      await deleteAsset(doc.workspace_dir, asset.path);
+      await onReload();
+      onNotify(`에셋을 삭제했습니다: ${asset.name}.${asset.ext}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -71,10 +221,46 @@ export function AssetsStudio({ doc, onReload, onNotify }: AssetsStudioProps) {
     }
   };
 
+  const appendTagToRename = (tag: string) => {
+    const parts = renameDraft.split('_');
+    parts[parts.length - 1] = tag;
+    setRenameDraft(parts.join('_'));
+  };
+
   return (
-    <div className="detail-pane">
+    <div
+      className={`detail-pane${dropActive ? ' asset-drop-active' : ''}`}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          setDropActive(true);
+        }
+      }}
+      onDragLeave={() => setDropActive(false)}
+      onDrop={(e) => {
+        if (e.dataTransfer.files?.length) {
+          e.preventDefault();
+          setDropActive(false);
+          void handleUploadFileList(e.dataTransfer.files);
+        }
+      }}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept="image/*,audio/*,video/*"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void handleUploadFileList(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
+
       <div className="detail-header">
-        <div className="header-left">
+        <div className="header-left" style={{ flexWrap: 'wrap' }}>
           <h2>에셋 ({filtered.length})</h2>
           <div className="segmented" role="tablist" aria-label="에셋 보기 방식">
             <button
@@ -96,17 +282,29 @@ export function AssetsStudio({ doc, onReload, onNotify }: AssetsStudioProps) {
               목록
             </button>
           </div>
+          <label className="prop-check" style={{ paddingTop: 0 }}>
+            <input
+              type="checkbox"
+              checked={convertWebpOnImport}
+              onChange={(e) => onChangeConvertWebp(e.target.checked)}
+            />
+            <span>입고 시 WebP 변환</span>
+          </label>
         </div>
 
-        <div className="header-right">
+        <div className="header-right" style={{ flexWrap: 'wrap' }}>
           <input
             aria-label="에셋 검색"
             className="text-input"
-            style={{ width: 180 }}
+            style={{ width: 160 }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="파일명 검색"
           />
+          <button type="button" className="btn-primary" disabled={busy} onClick={handleAddFiles}>
+            <Plus size={15} />
+            <span>에셋 추가</span>
+          </button>
           <button type="button" className="btn-ghost" disabled={busy} onClick={handleOpenWizard}>
             <Wand2 size={15} />
             <span>출력식 마법사</span>
@@ -119,8 +317,14 @@ export function AssetsStudio({ doc, onReload, onNotify }: AssetsStudioProps) {
       </div>
 
       {filtered.length === 0 ? (
-        <div className="empty-state">
-          표시할 에셋이 없습니다. 탐색기에서 공방의 assets/ 폴더에 이미지를 넣으면 자동 반영됩니다.
+        <div className="asset-empty-drop">
+          <Upload size={24} style={{ color: 'var(--ink-muted)' }} />
+          <p style={{ margin: '8px 0 4px', fontWeight: 600 }}>
+            이미지 파일을 이곳에 끌어다 놓거나 [에셋 추가]를 눌러 입고하세요
+          </p>
+          <span style={{ color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
+            PNG · JPG · WebP · GIF · 오디오/비디오 파일이 assets/other/에 바로 정리됩니다.
+          </span>
         </div>
       ) : viewMode === 'grid' ? (
         <div className="asset-grid">
@@ -136,7 +340,41 @@ export function AssetsStudio({ doc, onReload, onNotify }: AssetsStudioProps) {
                 <span className="asset-name" title={a.path}>
                   {a.name}.{a.ext}
                 </span>
-                <span className="asset-size">{formatBytes(a.size_bytes)}</span>
+                <div className="asset-meta-bottom">
+                  <span className="asset-size">{formatBytes(a.size_bytes)}</span>
+                  <div className="asset-actions">
+                    <button
+                      type="button"
+                      className="icon-mini"
+                      title={`{{raw::${a.name}}} 복사`}
+                      aria-label={`${a.name} 태그 복사`}
+                      onClick={() => void handleCopyTag(a)}
+                    >
+                      <Copy size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-mini"
+                      title="이름 변경"
+                      aria-label={`${a.name} 이름 변경`}
+                      onClick={() => {
+                        setRenaming(a);
+                        setRenameDraft(a.name);
+                      }}
+                    >
+                      <PenSquare size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-mini"
+                      title="에셋 삭제"
+                      aria-label={`${a.name} 삭제`}
+                      onClick={() => void handleDelete(a)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           ))}
@@ -147,12 +385,106 @@ export function AssetsStudio({ doc, onReload, onNotify }: AssetsStudioProps) {
             {filtered.map((a) => (
               <div key={a.path} className="recent-row" style={{ cursor: 'default' }}>
                 <div className="list-item-main">
-                  <span className="recent-name">{a.name}</span>
+                  <span className="recent-name">
+                    {a.name}.{a.ext}
+                  </span>
                   <span className="recent-path">{a.path}</span>
                 </div>
-                <span className="recent-meta">{formatBytes(a.size_bytes)}</span>
+                <div className="recent-right">
+                  <span className="recent-meta">{formatBytes(a.size_bytes)}</span>
+                  <button
+                    type="button"
+                    className="icon-mini"
+                    title={`{{raw::${a.name}}} 복사`}
+                    aria-label={`${a.name} 태그 복사`}
+                    onClick={() => void handleCopyTag(a)}
+                  >
+                    <Copy size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-mini"
+                    title="이름 변경"
+                    aria-label={`${a.name} 이름 변경`}
+                    onClick={() => {
+                      setRenaming(a);
+                      setRenameDraft(a.name);
+                    }}
+                  >
+                    <PenSquare size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-mini"
+                    title="삭제"
+                    aria-label={`${a.name} 삭제`}
+                    onClick={() => void handleDelete(a)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {renaming && (
+        <div className="modal-backdrop" onClick={() => setRenaming(null)}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>에셋 이름 변경</h2>
+              <button
+                type="button"
+                className="icon-mini"
+                aria-label="닫기"
+                onClick={() => setRenaming(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmRename}>
+              <div className="modal-body">
+                <div className="field-row">
+                  <label htmlFor="asset-rename-input">새 이름 (확장자 .{renaming.ext} 유지)</label>
+                  <input
+                    id="asset-rename-input"
+                    className="text-input mono"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                  />
+                </div>
+                {tagHints.length > 0 && (
+                  <div className="field-row">
+                    <label>Danbooru 태그 추천 (클릭해 적용)</label>
+                    <div className="danbooru-chips">
+                      {tagHints.map((h) => (
+                        <button
+                          key={h.tag}
+                          type="button"
+                          className="var-jump-btn"
+                          onClick={() => appendTagToRename(h.tag)}
+                        >
+                          {h.tag}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn-ghost" onClick={() => setRenaming(null)}>
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={busy || !renameDraft.trim()}
+                >
+                  이름 변경
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

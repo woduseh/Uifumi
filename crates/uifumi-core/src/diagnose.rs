@@ -199,7 +199,7 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
         if lore.mode != "folder" {
             check_text_block(lore.file_path.clone(), &lore.content, &asset_keys, &mut defined_vars, &mut var_refs, &mut findings);
             if lore.use_regex && !lore.keys.trim().is_empty() {
-                if let Err(err) = Regex::new(lore.keys.trim()) {
+                if let Err(err) = fancy_regex::Regex::new(lore.keys.trim()) {
                     findings.push(DiagnosticFinding {
                         section: "lore".into(),
                         code: "lore.invalid-regex".into(),
@@ -283,19 +283,16 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
             });
         }
         if !rule.in_pattern.is_empty() {
-            if let Err(err) = Regex::new(&rule.in_pattern) {
-                let msg = err.to_string();
-                if !msg.contains("look-around") && !msg.contains("backreferences") {
-                    findings.push(DiagnosticFinding {
-                        section: "regex".into(),
-                        code: "regex.invalid-pattern".into(),
-                        severity: Severity::Error,
-                        file: file.clone(),
-                        line: 1,
-                        column: 1,
-                        message: format!("정규식 패턴 컴파일 실패: {err}"),
-                    });
-                }
+            if let Err(err) = fancy_regex::Regex::new(&rule.in_pattern) {
+                findings.push(DiagnosticFinding {
+                    section: "regex".into(),
+                    code: "regex.invalid-pattern".into(),
+                    severity: Severity::Error,
+                    file: file.clone(),
+                    line: 1,
+                    column: 1,
+                    message: format!("정규식 패턴 컴파일 실패: {err}"),
+                });
             }
         }
         check_text_block(file, &rule.out_pattern, &asset_keys, &mut defined_vars, &mut var_refs, &mut findings);

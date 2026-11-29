@@ -4,9 +4,12 @@ import {
   BookOpen,
   Eye,
   FolderOpen,
+  GitCompare,
   Moon,
   MoreHorizontal,
   Search,
+  Send,
+  Settings2,
   Sun,
   Terminal,
 } from 'lucide-react';
@@ -20,6 +23,7 @@ interface StudioHeaderProps {
   previewOpen: boolean;
   diagnosticsOpen: boolean;
   onboardingOpen: boolean;
+  pushingUimori: boolean;
   diagnosis: DiagnosisReport | null;
   onGoHome: () => void;
   onRename: (name: string) => void;
@@ -27,6 +31,9 @@ interface StudioHeaderProps {
   onToggleDiagnostics: () => void;
   onToggleOnboarding: () => void;
   onOpenPalette: () => void;
+  onOpenDiff: () => void;
+  onPushUimori: () => void;
+  onOpenUimoriSettings: () => void;
   onPack: () => void;
   onToggleTheme: () => void;
   onOpenExternal: (target: 'explorer' | 'terminal' | 'antigravity') => void;
@@ -39,6 +46,7 @@ export function StudioHeader({
   previewOpen,
   diagnosticsOpen,
   onboardingOpen,
+  pushingUimori,
   diagnosis,
   onGoHome,
   onRename,
@@ -46,6 +54,9 @@ export function StudioHeader({
   onToggleDiagnostics,
   onToggleOnboarding,
   onOpenPalette,
+  onOpenDiff,
+  onPushUimori,
+  onOpenUimoriSettings,
   onPack,
   onToggleTheme,
   onOpenExternal,
@@ -114,7 +125,7 @@ export function StudioHeader({
               type="button"
               className={`btn-ghost${diagnosticsOpen ? ' active' : ''}`}
               onClick={onToggleDiagnostics}
-              title="진단 및 시뮬레이션실 (F6)"
+              title="진단 및 시뮬레이션 (F6)"
             >
               <AlertTriangle size={16} />
               <span className="hide-narrow">진단</span>
@@ -125,7 +136,7 @@ export function StudioHeader({
               type="button"
               className={`btn-ghost${previewOpen ? ' active' : ''}`}
               onClick={onTogglePreview}
-              title="실시간 미리보기 (F5)"
+              title="첫 메시지 전체화면 미리보기 (F5)"
             >
               <Eye size={16} />
               <span className="hide-narrow">미리보기</span>
@@ -143,6 +154,30 @@ export function StudioHeader({
               </button>
               {menuOpen && (
                 <div className="menu-popover" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item"
+                    onClick={() => {
+                      onOpenUimoriSettings();
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <Settings2 size={15} />
+                    <span>Uimori 연결 설정</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item"
+                    onClick={() => {
+                      onOpenDiff();
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <GitCompare size={15} />
+                    <span>아카이브·공방 비교</span>
+                  </button>
                   <button
                     type="button"
                     role="menuitem"
@@ -197,6 +232,17 @@ export function StudioHeader({
 
             <button
               type="button"
+              className="btn-subtle hide-narrow"
+              disabled={pushingUimori}
+              onClick={onPushUimori}
+              title="Uimori 서재로 바로 반영 (Ctrl+Shift+E)"
+            >
+              <Send size={14} />
+              <span>{pushingUimori ? '반영 중...' : 'Uimori 반영'}</span>
+            </button>
+
+            <button
+              type="button"
               className="btn-primary"
               onClick={onPack}
               title="아카이브로 제본 (Ctrl+E)"
@@ -208,15 +254,26 @@ export function StudioHeader({
         )}
 
         {!doc && (
-          <button
-            type="button"
-            className={`btn-ghost${onboardingOpen ? ' active' : ''}`}
-            onClick={onToggleOnboarding}
-            title="공방 안내 및 MCP 설정"
-          >
-            <BookOpen size={16} />
-            <span className="hide-narrow">안내</span>
-          </button>
+          <>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={onOpenDiff}
+              title="두 아카이브 또는 공방 비교"
+            >
+              <GitCompare size={15} />
+              <span className="hide-narrow">비교</span>
+            </button>
+            <button
+              type="button"
+              className={`btn-ghost${onboardingOpen ? ' active' : ''}`}
+              onClick={onToggleOnboarding}
+              title="공방 안내 및 MCP 설정"
+            >
+              <BookOpen size={16} />
+              <span className="hide-narrow">안내</span>
+            </button>
+          </>
         )}
 
         <button

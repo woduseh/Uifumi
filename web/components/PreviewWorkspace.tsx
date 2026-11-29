@@ -1,17 +1,41 @@
-import { ArrowLeft, Monitor, PanelRight, PenSquare, Smartphone } from 'lucide-react';
+import {
+  ArrowLeft,
+  Monitor,
+  PanelRight,
+  PenSquare,
+  Plus,
+  RotateCcw,
+  SlidersHorizontal,
+  Smartphone,
+} from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { simulateWorkspace } from '../lib/api';
 import { renderPreviewHtml } from '../lib/preview-render';
-import type { SimulateResult, WorkspaceDocument } from '../lib/types';
+import { parseToggleLines } from '../lib/toggle-model';
+import type { DiagnosisReport, SimulateResult, WorkspaceDocument } from '../lib/types';
 
 interface PreviewWorkspaceProps {
   doc: WorkspaceDocument;
+  diagnosis: DiagnosisReport | null;
   theme: 'light' | 'dark';
   greetingIndex: number;
   onChangeGreetingIndex: (idx: number) => void;
   onEditGreeting: (idx: number) => void;
   onSwitchToDock: () => void;
   onClose: () => void;
+}
+
+function parseDefaultVarsClient(raw: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const line of raw.split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const eq = t.indexOf('=');
+    if (eq > 0) {
+      map[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
+    }
+  }
+  return map;
 }
 
 function buildMobileFrameSrcDoc(html: string, scopedCss: string, theme: 'light' | 'dark'): string {
@@ -59,6 +83,7 @@ ${scopedCss}
 
 export function PreviewWorkspace({
   doc,
+  diagnosis,
   theme,
   greetingIndex,
   onChangeGreetingIndex,
@@ -67,9 +92,40 @@ export function PreviewWorkspace({
   onClose,
 }: PreviewWorkspaceProps) {
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [labOpen, setLabOpen] = useState(false);
+  const [userName, setUserName] = useState('User');
+  const [varOverrides, setVarOverrides] = useState<Record<string, string>>({});
+  const [toggleOverrides, setToggleOverrides] = useState<Record<string, string>>({});
+  const [newVarName, setNewVarName] = useState('');
   const [simResult, setSimResult] = useState<SimulateResult | null>(null);
 
   const safeIndex = greetingIndex >= 0 && greetingIndex < doc.greetings.length ? greetingIndex : -1;
+
+  const baseVars = useMemo(() => {
+    const defaults = parseDefaultVarsClient(doc.variables);
+    for (const key of Object.keys(diagnosis?.var_references ?? {})) {
+      if (!(key in defaults)) defaults[key] = '';
+    }
+    return defaults;
+  }, [doc.variables, diagnosis]);
+
+  const toggleItems = useMemo(
+    () =>
+      parseToggleLines(doc.toggles).filter(
+        (t): t is Extract<typeof t, { key: string }> => 'key' in t,
+      ),
+    [doc.toggles],
+  );
+
+  const mergedVars = useMemo(() => ({ ...baseVars, ...varOverrides }), [baseVars, varOverrides]);
+
+  const mergedToggles = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const item of toggleItems) {
+      out[item.key] = item.type === 'text' || item.type === 'textarea' ? '' : '0';
+    }
+    return { ...out, ...toggleOverrides };
+  }, [toggleItems, toggleOverrides]);
 
   const previewSource = useMemo(() => {
     if (safeIndex >= 0 && doc.greetings[safeIndex]) {
@@ -83,6 +139,9 @@ export function PreviewWorkspace({
     simulateWorkspace(doc.workspace_dir, {
       message: '',
       mode: 'editdisplay',
+      user_name: userName.trim() || 'User',
+      variables: mergedVars,
+      toggles: mergedToggles,
       input_text: previewSource,
     })
       .then((res) => {
@@ -92,7 +151,7 @@ export function PreviewWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [doc.workspace_dir, previewSource]);
+  }, [doc.workspace_dir, previewSource, userName, mergedVars, mergedToggles]);
 
   const rendered = useMemo(() => {
     const text = simResult ? simResult.after_regex : previewSource;
@@ -103,6 +162,16 @@ export function PreviewWorkspace({
     () => buildMobileFrameSrcDoc(rendered.html, rendered.scopedCss, theme),
     [rendered.html, rendered.scopedCss, theme],
   );
+
+  const varKeys = useMemo(() => Object.keys(mergedVars).sort(), [mergedVars]);
+  const labCount = varKeys.length + toggleItems.length;
+
+  const handleAddVar = () => {
+    const k = newVarName.trim();
+    if (!k) return;
+    setVarOverrides((prev) => ({ ...prev, [k]: prev[k] ?? '' }));
+    setNewVarName('');
+  };
 
   return (
     <section className="preview-workspace" aria-label="첫 메시지 전체화면 미리보기">
@@ -135,6 +204,16 @@ export function PreviewWorkspace({
         </div>
 
         <div className="preview-topbar-group">
+          <button
+            type="button"
+            className={`btn-ghost${labOpen ? ' active' : ''}`}
+            onClick={() => setLabOpen((v) => !v)}
+            title="CBS 변수와 토글 값을 바꾸며 실시간으로 분기·상태창 테스트"
+          >
+            <SlidersHorizontal size={14} />
+            <span>변수·토글 실험{labCount > 0 ? ` (${labCount})` : ''}</span>
+          </button>
+
           <div className="segmented" role="tablist" aria-label="미리보기 화면 폭">
             <button
               type="button"
@@ -168,6 +247,138 @@ export function PreviewWorkspace({
           </button>
         </div>
       </div>
+
+      {labOpen && (
+        <div className="preview-lab-bar" aria-label="실시간 변수 및 토글 실험 바">
+          <div className="preview-lab-head">
+            <div className="preview-topbar-group">
+              <label className="preview-lab-inline" htmlFor="lab-user-name">
+                <span>{'{{user}}'}</span>
+                <input
+                  id="lab-user-name"
+                  className="text-input"
+                  style={{ width: 120, height: 30 }}
+                  value={userName}
+                  onChange={(e) => setUserName(e.target.value)}
+                />
+              </label>
+
+              <div className="preview-lab-inline">
+                <input
+                  aria-label="새 테스트 변수 이름"
+                  className="text-input mono"
+                  style={{ width: 140, height: 30 }}
+                  value={newVarName}
+                  onChange={(e) => setNewVarName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddVar();
+                    }
+                  }}
+                  placeholder="변수 추가..."
+                />
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  style={{ height: 30, padding: '0 10px' }}
+                  onClick={handleAddVar}
+                >
+                  <Plus size={13} />
+                  <span>추가</span>
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ height: 30 }}
+              onClick={() => {
+                setUserName('User');
+                setVarOverrides({});
+                setToggleOverrides({});
+              }}
+            >
+              <RotateCcw size={13} />
+              <span>기본값 초기화</span>
+            </button>
+          </div>
+
+          <div className="preview-lab-grid">
+            {varKeys.map((key) => (
+              <div key={`var-${key}`} className="preview-lab-field">
+                <label htmlFor={`lab-var-${key}`} className="mono-cell">
+                  {key}
+                </label>
+                <input
+                  id={`lab-var-${key}`}
+                  className="text-input"
+                  style={{ height: 30 }}
+                  value={mergedVars[key] ?? ''}
+                  onChange={(e) => setVarOverrides((prev) => ({ ...prev, [key]: e.target.value }))}
+                  placeholder="(비어 있음)"
+                />
+              </div>
+            ))}
+
+            {toggleItems.map((item) => (
+              <div key={`tog-${item.key}`} className="preview-lab-field">
+                <label htmlFor={`lab-tog-${item.key}`}>{item.label || item.key}</label>
+                {item.type === 'select' ? (
+                  <select
+                    id={`lab-tog-${item.key}`}
+                    className="select-input"
+                    style={{ height: 30 }}
+                    value={mergedToggles[item.key] ?? '0'}
+                    onChange={(e) =>
+                      setToggleOverrides((prev) => ({ ...prev, [item.key]: e.target.value }))
+                    }
+                  >
+                    {item.options.map((opt, idx) => (
+                      <option key={`${item.key}-${idx}`} value={String(idx)}>
+                        {idx}: {opt}
+                      </option>
+                    ))}
+                  </select>
+                ) : item.type === 'toggle' ? (
+                  <label className="prop-check" style={{ paddingTop: 0, height: 30 }}>
+                    <input
+                      id={`lab-tog-${item.key}`}
+                      type="checkbox"
+                      checked={mergedToggles[item.key] === '1'}
+                      onChange={(e) =>
+                        setToggleOverrides((prev) => ({
+                          ...prev,
+                          [item.key]: e.target.checked ? '1' : '0',
+                        }))
+                      }
+                    />
+                    <span>{mergedToggles[item.key] === '1' ? '켜짐 (1)' : '꺼짐 (0)'}</span>
+                  </label>
+                ) : (
+                  <input
+                    id={`lab-tog-${item.key}`}
+                    className="text-input"
+                    style={{ height: 30 }}
+                    value={mergedToggles[item.key] ?? ''}
+                    onChange={(e) =>
+                      setToggleOverrides((prev) => ({ ...prev, [item.key]: e.target.value }))
+                    }
+                  />
+                )}
+              </div>
+            ))}
+
+            {varKeys.length === 0 && toggleItems.length === 0 && (
+              <span style={{ color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
+                감지된 변수나 토글이 없습니다. 위 입력칸에서 임시 변수를 추가해 테스트할 수
+                있습니다.
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className={`preview-workspace-body ${viewport}`}>
         <div className={`preview-full-frame ${viewport}`}>

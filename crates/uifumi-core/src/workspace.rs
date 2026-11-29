@@ -20,9 +20,10 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ArtifactKind {
+    #[default]
     Charx,
     Risum,
     Risup,
@@ -258,7 +259,7 @@ pub struct AssetEntry {
     pub is_icon: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceDocument {
     pub workspace_dir: String,
     pub kind: ArtifactKind,
@@ -373,15 +374,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn write_text_if_nonempty(path: &Path, content: &str, keep_if_empty: bool) -> Result<()> {
+fn put_text_if_nonempty(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    rel: &str,
+    content: &str,
+    keep_if_empty: bool,
+) {
     let lf = normalize_lf(content);
     if !keep_if_empty && lf.trim().is_empty() {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        return Ok(());
+        return;
     }
-    write_atomic(path, lf.as_bytes())
+    files.insert(rel.to_string(), lf.into_bytes());
 }
 
 fn read_text_opt(path: &Path) -> String {
@@ -1313,101 +1316,248 @@ fn unpack_risup_archive(
     Ok(summarize(&loaded))
 }
 
-fn clean_managed_dir(dir: &Path) -> Result<()> {
-    if dir.exists() {
-        fs::remove_dir_all(dir)?;
-    }
-    Ok(())
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalSaveReport {
+    pub written: Vec<String>,
+    pub deleted: Vec<String>,
+    #[serde(skip)]
+    pub snapshot: BTreeMap<String, Vec<u8>>,
 }
 
-pub fn save_workspace(workspace_dir: &Path, doc: &WorkspaceDocument) -> Result<()> {
-    fs::create_dir_all(workspace_dir)?;
+pub fn materialize_workspace_files(doc: &WorkspaceDocument) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
     let mut manifest = doc.manifest.clone();
     manifest.kind = Some(doc.kind);
     let manifest_yaml = serde_yml::to_string(&manifest)?;
-    write_atomic(&workspace_dir.join("uifumi.yaml"), manifest_yaml.as_bytes())?;
+    files.insert("uifumi.yaml".into(), manifest_yaml.into_bytes());
 
     match doc.kind {
         ArtifactKind::Charx => {
-            write_text_if_nonempty(&workspace_dir.join("description.md"), &doc.description, true)?;
-            write_text_if_nonempty(
-                &workspace_dir.join("first-message.md"),
-                &doc.first_message,
-                true,
-            )?;
-            write_text_if_nonempty(&workspace_dir.join("global-note.md"), &doc.global_note, false)?;
-            write_text_if_nonempty(
-                &workspace_dir.join("creator-notes.md"),
-                &doc.creator_notes,
-                false,
-            )?;
-            write_text_if_nonempty(
-                &workspace_dir.join("example-message.md"),
-                &doc.example_message,
-                false,
-            )?;
-            write_text_if_nonempty(&workspace_dir.join("variables.txt"), &doc.variables, false)?;
-            write_text_if_nonempty(&workspace_dir.join("toggles.txt"), &doc.toggles, false)?;
-            write_text_if_nonempty(
-                &workspace_dir.join("styles").join("background.html"),
+            put_text_if_nonempty(&mut files, "description.md", &doc.description, true);
+            put_text_if_nonempty(&mut files, "first-message.md", &doc.first_message, true);
+            put_text_if_nonempty(&mut files, "global-note.md", &doc.global_note, false);
+            put_text_if_nonempty(&mut files, "creator-notes.md", &doc.creator_notes, false);
+            put_text_if_nonempty(&mut files, "example-message.md", &doc.example_message, false);
+            put_text_if_nonempty(&mut files, "variables.txt", &doc.variables, false);
+            put_text_if_nonempty(&mut files, "toggles.txt", &doc.toggles, false);
+            put_text_if_nonempty(
+                &mut files,
+                "styles/background.html",
                 &doc.background_html,
                 false,
-            )?;
-            write_greetings_dir(workspace_dir, &doc.greetings)?;
-            write_lorebook_dir(workspace_dir, &doc.lorebook)?;
-            write_lua_dir(workspace_dir, &doc.lua_sections)?;
-            write_regex_dir(workspace_dir, &doc.regex_scripts)?;
-            write_triggers_file(workspace_dir, &doc.trigger_scripts)?;
+            );
+            materialize_greetings(&mut files, &doc.greetings);
+            materialize_lorebook(&mut files, &doc.lorebook)?;
+            materialize_lua(&mut files, &doc.lua_sections)?;
+            materialize_regex(&mut files, &doc.regex_scripts)?;
+            materialize_triggers(&mut files, &doc.trigger_scripts)?;
         }
         ArtifactKind::Risum => {
-            write_text_if_nonempty(&workspace_dir.join("description.md"), &doc.description, true)?;
-            write_text_if_nonempty(&workspace_dir.join("toggles.txt"), &doc.toggles, false)?;
-            write_text_if_nonempty(
-                &workspace_dir.join("styles").join("background.html"),
+            put_text_if_nonempty(&mut files, "description.md", &doc.description, true);
+            put_text_if_nonempty(&mut files, "toggles.txt", &doc.toggles, false);
+            put_text_if_nonempty(
+                &mut files,
+                "styles/background.html",
                 &doc.background_html,
                 false,
-            )?;
-            write_lorebook_dir(workspace_dir, &doc.lorebook)?;
-            write_lua_dir(workspace_dir, &doc.lua_sections)?;
-            write_regex_dir(workspace_dir, &doc.regex_scripts)?;
-            write_triggers_file(workspace_dir, &doc.trigger_scripts)?;
+            );
+            materialize_lorebook(&mut files, &doc.lorebook)?;
+            materialize_lua(&mut files, &doc.lua_sections)?;
+            materialize_regex(&mut files, &doc.regex_scripts)?;
+            materialize_triggers(&mut files, &doc.trigger_scripts)?;
         }
         ArtifactKind::Risup => {
-            write_text_if_nonempty(&workspace_dir.join("main-prompt.md"), &doc.description, false)?;
-            write_text_if_nonempty(&workspace_dir.join("jailbreak.md"), &doc.first_message, false)?;
-            write_text_if_nonempty(&workspace_dir.join("global-note.md"), &doc.global_note, false)?;
-            write_text_if_nonempty(&workspace_dir.join("toggles.txt"), &doc.toggles, true)?;
-            write_text_if_nonempty(&workspace_dir.join("variables.txt"), &doc.variables, true)?;
-            write_prompts_dir(workspace_dir, &doc.prompts)?;
-            write_regex_dir(workspace_dir, &doc.regex_scripts)?;
+            put_text_if_nonempty(&mut files, "main-prompt.md", &doc.description, false);
+            put_text_if_nonempty(&mut files, "jailbreak.md", &doc.first_message, false);
+            put_text_if_nonempty(&mut files, "global-note.md", &doc.global_note, false);
+            put_text_if_nonempty(&mut files, "toggles.txt", &doc.toggles, true);
+            put_text_if_nonempty(&mut files, "variables.txt", &doc.variables, true);
+            materialize_prompts(&mut files, &doc.prompts)?;
+            materialize_regex(&mut files, &doc.regex_scripts)?;
         }
     }
 
+    Ok(files)
+}
+
+fn collect_managed_disk_files(workspace_dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let root_files = [
+        "uifumi.yaml",
+        "description.md",
+        "first-message.md",
+        "main-prompt.md",
+        "jailbreak.md",
+        "global-note.md",
+        "creator-notes.md",
+        "example-message.md",
+        "variables.txt",
+        "toggles.txt",
+        "styles/background.html",
+        "scripts/triggers.json",
+    ];
+    for rel in root_files {
+        let p = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if p.is_file() {
+            if let Ok(bytes) = fs::read(&p) {
+                out.insert(rel.to_string(), bytes);
+            }
+        }
+    }
+    let managed_dirs = [
+        "greetings",
+        "lorebook",
+        "scripts/lua",
+        "scripts/regex",
+        "prompts",
+    ];
+    for rel_dir in managed_dirs {
+        let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if dir.is_dir() {
+            collect_all_files_recursive(workspace_dir, &dir, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_all_files_recursive(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_all_files_recursive(root, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let norm = normalize_zip_path(&rel.to_string_lossy());
+                if !norm.ends_with(".tmp") {
+                    if let Ok(bytes) = fs::read(&path) {
+                        out.insert(norm, bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn prune_empty_dirs_under(dir: &Path, keep_dirs: &HashSet<PathBuf>) {
+    if !dir.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.is_dir() {
+                prune_empty_dirs_under(&p, keep_dirs);
+            }
+        }
+    }
+    if !keep_dirs.contains(dir) {
+        let is_empty = fs::read_dir(dir)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+pub fn save_workspace_incremental(
+    workspace_dir: &Path,
+    baseline: Option<&BTreeMap<String, Vec<u8>>>,
+    doc: &WorkspaceDocument,
+) -> Result<IncrementalSaveReport> {
+    fs::create_dir_all(workspace_dir)?;
+    let next_map = materialize_workspace_files(doc)?;
+
+    let mut active_lore_dirs: HashSet<PathBuf> = HashSet::new();
+    let lore_root = workspace_dir.join("lorebook");
+    let mut folder_counter = 0usize;
+    for item in &doc.lorebook {
+        if item.mode == "folder" {
+            folder_counter += 1;
+            let slug = sanitize_slug(&item.comment, &format!("folder_{folder_counter:02}"));
+            let dir_path = lore_root.join(format!("{folder_counter:02}_{slug}"));
+            fs::create_dir_all(&dir_path)?;
+            active_lore_dirs.insert(dir_path);
+        }
+    }
+
+    let mut written = Vec::new();
+    let mut deleted = Vec::new();
+
+    if let Some(prev_map) = baseline {
+        for (rel, bytes) in &next_map {
+            if prev_map.get(rel) != Some(bytes) {
+                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                write_atomic(&target, bytes)?;
+                written.push(rel.clone());
+            }
+        }
+        for rel in prev_map.keys() {
+            if !next_map.contains_key(rel) {
+                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if target.exists() {
+                    let _ = fs::remove_file(&target);
+                }
+                deleted.push(rel.clone());
+            }
+        }
+    } else {
+        let disk_map = collect_managed_disk_files(workspace_dir);
+        for (rel, bytes) in &next_map {
+            if disk_map.get(rel) != Some(bytes) {
+                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                write_atomic(&target, bytes)?;
+                written.push(rel.clone());
+            }
+        }
+        for rel in disk_map.keys() {
+            if !next_map.contains_key(rel) {
+                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if target.exists() {
+                    let _ = fs::remove_file(&target);
+                }
+                deleted.push(rel.clone());
+            }
+        }
+    }
+
+    if !deleted.is_empty() {
+        for rel_dir in ["greetings", "lorebook", "scripts/lua", "scripts/regex", "prompts"] {
+            let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
+            prune_empty_dirs_under(&dir, &active_lore_dirs);
+        }
+    }
+
+    Ok(IncrementalSaveReport {
+        written,
+        deleted,
+        snapshot: next_map,
+    })
+}
+
+pub fn save_workspace(workspace_dir: &Path, doc: &WorkspaceDocument) -> Result<()> {
+    save_workspace_incremental(workspace_dir, None, doc)?;
     Ok(())
 }
 
-fn write_greetings_dir(workspace_dir: &Path, greetings: &[GreetingItem]) -> Result<()> {
-    let dir = workspace_dir.join("greetings");
-    clean_managed_dir(&dir)?;
-    if greetings.is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(&dir)?;
+fn materialize_greetings(files: &mut BTreeMap<String, Vec<u8>>, greetings: &[GreetingItem]) {
     for (idx, g) in greetings.iter().enumerate() {
-        let filename = format!("{:03}.md", idx + 1);
-        write_atomic(&dir.join(filename), normalize_lf(&g.content).as_bytes())?;
+        let rel = format!("greetings/{:03}.md", idx + 1);
+        files.insert(rel, normalize_lf(&g.content).into_bytes());
     }
-    Ok(())
 }
 
-fn write_lorebook_dir(workspace_dir: &Path, lorebook: &[LorebookItem]) -> Result<()> {
-    let dir = workspace_dir.join("lorebook");
-    clean_managed_dir(&dir)?;
+fn materialize_lorebook(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    lorebook: &[LorebookItem],
+) -> Result<()> {
     if lorebook.is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(&dir)?;
 
     let mut folder_dirs: HashMap<String, String> = HashMap::new();
     let mut folders = Vec::new();
@@ -1425,7 +1575,6 @@ fn write_lorebook_dir(workspace_dir: &Path, lorebook: &[LorebookItem]) -> Result
             };
             let slug = sanitize_slug(&item.comment, &format!("folder_{folder_counter:02}"));
             let dir_name = format!("{folder_counter:02}_{slug}");
-            fs::create_dir_all(dir.join(&dir_name))?;
             folder_dirs.insert(fid.clone(), dir_name.clone());
             folders.push(LoreFolderRecord {
                 id: fid,
@@ -1486,55 +1635,54 @@ fn write_lorebook_dir(workspace_dir: &Path, lorebook: &[LorebookItem]) -> Result
             probability: item.probability,
         };
         let rendered = render_frontmatter(&fm, &item.content)?;
-        write_atomic(&dir.join(&rel), rendered.as_bytes())?;
+        files.insert(format!("lorebook/{rel}"), rendered.into_bytes());
         order.push(rel);
     }
 
     let index = LoreIndexFile { folders, order };
     let index_yaml = serde_yml::to_string(&index)?;
-    write_atomic(&dir.join("_index.yaml"), index_yaml.as_bytes())?;
+    files.insert("lorebook/_index.yaml".into(), index_yaml.into_bytes());
     Ok(())
 }
 
-fn write_lua_dir(workspace_dir: &Path, sections: &[CodeSection]) -> Result<()> {
-    let dir = workspace_dir.join("scripts").join("lua");
-    clean_managed_dir(&dir)?;
+fn materialize_lua(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    sections: &[CodeSection],
+) -> Result<()> {
     if sections.is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(&dir)?;
     let mut index_names = Vec::new();
     for (idx, sec) in sections.iter().enumerate() {
         let slug = sanitize_slug(&sec.name, &format!("section_{:03}", idx + 1));
         let file = format!("{:03}_{slug}.lua", idx + 1);
-        write_atomic(&dir.join(&file), normalize_lf(&sec.content).as_bytes())?;
+        files.insert(
+            format!("scripts/lua/{file}"),
+            normalize_lf(&sec.content).into_bytes(),
+        );
         index_names.push((file, sec.name.clone()));
     }
     let idx_yaml = serde_yml::to_string(&index_names)?;
-    write_atomic(&dir.join("_index.yaml"), idx_yaml.as_bytes())?;
+    files.insert("scripts/lua/_index.yaml".into(), idx_yaml.into_bytes());
     Ok(())
 }
 
-fn write_regex_dir(workspace_dir: &Path, scripts: &[RegexItem]) -> Result<()> {
-    let dir = workspace_dir.join("scripts").join("regex");
-    clean_managed_dir(&dir)?;
-    if scripts.is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(&dir)?;
+fn materialize_regex(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    scripts: &[RegexItem],
+) -> Result<()> {
     for (idx, item) in scripts.iter().enumerate() {
         let slug = sanitize_slug(&item.comment, &format!("rule_{:03}", idx + 1));
-        let file = format!("{:03}_{slug}.yaml", idx + 1);
+        let file = format!("scripts/regex/{:03}_{slug}.yaml", idx + 1);
         let mut clean = item.clone();
         clean.file_path = String::new();
         let yaml = serde_yml::to_string(&clean)?;
-        write_atomic(&dir.join(file), yaml.as_bytes())?;
+        files.insert(file, yaml.into_bytes());
     }
     Ok(())
 }
 
-fn write_triggers_file(workspace_dir: &Path, triggers: &[Value]) -> Result<()> {
-    let path = workspace_dir.join("scripts").join("triggers.json");
+fn materialize_triggers(files: &mut BTreeMap<String, Vec<u8>>, triggers: &[Value]) -> Result<()> {
     let non_pure_lua = triggers.iter().any(|t| {
         let effects = t.get("effect").and_then(|v| v.as_array());
         match effects {
@@ -1545,26 +1693,21 @@ fn write_triggers_file(workspace_dir: &Path, triggers: &[Value]) -> Result<()> {
         }
     });
     if !non_pure_lua {
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
         return Ok(());
     }
     let bytes = serde_json::to_vec_pretty(triggers)?;
-    write_atomic(&path, &bytes)
+    files.insert("scripts/triggers.json".into(), bytes);
+    Ok(())
 }
 
-fn write_prompts_dir(workspace_dir: &Path, prompts: &[PromptBlockItem]) -> Result<()> {
-    let dir = workspace_dir.join("prompts");
-    clean_managed_dir(&dir)?;
-    if prompts.is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(&dir)?;
+fn materialize_prompts(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    prompts: &[PromptBlockItem],
+) -> Result<()> {
     for (idx, p) in prompts.iter().enumerate() {
         let label = p.name.as_deref().unwrap_or(&p.block_type);
         let slug = sanitize_slug(label, &format!("block_{:03}", idx + 1));
-        let file = format!("{:03}_{}_{slug}.md", idx + 1, p.block_type);
+        let file = format!("prompts/{:03}_{}_{slug}.md", idx + 1, p.block_type);
         let fm = PromptFrontmatter {
             id: if p.id.is_empty() {
                 format!("prompt_{:03}", idx + 1)
@@ -1583,7 +1726,7 @@ fn write_prompts_dir(workspace_dir: &Path, prompts: &[PromptBlockItem]) -> Resul
             extra: p.extra.clone(),
         };
         let rendered = render_frontmatter(&fm, &p.text)?;
-        write_atomic(&dir.join(file), rendered.as_bytes())?;
+        files.insert(file, rendered.into_bytes());
     }
     Ok(())
 }
@@ -1948,6 +2091,23 @@ fn collect_assets_recursive(root: &Path, dir: &Path, out: &mut Vec<AssetEntry>) 
     Ok(())
 }
 
+pub fn pack_to_bytes(workspace_dir: &Path) -> Result<(String, ArtifactKind, Vec<u8>)> {
+    let doc = load_workspace(workspace_dir)?;
+    let raw = read_raw_sidecar(workspace_dir);
+    let bytes = match doc.kind {
+        ArtifactKind::Charx => pack_charx(workspace_dir, &doc, &raw)?,
+        ArtifactKind::Risum => pack_risum(workspace_dir, &doc, &raw)?,
+        ArtifactKind::Risup => pack_risup(&doc, &raw)?,
+    };
+    let ext = match doc.kind {
+        ArtifactKind::Charx => "charx",
+        ArtifactKind::Risum => "risum",
+        ArtifactKind::Risup => "risup",
+    };
+    let stem = sanitize_slug(&doc.manifest.name, "output");
+    Ok((format!("{stem}.{ext}"), doc.kind, bytes))
+}
+
 pub fn pack_from_dir(workspace_dir: &Path, output_file: &Path) -> Result<PackReport> {
     let doc = load_workspace(workspace_dir)?;
     let raw = read_raw_sidecar(workspace_dir);
@@ -2298,5 +2458,58 @@ pub fn summarize(doc: &WorkspaceDocument) -> WorkspaceSummary {
         regex_count: doc.regex_scripts.len(),
         prompt_count: doc.prompts.len(),
         asset_count: doc.assets.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_save_preserves_external_agent_edits() {
+        let dir = std::env::temp_dir().join(format!("uifumi_inc_test_{}", Uuid::new_v4()));
+        init_workspace(&dir, ArtifactKind::Charx, "TestBot").unwrap();
+
+        let mut doc = load_workspace(&dir).unwrap();
+        doc.lorebook.push(LorebookItem {
+            id: "lore_1".into(),
+            comment: "Library".into(),
+            keys: "book".into(),
+            insert_order: 100,
+            mode: "normal".into(),
+            position: "before_char".into(),
+            probability: 100,
+            content: "Original lore".into(),
+            ..Default::default()
+        });
+        save_workspace(&dir, &doc).unwrap();
+
+        let loaded = load_workspace(&dir).unwrap();
+        let baseline = materialize_workspace_files(&loaded).unwrap();
+
+        // Simulate external agent editing lorebook/001_library.md and creating lorebook/099_agent.md
+        let lore1_path = dir.join("lorebook").join("001_library.md");
+        let existing_lore1 = fs::read_to_string(&lore1_path).unwrap();
+        fs::write(&lore1_path, existing_lore1.replace("Original lore", "Agent updated lore")).unwrap();
+        fs::write(
+            dir.join("lorebook").join("099_agent.md"),
+            "---\ncomment: AgentNote\nkeys: agent\n---\nCreated by external agent\n",
+        )
+        .unwrap();
+
+        // Simultaneously GUI edits only first_message and triggers incremental save
+        let mut gui_doc = loaded.clone();
+        gui_doc.first_message = "GUI updated first message".into();
+        let report = save_workspace_incremental(&dir, Some(&baseline), &gui_doc).unwrap();
+
+        assert_eq!(report.written, vec!["first-message.md".to_string()]);
+        assert!(report.deleted.is_empty());
+
+        let reloaded = load_workspace(&dir).unwrap();
+        assert_eq!(reloaded.first_message, "GUI updated first message");
+        assert!(reloaded.lorebook.iter().any(|l| l.content.contains("Agent updated lore")));
+        assert!(reloaded.lorebook.iter().any(|l| l.content.contains("Created by external agent")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,10 +1,11 @@
 use crate::{
     workspace::{
-        load_workspace, read_raw_sidecar, save_workspace, scan_assets, write_raw_sidecar,
-        AssetEntry, LorebookItem,
+        load_workspace, read_raw_sidecar, sanitize_slug, save_workspace, scan_assets,
+        write_raw_sidecar, AssetEntry, LorebookItem, RisumAssetRecord,
     },
     Result, UifumiError,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -289,4 +290,250 @@ pub fn apply_asset_wizard(
 
     save_workspace(workspace_dir, &doc)?;
     Ok(block)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetImportReport {
+    pub imported: Vec<String>,
+    pub converted_webp: usize,
+    pub saved_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadedAssetBytes {
+    pub filename: String,
+    pub data_base64: String,
+}
+
+fn safe_asset_subdir(subdir: &str) -> &str {
+    match subdir.trim() {
+        "icon" => "icon",
+        "background" => "background",
+        _ => "other",
+    }
+}
+
+fn maybe_convert_to_webp(bytes: &[u8], ext: &str, convert_webp: bool) -> (Vec<u8>, String, u64) {
+    if !convert_webp || !matches!(ext, "png" | "jpg" | "jpeg" | "bmp") {
+        return (bytes.to_vec(), ext.to_string(), 0);
+    }
+    if let Ok(img) = image::load_from_memory(bytes) {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        if img.write_to(&mut buf, image::ImageFormat::WebP).is_ok() {
+            let webp_bytes = buf.into_inner();
+            if webp_bytes.len() < bytes.len() {
+                let saved = (bytes.len() - webp_bytes.len()) as u64;
+                return (webp_bytes, "webp".into(), saved);
+            }
+        }
+    }
+    (bytes.to_vec(), ext.to_string(), 0)
+}
+
+fn write_imported_asset(
+    workspace_dir: &Path,
+    subdir: &str,
+    orig_filename: &str,
+    raw_bytes: &[u8],
+    convert_webp: bool,
+    raw_sidecar: &mut crate::workspace::RawSidecar,
+) -> Result<(String, bool, u64)> {
+    let p = Path::new(orig_filename);
+    let orig_stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("asset");
+    let orig_ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+
+    let (final_bytes, final_ext, saved) = maybe_convert_to_webp(raw_bytes, &orig_ext, convert_webp);
+    let clean_stem = sanitize_slug(orig_stem, "asset");
+    let sub = safe_asset_subdir(subdir);
+    let target_dir = workspace_dir.join("assets").join(sub);
+    fs::create_dir_all(&target_dir)?;
+
+    let mut candidate_stem = clean_stem.clone();
+    let mut counter = 2usize;
+    let mut dest = target_dir.join(format!("{candidate_stem}.{final_ext}"));
+    while dest.exists() {
+        candidate_stem = format!("{clean_stem}_{counter}");
+        dest = target_dir.join(format!("{candidate_stem}.{final_ext}"));
+        counter += 1;
+    }
+
+    fs::write(&dest, &final_bytes)?;
+    let rel_path = format!("assets/{sub}/{candidate_stem}.{final_ext}");
+
+    if matches!(
+        raw_sidecar.kind,
+        Some(crate::workspace::ArtifactKind::Risum)
+    ) {
+        raw_sidecar.risum_asset_map.push(RisumAssetRecord {
+            name: candidate_stem,
+            ext: final_ext.clone(),
+            file_path: rel_path.clone(),
+            uri: String::new(),
+        });
+    }
+
+    Ok((rel_path, final_ext == "webp" && orig_ext != "webp", saved))
+}
+
+pub fn import_asset_files(
+    workspace_dir: &Path,
+    source_paths: &[String],
+    subdir: &str,
+    convert_webp: bool,
+) -> Result<AssetImportReport> {
+    let mut raw = read_raw_sidecar(workspace_dir);
+    let mut imported = Vec::new();
+    let mut converted_webp = 0usize;
+    let mut saved_bytes = 0u64;
+
+    for src in source_paths {
+        let p = Path::new(src);
+        if !p.is_file() {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset.png");
+        let bytes = fs::read(p)?;
+        let (rel, did_webp, saved) =
+            write_imported_asset(workspace_dir, subdir, fname, &bytes, convert_webp, &mut raw)?;
+        imported.push(rel);
+        if did_webp {
+            converted_webp += 1;
+        }
+        saved_bytes += saved;
+    }
+
+    if !imported.is_empty() && matches!(raw.kind, Some(crate::workspace::ArtifactKind::Risum)) {
+        write_raw_sidecar(workspace_dir, &raw)?;
+    }
+
+    Ok(AssetImportReport {
+        imported,
+        converted_webp,
+        saved_bytes,
+    })
+}
+
+pub fn import_asset_bytes(
+    workspace_dir: &Path,
+    items: &[UploadedAssetBytes],
+    subdir: &str,
+    convert_webp: bool,
+) -> Result<AssetImportReport> {
+    let mut raw = read_raw_sidecar(workspace_dir);
+    let mut imported = Vec::new();
+    let mut converted_webp = 0usize;
+    let mut saved_bytes = 0u64;
+
+    for item in items {
+        let bytes = B64
+            .decode(item.data_base64.trim())
+            .map_err(|e| UifumiError::Format(format!("에셋 Base64 디코딩 실패: {e}")))?;
+        let (rel, did_webp, saved) = write_imported_asset(
+            workspace_dir,
+            subdir,
+            &item.filename,
+            &bytes,
+            convert_webp,
+            &mut raw,
+        )?;
+        imported.push(rel);
+        if did_webp {
+            converted_webp += 1;
+        }
+        saved_bytes += saved;
+    }
+
+    if !imported.is_empty() && matches!(raw.kind, Some(crate::workspace::ArtifactKind::Risum)) {
+        write_raw_sidecar(workspace_dir, &raw)?;
+    }
+
+    Ok(AssetImportReport {
+        imported,
+        converted_webp,
+        saved_bytes,
+    })
+}
+
+pub fn rename_workspace_asset(
+    workspace_dir: &Path,
+    rel_path: &str,
+    new_stem: &str,
+) -> Result<String> {
+    if rel_path.contains("..") || !rel_path.starts_with("assets/") {
+        return Err(UifumiError::Format("잘못된 에셋 경로입니다.".into()));
+    }
+    let clean = sanitize_slug(new_stem, "");
+    if clean.is_empty() {
+        return Err(UifumiError::Format("새 에셋 이름이 비어 있습니다.".into()));
+    }
+    let old_full = workspace_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if !old_full.is_file() {
+        return Err(UifumiError::Format(format!(
+            "에셋 파일을 찾을 수 없습니다: {rel_path}"
+        )));
+    }
+    let ext = old_full
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let parent = old_full
+        .parent()
+        .ok_or_else(|| UifumiError::Format("상위 경로를 찾을 수 없습니다.".into()))?;
+    let new_full = parent.join(format!("{clean}.{ext}"));
+    if new_full != old_full {
+        if new_full.exists() {
+            return Err(UifumiError::Format(format!(
+                "같은 이름의 에셋이 이미 존재합니다: {clean}.{ext}"
+            )));
+        }
+        fs::rename(&old_full, &new_full)?;
+    }
+
+    let parent_rel = rel_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("assets/other");
+    let new_rel = format!("{parent_rel}/{clean}.{ext}");
+
+    let mut raw = read_raw_sidecar(workspace_dir);
+    let mut updated = false;
+    for rec in &mut raw.risum_asset_map {
+        if rec.file_path == rel_path {
+            rec.name = clean.clone();
+            rec.file_path = new_rel.clone();
+            updated = true;
+        }
+    }
+    if updated {
+        write_raw_sidecar(workspace_dir, &raw)?;
+    }
+    Ok(new_rel)
+}
+
+pub fn delete_workspace_asset(workspace_dir: &Path, rel_path: &str) -> Result<()> {
+    if rel_path.contains("..") || !rel_path.starts_with("assets/") {
+        return Err(UifumiError::Format("잘못된 에셋 경로입니다.".into()));
+    }
+    let full = workspace_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if full.is_file() {
+        fs::remove_file(&full)?;
+    }
+    let mut raw = read_raw_sidecar(workspace_dir);
+    let prev_len = raw.risum_asset_map.len();
+    raw.risum_asset_map.retain(|r| r.file_path != rel_path);
+    if raw.risum_asset_map.len() != prev_len {
+        write_raw_sidecar(workspace_dir, &raw)?;
+    }
+    Ok(())
 }

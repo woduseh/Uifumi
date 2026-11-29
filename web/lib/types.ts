@@ -182,3 +182,50 @@ export type StudioSection =
   | 'assets'
   | 'prompts'
   | 'toggles';
+
+export interface UimoriConfig {
+  url: string;
+  accessToken: string;
+  createChat: boolean;
+}
+
+export interface UimoriPushResult {
+  artifact_kind: ArtifactKind;
+  title: string;
+  target_id: string;
+  created: boolean;
+  chat_id?: string | null;
+  byte_size: number;
+}
+
+export interface AssetImportReport {
+  imported: string[];
+  converted_webp: number;
+  saved_bytes: number;
+}
+
+export interface DiffFileEntry {
+  path: string;
+  status: 'added' | 'removed' | 'modified';
+  kind: 'text' | 'asset';
+  size_delta: number;
+  unified_diff?: string;
+}
+
+export interface DiffReport {
+  left_label: string;
+  right_label: string;
+  left_kind: ArtifactKind;
+  right_kind: ArtifactKind;
+  added_count: number;
+  removed_count: number;
+  modified_count: number;
+  unchanged_count: number;
+  files: DiffFileEntry[];
+}
+
+export interface DanbooruTagHit {
+  tag: string;
+  category: string;
+  count: number;
+}

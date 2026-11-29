@@ -2,8 +2,9 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, HashMap},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -11,58 +12,95 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, State};
 use uifumi_core::{
     assets::{
-        analyze_asset_wizard, apply_asset_wizard, list_workspace_assets, optimize_assets_webp,
+        analyze_asset_wizard, apply_asset_wizard, delete_workspace_asset, import_asset_bytes,
+        import_asset_files, list_workspace_assets, optimize_assets_webp, rename_workspace_asset,
+        UploadedAssetBytes,
     },
+    codec_charx::parse_png_card,
     danbooru::{search_tags, validate_tags},
     diagnose::diagnose_workspace,
+    diff::diff_targets,
     simulate::{simulate_workspace, SimulateRequest},
+    uimori::{push_to_uimori, UimoriPushRequest},
     workspace::{
-        init_workspace, load_workspace, pack_from_dir, save_workspace, unpack_to_dir,
-        ArtifactKind, WorkspaceDocument,
+        init_workspace, load_workspace, materialize_workspace_files, pack_from_dir,
+        save_workspace_incremental, unpack_to_dir, ArtifactKind, WorkspaceDocument,
     },
 };
 
 struct WatcherState {
     watcher: Mutex<Option<RecommendedWatcher>>,
-    last_internal_save: Arc<Mutex<Instant>>,
+    snapshots: Mutex<HashMap<String, BTreeMap<String, Vec<u8>>>>,
+    self_writes: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl Default for WatcherState {
     fn default() -> Self {
         Self {
             watcher: Mutex::new(None),
-            last_internal_save: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10))),
+            snapshots: Mutex::new(HashMap::new()),
+            self_writes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+fn normalize_rel(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    if norm.is_empty() || norm.contains(".uifumi") || norm.ends_with(".tmp") {
+        return None;
+    }
+    Some(norm)
+}
+
+fn record_snapshot(state: &WatcherState, workspace_dir: &str, doc: &WorkspaceDocument) {
+    if let Ok(snap) = materialize_workspace_files(doc) {
+        if let Ok(mut guard) = state.snapshots.lock() {
+            guard.insert(workspace_dir.to_string(), snap);
         }
     }
 }
 
 fn start_watching(app: &AppHandle, state: &WatcherState, workspace_dir: &str) {
     let dir_owned = workspace_dir.to_string();
+    let root_path = PathBuf::from(workspace_dir);
     let app_handle = app.clone();
-    let last_save = Arc::clone(&state.last_internal_save);
+    let self_writes = Arc::clone(&state.self_writes);
     let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10)));
 
     let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else { return };
-        let relevant = event.paths.iter().any(|p| {
-            let s = p.to_string_lossy();
-            !s.contains(".uifumi") && !s.ends_with(".tmp")
-        });
-        if !relevant {
-            return;
-        }
-        if let Ok(saved_at) = last_save.lock() {
-            if saved_at.elapsed() < Duration::from_millis(400) {
-                return;
+        let now = Instant::now();
+        let mut external_paths: Vec<String> = Vec::new();
+
+        if let Ok(mut sw) = self_writes.lock() {
+            sw.retain(|_, ts| now.duration_since(*ts) < Duration::from_millis(800));
+            for p in &event.paths {
+                let Some(rel) = normalize_rel(&root_path, p) else {
+                    continue;
+                };
+                if let Some(ts) = sw.get(&rel) {
+                    if now.duration_since(*ts) < Duration::from_millis(600) {
+                        continue;
+                    }
+                }
+                external_paths.push(rel);
             }
         }
+
+        if external_paths.is_empty() {
+            return;
+        }
         if let Ok(mut emitted_at) = last_emit.lock() {
-            if emitted_at.elapsed() < Duration::from_millis(200) {
+            if emitted_at.elapsed() < Duration::from_millis(180) {
                 return;
             }
             *emitted_at = Instant::now();
         }
-        let _ = app_handle.emit("workspace:external-change", json!({ "workspaceDir": dir_owned }));
+        let _ = app_handle.emit(
+            "workspace:external-change",
+            json!({ "workspaceDir": dir_owned, "changedPaths": external_paths }),
+        );
     });
 
     if let Ok(mut watcher) = watcher_res {
@@ -82,6 +120,9 @@ fn open_archive_unpack(
 ) -> Result<Value, String> {
     let summary =
         unpack_to_dir(Path::new(&source_path), Path::new(&target_dir)).map_err(|e| e.to_string())?;
+    if let Ok(doc) = load_workspace(Path::new(&target_dir)) {
+        record_snapshot(&state, &target_dir, &doc);
+    }
     start_watching(&app, &state, &target_dir);
     serde_json::to_value(summary).map_err(|e| e.to_string())
 }
@@ -100,6 +141,7 @@ fn init_new_workspace(
         _ => ArtifactKind::Charx,
     };
     let doc = init_workspace(Path::new(&workspace_dir), k, &name).map_err(|e| e.to_string())?;
+    record_snapshot(&state, &workspace_dir, &doc);
     start_watching(&app, &state, &workspace_dir);
     serde_json::to_value(doc).map_err(|e| e.to_string())
 }
@@ -111,6 +153,7 @@ fn load_workspace_cmd(
     workspace_dir: String,
 ) -> Result<Value, String> {
     let doc = load_workspace(Path::new(&workspace_dir)).map_err(|e| e.to_string())?;
+    record_snapshot(&state, &workspace_dir, &doc);
     start_watching(&app, &state, &workspace_dir);
     serde_json::to_value(doc).map_err(|e| e.to_string())
 }
@@ -121,17 +164,49 @@ fn save_workspace_cmd(
     workspace_dir: String,
     document: WorkspaceDocument,
 ) -> Result<Value, String> {
-    if let Ok(mut saved_at) = state.last_internal_save.lock() {
-        *saved_at = Instant::now();
+    let baseline = state
+        .snapshots
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&workspace_dir).cloned());
+
+    let report =
+        save_workspace_incremental(Path::new(&workspace_dir), baseline.as_ref(), &document)
+            .map_err(|e| e.to_string())?;
+
+    let now = Instant::now();
+    if let Ok(mut sw) = state.self_writes.lock() {
+        for rel in report.written.iter().chain(report.deleted.iter()) {
+            sw.insert(rel.clone(), now);
+        }
     }
-    save_workspace(Path::new(&workspace_dir), &document).map_err(|e| e.to_string())?;
-    Ok(json!({ "ok": true }))
+    if let Ok(mut snaps) = state.snapshots.lock() {
+        snaps.insert(workspace_dir, report.snapshot);
+    }
+    Ok(json!({
+        "ok": true,
+        "written": report.written,
+        "deleted": report.deleted
+    }))
 }
 
 #[tauri::command]
 fn pack_workspace_cmd(workspace_dir: String, output_path: String) -> Result<Value, String> {
     let report =
         pack_from_dir(Path::new(&workspace_dir), Path::new(&output_path)).map_err(|e| e.to_string())?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn push_to_uimori_cmd(workspace_dir: String, request: UimoriPushRequest) -> Result<Value, String> {
+    let out = push_to_uimori(Path::new(&workspace_dir), &request).map_err(|e| e.to_string())?;
+    serde_json::to_value(out).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn diff_targets_cmd(left_path: String, right_path: String) -> Result<Value, String> {
+    let report =
+        diff_targets(Path::new(&left_path), Path::new(&right_path)).map_err(|e| e.to_string())?;
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
@@ -148,11 +223,18 @@ fn simulate_workspace_cmd(workspace_dir: String, request: SimulateRequest) -> Re
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn manage_assets_cmd(
     workspace_dir: String,
     action: String,
     target: Option<String>,
     custom_block: Option<String>,
+    source_paths: Option<Vec<String>>,
+    items: Option<Vec<UploadedAssetBytes>>,
+    convert_webp: Option<bool>,
+    subdir: Option<String>,
+    rel_path: Option<String>,
+    new_name: Option<String>,
 ) -> Result<Value, String> {
     let p = Path::new(&workspace_dir);
     match action.as_str() {
@@ -171,6 +253,35 @@ fn manage_assets_cmd(
             let block = apply_asset_wizard(p, t, custom_block.as_deref())
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "block": block }))
+        }
+        "import_files" => {
+            let paths = source_paths.unwrap_or_default();
+            let sub = subdir.as_deref().unwrap_or("other");
+            serde_json::to_value(
+                import_asset_files(p, &paths, sub, convert_webp.unwrap_or(false))
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())
+        }
+        "import_bytes" => {
+            let list = items.unwrap_or_default();
+            let sub = subdir.as_deref().unwrap_or("other");
+            serde_json::to_value(
+                import_asset_bytes(p, &list, sub, convert_webp.unwrap_or(false))
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())
+        }
+        "rename" => {
+            let rel = rel_path.ok_or_else(|| "rel_path가 필요합니다.".to_string())?;
+            let next = new_name.ok_or_else(|| "new_name이 필요합니다.".to_string())?;
+            let path = rename_workspace_asset(p, &rel, &next).map_err(|e| e.to_string())?;
+            Ok(json!({ "path": path }))
+        }
+        "delete" => {
+            let rel = rel_path.ok_or_else(|| "rel_path가 필요합니다.".to_string())?;
+            delete_workspace_asset(p, &rel).map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
         }
         other => Err(format!("지원하지 않는 에셋 작업입니다: {other}")),
     }
@@ -248,7 +359,7 @@ fn inspect_dropped_path_cmd(path: String) -> Value {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if matches!(ext.as_str(), "charx" | "risum" | "risup" | "png" | "json") {
+        if matches!(ext.as_str(), "charx" | "risum" | "risup" | "json") {
             let stem = p
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -260,6 +371,31 @@ fn inspect_dropped_path_cmd(path: String) -> Value {
                 "path": path,
                 "suggested_target_dir": suggested.to_string_lossy().to_string()
             });
+        }
+        if ext == "png" {
+            if let Ok(bytes) = fs::read(p) {
+                if parse_png_card(&bytes).is_ok() {
+                    let stem = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("workspace");
+                    let parent = p.parent().unwrap_or_else(|| Path::new("."));
+                    let suggested = parent.join(format!("{stem}-workspace"));
+                    return json!({
+                        "kind": "archive",
+                        "also_image": true,
+                        "path": path,
+                        "suggested_target_dir": suggested.to_string_lossy().to_string()
+                    });
+                }
+            }
+            return json!({ "kind": "image", "path": path });
+        }
+        if matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "mp3" | "ogg" | "mp4"
+        ) {
+            return json!({ "kind": "image", "path": path });
         }
     }
     json!({ "kind": "unknown", "path": path })
@@ -292,6 +428,20 @@ fn pick_path_cmd(
         )
         .pick_file()
         .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_asset_files_cmd() -> Vec<String> {
+    rfd::FileDialog::new()
+        .add_filter(
+            "이미지 및 미디어 에셋",
+            &["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "mp3", "ogg", "mp4"],
+        )
+        .pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
 }
 
 #[tauri::command]
@@ -336,6 +486,8 @@ pub fn run() {
             load_workspace_cmd,
             save_workspace_cmd,
             pack_workspace_cmd,
+            push_to_uimori_cmd,
+            diff_targets_cmd,
             diagnose_workspace_cmd,
             simulate_workspace_cmd,
             manage_assets_cmd,
@@ -344,6 +496,7 @@ pub fn run() {
             get_app_info_cmd,
             inspect_dropped_path_cmd,
             pick_path_cmd,
+            pick_asset_files_cmd,
             open_in_os,
         ])
         .run(tauri::generate_context!())

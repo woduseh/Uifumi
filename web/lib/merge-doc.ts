@@ -1,0 +1,182 @@
+import type { WorkspaceDocument } from './types';
+
+export interface MergeResult {
+  merged: WorkspaceDocument;
+  updatedLabels: string[];
+  conflicts: string[];
+}
+
+function deepEq(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function mergeKeyedArray<T>(
+  baseArr: T[],
+  currArr: T[],
+  diskArr: T[],
+  getKey: (item: T, idx: number) => string,
+  sectionLabel: string,
+  updatedLabels: string[],
+  conflicts: string[],
+): T[] {
+  if (deepEq(baseArr, currArr)) {
+    if (!deepEq(baseArr, diskArr)) updatedLabels.push(sectionLabel);
+    return diskArr;
+  }
+  if (deepEq(baseArr, diskArr)) {
+    return currArr;
+  }
+
+  const baseMap = new Map<string, T>();
+  baseArr.forEach((item, idx) => baseMap.set(getKey(item, idx), item));
+  const currMap = new Map<string, T>();
+  currArr.forEach((item, idx) => currMap.set(getKey(item, idx), item));
+  const diskMap = new Map<string, T>();
+  diskArr.forEach((item, idx) => diskMap.set(getKey(item, idx), item));
+
+  const out: T[] = [];
+  const emitted = new Set<string>();
+  let anyUpdated = false;
+
+  for (let i = 0; i < currArr.length; i++) {
+    const currItem = currArr[i];
+    const key = getKey(currItem, i);
+    emitted.add(key);
+    const baseItem = baseMap.get(key);
+    const diskItem = diskMap.get(key);
+
+    if (diskItem === undefined) {
+      // Removed on disk: drop if unchanged in GUI, otherwise keep GUI edits
+      if (baseItem !== undefined && deepEq(currItem, baseItem)) {
+        anyUpdated = true;
+        continue;
+      }
+      out.push(currItem);
+      continue;
+    }
+
+    if (baseItem !== undefined && deepEq(currItem, baseItem) && !deepEq(diskItem, baseItem)) {
+      out.push(diskItem);
+      anyUpdated = true;
+    } else if (
+      baseItem !== undefined &&
+      !deepEq(currItem, baseItem) &&
+      !deepEq(diskItem, baseItem) &&
+      !deepEq(currItem, diskItem)
+    ) {
+      conflicts.push(`${sectionLabel} (${key})`);
+      out.push(currItem);
+    } else {
+      out.push(currItem);
+    }
+  }
+
+  // Append newly added items from disk (e.g., created by external agent)
+  for (let i = 0; i < diskArr.length; i++) {
+    const diskItem = diskArr[i];
+    const key = getKey(diskItem, i);
+    if (!emitted.has(key) && !baseMap.has(key)) {
+      out.push(diskItem);
+      anyUpdated = true;
+    }
+  }
+
+  if (anyUpdated) updatedLabels.push(sectionLabel);
+  return out;
+}
+
+export function mergeExternalWorkspace(
+  base: WorkspaceDocument | null,
+  current: WorkspaceDocument,
+  disk: WorkspaceDocument,
+): MergeResult {
+  if (!base) {
+    return { merged: disk, updatedLabels: ['전체'], conflicts: [] };
+  }
+
+  const updatedLabels: string[] = [];
+  const conflicts: string[] = [];
+
+  const mergeScalar = <K extends keyof WorkspaceDocument>(
+    field: K,
+    label: string,
+  ): WorkspaceDocument[K] => {
+    const b = base[field];
+    const c = current[field];
+    const d = disk[field];
+    if (deepEq(c, b)) {
+      if (!deepEq(d, b)) updatedLabels.push(label);
+      return d;
+    }
+    if (!deepEq(d, b) && !deepEq(c, d)) {
+      conflicts.push(label);
+    }
+    return c;
+  };
+
+  const assetsChanged = !deepEq(current.assets, disk.assets);
+  if (assetsChanged) updatedLabels.push('에셋');
+
+  const merged: WorkspaceDocument = {
+    workspace_dir: disk.workspace_dir,
+    kind: disk.kind,
+    manifest: mergeScalar('manifest', 'uifumi.yaml'),
+    description: mergeScalar('description', '설명'),
+    first_message: mergeScalar('first_message', '첫 메시지'),
+    global_note: mergeScalar('global_note', '글로벌 노트'),
+    creator_notes: mergeScalar('creator_notes', '제작자 노트'),
+    example_message: mergeScalar('example_message', '예시 대화'),
+    variables: mergeScalar('variables', '기본 변수'),
+    toggles: mergeScalar('toggles', '토글'),
+    background_html: mergeScalar('background_html', '배경 스타일'),
+    greetings: mergeKeyedArray(
+      base.greetings,
+      current.greetings,
+      disk.greetings,
+      (g, i) => g.file_path || `greeting_${i}`,
+      '인사말',
+      updatedLabels,
+      conflicts,
+    ),
+    lorebook: mergeKeyedArray(
+      base.lorebook,
+      current.lorebook,
+      disk.lorebook,
+      (l, i) => l.file_path || l.id || `lore_${i}`,
+      '로어북',
+      updatedLabels,
+      conflicts,
+    ),
+    lua_sections: mergeKeyedArray(
+      base.lua_sections,
+      current.lua_sections,
+      disk.lua_sections,
+      (s, i) => s.name || `lua_${i}`,
+      'Lua',
+      updatedLabels,
+      conflicts,
+    ),
+    regex_scripts: mergeKeyedArray(
+      base.regex_scripts,
+      current.regex_scripts,
+      disk.regex_scripts,
+      (r, i) => r.file_path || r.comment || `regex_${i}`,
+      '정규식',
+      updatedLabels,
+      conflicts,
+    ),
+    trigger_scripts: mergeScalar('trigger_scripts', '트리거'),
+    prompts: mergeKeyedArray(
+      base.prompts,
+      current.prompts,
+      disk.prompts,
+      (p, i) => p.file_path || p.id || `prompt_${i}`,
+      '프롬프트',
+      updatedLabels,
+      conflicts,
+    ),
+    assets: disk.assets,
+  };
+
+  return { merged, updatedLabels, conflicts };
+}

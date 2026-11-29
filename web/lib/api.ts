@@ -2,10 +2,14 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import type {
   ArtifactKind,
   AssetEntry,
+  AssetImportReport,
   AssetWizardAnalysis,
+  DanbooruTagHit,
   DiagnosisReport,
+  DiffReport,
   PackReport,
   SimulateResult,
+  UimoriPushResult,
   WorkspaceDocument,
 } from './types';
 
@@ -26,6 +30,8 @@ async function callBackend<T>(command: string, args: Record<string, unknown>): P
       load_workspace: 'load_workspace_cmd',
       save_workspace: 'save_workspace_cmd',
       pack_workspace: 'pack_workspace_cmd',
+      push_to_uimori: 'push_to_uimori_cmd',
+      diff_targets: 'diff_targets_cmd',
       diagnose_workspace: 'diagnose_workspace_cmd',
       simulate_workspace: 'simulate_workspace_cmd',
       manage_assets: 'manage_assets_cmd',
@@ -64,11 +70,25 @@ export function loadWorkspace(workspaceDir: string) {
 }
 
 export function saveWorkspace(workspaceDir: string, document: WorkspaceDocument) {
-  return callBackend<{ ok: boolean }>('save_workspace', { workspaceDir, document });
+  return callBackend<{ ok: boolean; written?: string[]; deleted?: string[] }>('save_workspace', {
+    workspaceDir,
+    document,
+  });
 }
 
 export function packWorkspace(workspaceDir: string, outputPath: string) {
   return callBackend<PackReport>('pack_workspace', { workspaceDir, outputPath });
+}
+
+export function pushToUimori(
+  workspaceDir: string,
+  request: { base_url: string; access_token?: string; create_chat?: boolean },
+) {
+  return callBackend<UimoriPushResult>('push_to_uimori', { workspaceDir, request });
+}
+
+export function diffTargets(leftPath: string, rightPath: string) {
+  return callBackend<DiffReport>('diff_targets', { leftPath, rightPath });
 }
 
 export function diagnoseWorkspace(workspaceDir: string) {
@@ -82,6 +102,7 @@ export function simulateWorkspace(
     mode: string;
     user_name?: string;
     variables?: Record<string, string>;
+    toggles?: Record<string, string>;
     input_text?: string;
   },
 ) {
@@ -121,6 +142,57 @@ export function applyAssetWizard(
   });
 }
 
+export function importAssetFiles(
+  workspaceDir: string,
+  sourcePaths: string[],
+  convertWebp: boolean,
+  subdir = 'other',
+) {
+  return callBackend<AssetImportReport>('manage_assets', {
+    workspaceDir,
+    action: 'import_files',
+    sourcePaths,
+    convertWebp,
+    subdir,
+  });
+}
+
+export function importAssetBytes(
+  workspaceDir: string,
+  items: Array<{ filename: string; data_base64: string }>,
+  convertWebp: boolean,
+  subdir = 'other',
+) {
+  return callBackend<AssetImportReport>('manage_assets', {
+    workspaceDir,
+    action: 'import_bytes',
+    items,
+    convertWebp,
+    subdir,
+  });
+}
+
+export function renameAsset(workspaceDir: string, relPath: string, newName: string) {
+  return callBackend<{ path: string }>('manage_assets', {
+    workspaceDir,
+    action: 'rename',
+    relPath,
+    newName,
+  });
+}
+
+export function deleteAsset(workspaceDir: string, relPath: string) {
+  return callBackend<{ ok: boolean }>('manage_assets', {
+    workspaceDir,
+    action: 'delete',
+    relPath,
+  });
+}
+
+export function searchDanbooru(query: string, limit = 8) {
+  return callBackend<DanbooruTagHit[]>('search_danbooru', { query, limit });
+}
+
 export function openInOs(workspaceDir: string, target: 'explorer' | 'terminal' | 'antigravity') {
   return callBackend<{ ok: boolean }>('open_in_os', { workspaceDir, target });
 }
@@ -131,7 +203,8 @@ export function getAppInfo() {
 
 export function inspectDroppedPath(path: string) {
   return callBackend<{
-    kind: 'workspace' | 'archive' | 'folder' | 'unknown';
+    kind: 'workspace' | 'archive' | 'image' | 'folder' | 'unknown';
+    also_image?: boolean;
     path: string;
     suggested_target_dir?: string;
   }>('inspect_dropped_path', { path });
@@ -177,6 +250,12 @@ export async function pickPath(options: {
   });
 }
 
+export async function pickAssetFiles(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<string[]>('pick_asset_files_cmd', {});
+}
+
 export function assetUrl(workspaceDir: string, relPath: string): string {
   if (isTauriRuntime()) {
     const clean = `${workspaceDir.replace(/\\/g, '/')}/${relPath.replace(/^\/+/, '')}`;
@@ -187,12 +266,15 @@ export function assetUrl(workspaceDir: string, relPath: string): string {
 }
 
 export async function subscribeExternalChanges(
-  onChange: (workspaceDir: string) => void,
+  onChange: (workspaceDir: string, changedPaths?: string[]) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import('@tauri-apps/api/event');
-  const unlisten = await listen<{ workspaceDir: string }>('workspace:external-change', (ev) => {
-    if (ev.payload?.workspaceDir) onChange(ev.payload.workspaceDir);
-  });
+  const unlisten = await listen<{ workspaceDir: string; changedPaths?: string[] }>(
+    'workspace:external-change',
+    (ev) => {
+      if (ev.payload?.workspaceDir) onChange(ev.payload.workspaceDir, ev.payload.changedPaths);
+    },
+  );
   return unlisten;
 }

@@ -1,18 +1,42 @@
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+    process::Command,
+    sync::{Mutex, OnceLock},
+};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use uifumi_core::{
     assets::{
-        analyze_asset_wizard, apply_asset_wizard, list_workspace_assets, optimize_assets_webp,
+        analyze_asset_wizard, apply_asset_wizard, delete_workspace_asset, import_asset_bytes,
+        import_asset_files, list_workspace_assets, optimize_assets_webp, rename_workspace_asset,
+        UploadedAssetBytes,
     },
+    codec_charx::parse_png_card,
     danbooru::{search_tags, validate_tags},
     diagnose::diagnose_workspace,
+    diff::diff_targets,
     simulate::{simulate_workspace, SimulateRequest},
+    uimori::{push_to_uimori, UimoriPushRequest},
     workspace::{
-        init_workspace, load_workspace, pack_from_dir, save_workspace, unpack_to_dir,
-        ArtifactKind, WorkspaceDocument,
+        init_workspace, load_workspace, materialize_workspace_files, pack_from_dir,
+        save_workspace_incremental, unpack_to_dir, ArtifactKind, WorkspaceDocument,
     },
 };
+
+fn bridge_snapshots() -> &'static Mutex<HashMap<String, BTreeMap<String, Vec<u8>>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, BTreeMap<String, Vec<u8>>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn store_snapshot(dir: &str, doc: &WorkspaceDocument) {
+    if let Ok(snap) = materialize_workspace_files(doc) {
+        if let Ok(mut guard) = bridge_snapshots().lock() {
+            guard.insert(dir.to_string(), snap);
+        }
+    }
+}
 
 fn json_response(status: u16, value: Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(&value).unwrap_or_default();
@@ -87,8 +111,11 @@ fn dispatch_command(cmd: &str, body: Value) -> Result<Value, String> {
         "open_archive_unpack" => {
             let src = get_str("sourcePath")?;
             let dst = get_str("targetDir")?;
-            let summary = unpack_to_dir(Path::new(&src), Path::new(&dst))
-                .map_err(|e| e.to_string())?;
+            let summary =
+                unpack_to_dir(Path::new(&src), Path::new(&dst)).map_err(|e| e.to_string())?;
+            if let Ok(doc) = load_workspace(Path::new(&dst)) {
+                store_snapshot(&dst, &doc);
+            }
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
         "init_new_workspace" => {
@@ -101,11 +128,13 @@ fn dispatch_command(cmd: &str, body: Value) -> Result<Value, String> {
                 _ => ArtifactKind::Charx,
             };
             let doc = init_workspace(Path::new(&dir), kind, &name).map_err(|e| e.to_string())?;
+            store_snapshot(&dir, &doc);
             serde_json::to_value(doc).map_err(|e| e.to_string())
         }
         "load_workspace" => {
             let dir = get_str("workspaceDir")?;
             let doc = load_workspace(Path::new(&dir)).map_err(|e| e.to_string())?;
+            store_snapshot(&dir, &doc);
             serde_json::to_value(doc).map_err(|e| e.to_string())
         }
         "save_workspace" => {
@@ -116,14 +145,41 @@ fn dispatch_command(cmd: &str, body: Value) -> Result<Value, String> {
                 .ok_or_else(|| "document 파라미터가 필요합니다.".to_string())?;
             let doc: WorkspaceDocument =
                 serde_json::from_value(doc_val).map_err(|e| e.to_string())?;
-            save_workspace(Path::new(&dir), &doc).map_err(|e| e.to_string())?;
-            Ok(json!({ "ok": true }))
+            let baseline = bridge_snapshots()
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&dir).cloned());
+            let report = save_workspace_incremental(Path::new(&dir), baseline.as_ref(), &doc)
+                .map_err(|e| e.to_string())?;
+            if let Ok(mut guard) = bridge_snapshots().lock() {
+                guard.insert(dir, report.snapshot);
+            }
+            Ok(json!({
+                "ok": true,
+                "written": report.written,
+                "deleted": report.deleted
+            }))
         }
         "pack_workspace" => {
             let dir = get_str("workspaceDir")?;
             let out = get_str("outputPath")?;
             let report =
                 pack_from_dir(Path::new(&dir), Path::new(&out)).map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "push_to_uimori" => {
+            let dir = get_str("workspaceDir")?;
+            let req_val = body.get("request").cloned().unwrap_or_else(|| json!({}));
+            let req: UimoriPushRequest =
+                serde_json::from_value(req_val).map_err(|e| e.to_string())?;
+            let result = push_to_uimori(Path::new(&dir), &req).map_err(|e| e.to_string())?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        "diff_targets" => {
+            let left = get_str("leftPath")?;
+            let right = get_str("rightPath")?;
+            let report = diff_targets(Path::new(&left), Path::new(&right))
+                .map_err(|e| e.to_string())?;
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "diagnose_workspace" => {
@@ -142,17 +198,18 @@ fn dispatch_command(cmd: &str, body: Value) -> Result<Value, String> {
         "manage_assets" => {
             let dir = get_str("workspaceDir")?;
             let action = get_str("action")?;
+            let ws = Path::new(&dir);
             match action.as_str() {
                 "list" => serde_json::to_value(
-                    list_workspace_assets(Path::new(&dir)).map_err(|e| e.to_string())?,
+                    list_workspace_assets(ws).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string()),
                 "optimize_webp" => serde_json::to_value(
-                    optimize_assets_webp(Path::new(&dir)).map_err(|e| e.to_string())?,
+                    optimize_assets_webp(ws).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string()),
                 "analyze_wizard" => serde_json::to_value(
-                    analyze_asset_wizard(Path::new(&dir)).map_err(|e| e.to_string())?,
+                    analyze_asset_wizard(ws).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string()),
                 "apply_wizard" => {
@@ -161,9 +218,64 @@ fn dispatch_command(cmd: &str, body: Value) -> Result<Value, String> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("global_note");
                     let custom = body.get("customBlock").and_then(|v| v.as_str());
-                    let block = apply_asset_wizard(Path::new(&dir), target, custom)
-                        .map_err(|e| e.to_string())?;
+                    let block =
+                        apply_asset_wizard(ws, target, custom).map_err(|e| e.to_string())?;
                     Ok(json!({ "block": block }))
+                }
+                "import_files" => {
+                    let paths: Vec<String> = body
+                        .get("sourcePaths")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let convert_webp = body
+                        .get("convertWebp")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let subdir = body
+                        .get("subdir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("other");
+                    serde_json::to_value(
+                        import_asset_files(ws, &paths, subdir, convert_webp)
+                            .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())
+                }
+                "import_bytes" => {
+                    let items: Vec<UploadedAssetBytes> = serde_json::from_value(
+                        body.get("items").cloned().unwrap_or_else(|| json!([])),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let convert_webp = body
+                        .get("convertWebp")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let subdir = body
+                        .get("subdir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("other");
+                    serde_json::to_value(
+                        import_asset_bytes(ws, &items, subdir, convert_webp)
+                            .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())
+                }
+                "rename" => {
+                    let rel = get_str("relPath")?;
+                    let new_name = get_str("newName")?;
+                    let next_path =
+                        rename_workspace_asset(ws, &rel, &new_name).map_err(|e| e.to_string())?;
+                    Ok(json!({ "path": next_path }))
+                }
+                "delete" => {
+                    let rel = get_str("relPath")?;
+                    delete_workspace_asset(ws, &rel).map_err(|e| e.to_string())?;
+                    Ok(json!({ "ok": true }))
                 }
                 other => Err(format!("지원하지 않는 에셋 작업: {other}")),
             }
@@ -209,7 +321,7 @@ fn dispatch_command(cmd: &str, body: Value) -> Result<Value, String> {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(ext.as_str(), "charx" | "risum" | "risup" | "png" | "json") {
+                if matches!(ext.as_str(), "charx" | "risum" | "risup" | "json") {
                     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("workspace");
                     let parent = p.parent().unwrap_or_else(|| Path::new("."));
                     return Ok(json!({
@@ -217,6 +329,27 @@ fn dispatch_command(cmd: &str, body: Value) -> Result<Value, String> {
                         "path": raw,
                         "suggested_target_dir": parent.join(format!("{stem}-workspace")).to_string_lossy().to_string()
                     }));
+                }
+                if ext == "png" {
+                    if let Ok(bytes) = fs::read(p) {
+                        if parse_png_card(&bytes).is_ok() {
+                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("workspace");
+                            let parent = p.parent().unwrap_or_else(|| Path::new("."));
+                            return Ok(json!({
+                                "kind": "archive",
+                                "also_image": true,
+                                "path": raw,
+                                "suggested_target_dir": parent.join(format!("{stem}-workspace")).to_string_lossy().to_string()
+                            }));
+                        }
+                    }
+                    return Ok(json!({ "kind": "image", "path": raw }));
+                }
+                if matches!(
+                    ext.as_str(),
+                    "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "mp3" | "ogg" | "mp4"
+                ) {
+                    return Ok(json!({ "kind": "image", "path": raw }));
                 }
             }
             Ok(json!({ "kind": "unknown", "path": raw }))

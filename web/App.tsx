@@ -4,6 +4,7 @@ import { AssetsStudio } from './components/AssetsStudio';
 import { CodeEditor } from './components/CodeEditor';
 import { CommandPalette, type PaletteEntry } from './components/CommandPalette';
 import { DiagnosticsWorkspace } from './components/DiagnosticsWorkspace';
+import { DiffModal } from './components/DiffModal';
 import { EmptyWelcome } from './components/EmptyWelcome';
 import { GreetingsStudio } from './components/GreetingsStudio';
 import { LorebookStudio } from './components/LorebookStudio';
@@ -15,9 +16,11 @@ import { RisupStudio } from './components/RisupStudio';
 import { ScriptsStudio } from './components/ScriptsStudio';
 import { SectionRail } from './components/SectionRail';
 import { StudioHeader } from './components/StudioHeader';
+import { UimoriModal } from './components/UimoriModal';
 import {
   diagnoseWorkspace,
   getAppInfo,
+  importAssetFiles,
   initWorkspace,
   inspectDroppedPath,
   isTauriRuntime,
@@ -25,22 +28,26 @@ import {
   openInOs,
   packWorkspace,
   pickPath,
+  pushToUimori,
   saveWorkspace,
   subscribeDragDrop,
   subscribeExternalChanges,
   unpackArchive,
 } from './lib/api';
+import { mergeExternalWorkspace } from './lib/merge-doc';
 import type {
   ArtifactKind,
   DiagnosisReport,
   RecentWorkspace,
   StudioSection,
+  UimoriConfig,
   WorkspaceDocument,
 } from './lib/types';
 
 const RECENT_KEY = 'uifumi.recent.v1';
 const THEME_KEY = 'uifumi.theme.v1';
 const ONBOARDED_KEY = 'uifumi.onboarded.v1';
+const UIMORI_KEY = 'uifumi.uimori.v1';
 
 function readRecent(): RecentWorkspace[] {
   try {
@@ -54,6 +61,31 @@ function readRecent(): RecentWorkspace[] {
 function writeRecent(list: RecentWorkspace[]) {
   try {
     localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 12)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readUimoriConfig(): UimoriConfig {
+  try {
+    const raw = localStorage.getItem(UIMORI_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UimoriConfig>;
+      return {
+        url: parsed.url || 'http://127.0.0.1:4310',
+        accessToken: parsed.accessToken || '',
+        createChat: parsed.createChat ?? true,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { url: 'http://127.0.0.1:4310', accessToken: '', createChat: true };
+}
+
+function writeUimoriConfig(cfg: UimoriConfig) {
+  try {
+    localStorage.setItem(UIMORI_KEY, JSON.stringify(cfg));
   } catch {
     // ignore storage quota errors
   }
@@ -77,6 +109,12 @@ export function App() {
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [uimoriModalOpen, setUimoriModalOpen] = useState(false);
+  const [uimoriConfig, setUimoriConfig] = useState<UimoriConfig>(readUimoriConfig);
+  const [pushingUimori, setPushingUimori] = useState(false);
+  const [convertWebpOnImport, setConvertWebpOnImport] = useState(true);
+
   const [showFirstRunBanner, setShowFirstRunBanner] = useState(
     () => localStorage.getItem(ONBOARDED_KEY) !== '1',
   );
@@ -103,7 +141,12 @@ export function App() {
   const saveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const docRef = useRef<WorkspaceDocument | null>(null);
+  const baseDocRef = useRef<WorkspaceDocument | null>(null);
+  const sectionRef = useRef<StudioSection>(section);
+  const convertWebpRef = useRef<boolean>(convertWebpOnImport);
   docRef.current = doc;
+  sectionRef.current = section;
+  convertWebpRef.current = convertWebpOnImport;
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -175,6 +218,7 @@ export function App() {
       setErrorAlert(null);
       try {
         const loaded = await loadWorkspace(dir);
+        baseDocRef.current = loaded;
         setDoc(loaded);
         setOnboardingOpen(false);
         setDiagnosticsOpen(false);
@@ -205,18 +249,31 @@ export function App() {
     }
   }, [openWorkspaceDir]);
 
+  // 3-way external hot-merge: never clobber user typing, immediately adopt agent edits on other files
   useEffect(() => {
     let active = true;
     let cleanup = () => {};
     subscribeExternalChanges((changedDir) => {
       if (!active || !docRef.current) return;
-      if (docRef.current.workspace_dir === changedDir && saveState === 'saved') {
-        void loadWorkspace(changedDir).then((fresh) => {
-          setDoc(fresh);
-          void refreshDiagnosis(changedDir);
-          showToast('외부 편집기의 파일 변경사항을 반영했습니다.');
-        });
-      }
+      if (docRef.current.workspace_dir !== changedDir) return;
+      void loadWorkspace(changedDir)
+        .then((diskDoc) => {
+          if (!active || !docRef.current) return;
+          const res = mergeExternalWorkspace(baseDocRef.current, docRef.current, diskDoc);
+          baseDocRef.current = diskDoc;
+          if (res.updatedLabels.length > 0 || res.conflicts.length > 0) {
+            setDoc(res.merged);
+            void refreshDiagnosis(changedDir);
+            if (res.conflicts.length > 0) {
+              showToast(
+                `외부 변경 병합 완료 (편집 중 충돌 유지: ${res.conflicts.slice(0, 2).join(', ')})`,
+              );
+            } else {
+              showToast(`외부 변경사항을 실시간 반영했습니다 (${res.updatedLabels.join(', ')})`);
+            }
+          }
+        })
+        .catch(() => {});
     }).then((fn) => {
       cleanup = fn;
     });
@@ -224,24 +281,98 @@ export function App() {
       active = false;
       cleanup();
     };
-  }, [refreshDiagnosis, saveState, showToast]);
+  }, [refreshDiagnosis, showToast]);
+
+  const flushSave = useCallback(
+    async (targetDoc: WorkspaceDocument) => {
+      setSaveState('saving');
+      try {
+        await saveWorkspace(targetDoc.workspace_dir, targetDoc);
+        baseDocRef.current = targetDoc;
+        setSaveState('saved');
+        void refreshDiagnosis(targetDoc.workspace_dir);
+      } catch (err) {
+        setSaveState('dirty');
+        showNotice(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [refreshDiagnosis, showNotice],
+  );
+
+  const runPushToUimori = useCallback(
+    async (cfg: UimoriConfig) => {
+      const current = docRef.current;
+      if (!current) return;
+      setPushingUimori(true);
+      setErrorAlert(null);
+      try {
+        if (saveTimerRef.current !== null) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        await flushSave(current);
+        const res = await pushToUimori(current.workspace_dir, {
+          base_url: cfg.url,
+          access_token: cfg.accessToken || undefined,
+          create_chat: cfg.createChat,
+        });
+        setUimoriModalOpen(false);
+        showToast(
+          `Uimori 서재에 '${res.title}'을(를) 반영했습니다 (${(res.byte_size / 1024).toFixed(1)} KB).`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showNotice(msg, true);
+        if (msg.includes('401') || msg.includes('토큰') || msg.includes('연결하지 못했습니다')) {
+          setUimoriModalOpen(true);
+        }
+      } finally {
+        setPushingUimori(false);
+      }
+    },
+    [flushSave, showNotice, showToast],
+  );
 
   useEffect(() => {
     let cleanup = () => {};
     subscribeDragDrop(
       (paths) => {
-        const first = paths[0];
-        if (!first) return;
-        void inspectDroppedPath(first)
-          .then((info) => {
-            if (info.kind === 'workspace') {
-              void openWorkspaceDir(info.path);
-            } else if (info.kind === 'archive' && info.suggested_target_dir) {
+        if (!paths.length) return;
+        const currentDoc = docRef.current;
+        void Promise.all(paths.map((p) => inspectDroppedPath(p)))
+          .then(async (infos) => {
+            const first = infos[0];
+            if (!first) return;
+
+            const allImages = infos.every((i) => i.kind === 'image' || i.also_image);
+            if (currentDoc && (sectionRef.current === 'assets' || allImages)) {
+              const imagePaths = infos
+                .filter((i) => i.kind === 'image' || i.also_image)
+                .map((i) => i.path);
+              if (imagePaths.length > 0) {
+                const report = await importAssetFiles(
+                  currentDoc.workspace_dir,
+                  imagePaths,
+                  convertWebpRef.current,
+                );
+                const fresh = await loadWorkspace(currentDoc.workspace_dir);
+                baseDocRef.current = fresh;
+                setDoc(fresh);
+                void refreshDiagnosis(currentDoc.workspace_dir);
+                showToast(`에셋 ${report.imported.length}개를 공방에 입고했습니다.`);
+                return;
+              }
+            }
+
+            if (first.kind === 'workspace') {
+              void openWorkspaceDir(first.path);
+            } else if (first.kind === 'archive' && first.suggested_target_dir) {
               setDoc(null);
+              baseDocRef.current = null;
               setOnboardingOpen(false);
               setPrefillUnpack({
-                sourcePath: info.path,
-                targetDir: info.suggested_target_dir,
+                sourcePath: first.path,
+                targetDir: first.suggested_target_dir,
               });
               showToast('아카이브가 준비되었습니다. 해체하고 열기를 눌러 진행하세요.');
             } else {
@@ -257,22 +388,7 @@ export function App() {
       cleanup = fn;
     });
     return () => cleanup();
-  }, [openWorkspaceDir, showNotice, showToast]);
-
-  const flushSave = useCallback(
-    async (targetDoc: WorkspaceDocument) => {
-      setSaveState('saving');
-      try {
-        await saveWorkspace(targetDoc.workspace_dir, targetDoc);
-        setSaveState('saved');
-        void refreshDiagnosis(targetDoc.workspace_dir);
-      } catch (err) {
-        setSaveState('dirty');
-        showNotice(err instanceof Error ? err.message : String(err), true);
-      }
-    },
-    [refreshDiagnosis, showNotice],
-  );
+  }, [openWorkspaceDir, refreshDiagnosis, showNotice, showToast]);
 
   const mutateDoc = useCallback(
     (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => {
@@ -310,6 +426,9 @@ export function App() {
         if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
         void flushSave(docRef.current);
         showToast('변경사항을 저장했습니다.');
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        void runPushToUimori(uimoriConfig);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
         e.preventDefault();
         setPackModalOpen(true);
@@ -317,7 +436,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [flushSave, showToast]);
+  }, [flushSave, runPushToUimori, showToast, uimoriConfig]);
 
   const handleUnpack = async (sourcePath: string, targetDir: string) => {
     setBusy(true);
@@ -416,9 +535,11 @@ export function App() {
         previewOpen={previewMode !== 'closed'}
         diagnosticsOpen={diagnosticsOpen}
         onboardingOpen={onboardingOpen}
+        pushingUimori={pushingUimori}
         diagnosis={diagnosis}
         onGoHome={() => {
           setDoc(null);
+          baseDocRef.current = null;
           setPreviewMode('closed');
           setActiveGreetingIdx(-1);
           setDiagnosticsOpen(false);
@@ -442,6 +563,9 @@ export function App() {
           setOnboardingOpen((v) => !v);
         }}
         onOpenPalette={() => setPaletteOpen(true)}
+        onOpenDiff={() => setDiffModalOpen(true)}
+        onPushUimori={() => void runPushToUimori(uimoriConfig)}
+        onOpenUimoriSettings={() => setUimoriModalOpen(true)}
         onPack={() => setPackModalOpen(true)}
         onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
         onOpenExternal={(target) => {
@@ -502,6 +626,7 @@ export function App() {
       ) : previewMode === 'fullscreen' ? (
         <PreviewWorkspace
           doc={doc}
+          diagnosis={diagnosis}
           theme={theme}
           greetingIndex={activeGreetingIdx}
           onChangeGreetingIndex={setActiveGreetingIdx}
@@ -576,8 +701,11 @@ export function App() {
             {section === 'assets' && (
               <AssetsStudio
                 doc={doc}
+                convertWebpOnImport={convertWebpOnImport}
+                onChangeConvertWebp={setConvertWebpOnImport}
                 onReload={async () => {
                   const fresh = await loadWorkspace(doc.workspace_dir);
+                  baseDocRef.current = fresh;
                   setDoc(fresh);
                   void refreshDiagnosis(doc.workspace_dir);
                 }}
@@ -613,6 +741,32 @@ export function App() {
           onSelect={handleSelectPalette}
           onOpenDiagnostics={() => setDiagnosticsOpen(true)}
           onClose={() => setPaletteOpen(false)}
+        />
+      )}
+
+      {uimoriModalOpen && (
+        <UimoriModal
+          config={uimoriConfig}
+          busy={pushingUimori}
+          hasWorkspace={Boolean(doc)}
+          onSave={(next) => {
+            setUimoriConfig(next);
+            writeUimoriConfig(next);
+            showToast('Uimori 연결 설정을 저장했습니다.');
+          }}
+          onSaveAndPush={(next) => {
+            setUimoriConfig(next);
+            writeUimoriConfig(next);
+            void runPushToUimori(next);
+          }}
+          onClose={() => setUimoriModalOpen(false)}
+        />
+      )}
+
+      {diffModalOpen && (
+        <DiffModal
+          defaultLeftPath={doc?.workspace_dir ?? ''}
+          onClose={() => setDiffModalOpen(false)}
         />
       )}
 

@@ -6,7 +6,8 @@ use std::{
 };
 use uifumi_core::{
     assets::{
-        analyze_asset_wizard, apply_asset_wizard, list_workspace_assets, optimize_assets_webp,
+        analyze_asset_wizard, apply_asset_wizard, delete_workspace_asset, import_asset_files,
+        list_workspace_assets, optimize_assets_webp, rename_workspace_asset,
     },
     danbooru::{search_tags, validate_tags},
     diagnose::diagnose_workspace,
@@ -61,6 +62,7 @@ fn tool_definitions() -> Value {
                     "message": { "type": "string", "description": "유저 입력 메시지" },
                     "mode": { "type": "string", "description": "정규식 모드 (editdisplay | editoutput | editinput | editprocess)" },
                     "variables": { "type": "object", "description": "변수 오버라이드 맵" },
+                    "toggles": { "type": "object", "description": "토글 오버라이드 맵" },
                     "input_text": { "type": "string", "description": "변환 대상 원문 (생략 시 첫 메시지)" }
                 },
                 "required": ["workspace_dir"]
@@ -68,13 +70,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "risu_assets",
-            "description": "공방 에셋 목록 조회, 일괄 WebP 최적화, 에셋 출력식 마법사 분석 및 적용을 수행합니다.",
+            "description": "공방 에셋 목록 조회, 이미지 입고, 이름 변경, 삭제, 일괄 WebP 최적화, 출력식 마법사 분석 및 적용을 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace_dir": { "type": "string", "description": "공방 폴더 절대 경로" },
-                    "action": { "type": "string", "enum": ["list", "optimize_webp", "analyze_wizard", "apply_wizard"] },
-                    "target": { "type": "string", "enum": ["global_note", "lorebook"] }
+                    "action": { "type": "string", "enum": ["list", "optimize_webp", "analyze_wizard", "apply_wizard", "import", "rename", "delete"] },
+                    "target": { "type": "string", "enum": ["global_note", "lorebook"] },
+                    "source_paths": { "type": "array", "items": { "type": "string" } },
+                    "convert_webp": { "type": "boolean" },
+                    "rel_path": { "type": "string" },
+                    "new_name": { "type": "string" }
                 },
                 "required": ["workspace_dir", "action"]
             }
@@ -136,6 +142,17 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     );
                 }
             }
+            let mut toggles = BTreeMap::new();
+            if let Some(obj) = args.get("toggles").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    toggles.insert(
+                        k.clone(),
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| v.to_string()),
+                    );
+                }
+            }
             let req = SimulateRequest {
                 message: args
                     .get("message")
@@ -153,6 +170,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     .unwrap_or("User")
                     .to_string(),
                 variables,
+                toggles,
                 input_text: args
                     .get("input_text")
                     .and_then(|v| v.as_str())
@@ -184,6 +202,42 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                         .unwrap_or("global_note");
                     let block = apply_asset_wizard(ws, target, None).map_err(|e| e.to_string())?;
                     Ok(json!({ "applied": true, "target": target, "block": block }))
+                }
+                "import" => {
+                    let paths: Vec<String> = args
+                        .get("source_paths")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let convert = args
+                        .get("convert_webp")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let subdir = args
+                        .get("subdir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("other");
+                    serde_json::to_value(
+                        import_asset_files(ws, &paths, subdir, convert)
+                            .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())
+                }
+                "rename" => {
+                    let rel = str_arg("rel_path")?;
+                    let new_name = str_arg("new_name")?;
+                    let next_path =
+                        rename_workspace_asset(ws, rel, new_name).map_err(|e| e.to_string())?;
+                    Ok(json!({ "renamed": true, "path": next_path }))
+                }
+                "delete" => {
+                    let rel = str_arg("rel_path")?;
+                    delete_workspace_asset(ws, rel).map_err(|e| e.to_string())?;
+                    Ok(json!({ "deleted": true, "path": rel }))
                 }
                 other => Err(format!("지원하지 않는 에셋 액션입니다: {other}")),
             }
