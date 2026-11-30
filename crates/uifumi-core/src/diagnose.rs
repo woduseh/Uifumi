@@ -86,6 +86,377 @@ fn validate_js_regex_flags(flag: &str) -> Option<String> {
     None
 }
 
+fn is_valid_uimori_ref_image_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_alphanumeric() || matches!(bytes[0], b'_' | b'-');
+    first_ok
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
+}
+
+fn check_illustration_profiles(
+    profiles: &[serde_json::Value],
+    asset_keys: &HashSet<String>,
+    findings: &mut Vec<DiagnosticFinding>,
+) {
+    const FILE_LABEL: &str = "illustration-profiles.json";
+    const ALLOWED_PROFILE_KEYS: &[&str] = &[
+        "id",
+        "name",
+        "gender",
+        "appearance",
+        "referenceImageId",
+        "outfits",
+        "activeOutfitId",
+    ];
+    const ALLOWED_OUTFIT_KEYS: &[&str] = &["id", "label", "prompt", "parts"];
+    const ALLOWED_PARTS_KEYS: &[&str] = &["head", "top", "bottom", "legs", "feet"];
+
+    if profiles.len() > 32 {
+        findings.push(DiagnosticFinding {
+            section: "illustration_profiles".into(),
+            code: "illustration-profiles.invalid-schema".into(),
+            severity: Severity::Error,
+            file: FILE_LABEL.into(),
+            line: 1,
+            column: 1,
+            message: format!(
+                "우이모리 인물 외형 프로필은 최대 32개까지만 허용됩니다(현재 {}개).",
+                profiles.len()
+            ),
+        });
+    }
+
+    let mut seen_ids = HashSet::new();
+    for (idx, entry) in profiles.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            findings.push(DiagnosticFinding {
+                section: "illustration_profiles".into(),
+                code: "illustration-profiles.invalid-schema".into(),
+                severity: Severity::Error,
+                file: FILE_LABEL.into(),
+                line: 1,
+                column: 1,
+                message: format!("[{idx}] 항목은 JSON 객체여야 합니다."),
+            });
+            continue;
+        };
+
+        for k in obj.keys() {
+            if !ALLOWED_PROFILE_KEYS.contains(&k.as_str()) {
+                findings.push(DiagnosticFinding {
+                    section: "illustration_profiles".into(),
+                    code: "illustration-profiles.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: FILE_LABEL.into(),
+                    line: 1,
+                    column: 1,
+                    message: format!("[{idx}] 허용되지 않는 프로필 필드 '{k}'입니다."),
+                });
+            }
+        }
+
+        let pid = match obj.get("id").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 100 => {
+                if !seen_ids.insert(s.to_string()) {
+                    findings.push(DiagnosticFinding {
+                        section: "illustration_profiles".into(),
+                        code: "illustration-profiles.invalid-schema".into(),
+                        severity: Severity::Error,
+                        file: FILE_LABEL.into(),
+                        line: 1,
+                        column: 1,
+                        message: format!("중복된 인물 프로필 id '{s}'입니다."),
+                    });
+                }
+                s
+            }
+            _ => {
+                findings.push(DiagnosticFinding {
+                    section: "illustration_profiles".into(),
+                    code: "illustration-profiles.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: FILE_LABEL.into(),
+                    line: 1,
+                    column: 1,
+                    message: format!("[{idx}] 고유한 문자열 'id'(1..=100자)가 필요합니다."),
+                });
+                ""
+            }
+        };
+
+        match obj.get("name").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 200 => {}
+            _ => findings.push(DiagnosticFinding {
+                section: "illustration_profiles".into(),
+                code: "illustration-profiles.invalid-schema".into(),
+                severity: Severity::Error,
+                file: FILE_LABEL.into(),
+                line: 1,
+                column: 1,
+                message: format!(
+                    "인물 '{}'([{idx}])의 'name'(1..=200자)이 비어 있거나 잘못되었습니다.",
+                    pid
+                ),
+            }),
+        }
+
+        match obj.get("appearance").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 2000 => {}
+            _ => findings.push(DiagnosticFinding {
+                section: "illustration_profiles".into(),
+                code: "illustration-profiles.invalid-schema".into(),
+                severity: Severity::Error,
+                file: FILE_LABEL.into(),
+                line: 1,
+                column: 1,
+                message: format!(
+                    "인물 '{}'([{idx}])의 'appearance'(1..=2000자)가 비어 있거나 잘못되었습니다.",
+                    pid
+                ),
+            }),
+        }
+
+        if let Some(g_val) = obj.get("gender") {
+            let valid = g_val
+                .as_str()
+                .is_some_and(|g| matches!(g, "girl" | "boy" | "other"));
+            if !valid {
+                findings.push(DiagnosticFinding {
+                    section: "illustration_profiles".into(),
+                    code: "illustration-profiles.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: FILE_LABEL.into(),
+                    line: 1,
+                    column: 1,
+                    message: format!(
+                        "인물 '{}'([{idx}])의 'gender'는 'girl', 'boy', 'other' 중 하나여야 합니다.",
+                        pid
+                    ),
+                });
+            }
+        }
+
+        if let Some(ref_val) = obj.get("referenceImageId") {
+            match ref_val.as_str() {
+                Some(ref_id) if is_valid_uimori_ref_image_id(ref_id) => {
+                    let is_internal_id = ref_id
+                        .strip_prefix("image-")
+                        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+                    if !is_internal_id && !asset_keys.contains(ref_id) {
+                        findings.push(DiagnosticFinding {
+                            section: "illustration_profiles".into(),
+                            code: "illustration-profiles.missing-reference-image".into(),
+                            severity: Severity::Warning,
+                            file: FILE_LABEL.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "인물 '{}'의 referenceImageId '{ref_id}'에 해당하는 파일이 assets/ 폴더에 없습니다.",
+                                pid
+                            ),
+                        });
+                    }
+                }
+                _ => findings.push(DiagnosticFinding {
+                    section: "illustration_profiles".into(),
+                    code: "illustration-profiles.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: FILE_LABEL.into(),
+                    line: 1,
+                    column: 1,
+                    message: format!(
+                        "인물 '{}'([{idx}])의 'referenceImageId' 형식이 잘못되었습니다(영숫자·_·-·. 1..=64자).",
+                        pid
+                    ),
+                }),
+            }
+        }
+
+        let mut declared_outfit_ids = HashSet::new();
+        if let Some(outfits_val) = obj.get("outfits") {
+            let Some(outfits_arr) = outfits_val.as_array() else {
+                findings.push(DiagnosticFinding {
+                    section: "illustration_profiles".into(),
+                    code: "illustration-profiles.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: FILE_LABEL.into(),
+                    line: 1,
+                    column: 1,
+                    message: format!("인물 '{}'([{idx}])의 'outfits'는 배열이어야 합니다.", pid),
+                });
+                continue;
+            };
+            if outfits_arr.len() > 16 {
+                findings.push(DiagnosticFinding {
+                    section: "illustration_profiles".into(),
+                    code: "illustration-profiles.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: FILE_LABEL.into(),
+                    line: 1,
+                    column: 1,
+                    message: format!(
+                        "인물 '{}'의 복장 슬롯은 최대 16개까지만 허용됩니다(현재 {}개).",
+                        pid,
+                        outfits_arr.len()
+                    ),
+                });
+            }
+            for (oidx, o_entry) in outfits_arr.iter().enumerate() {
+                let Some(slot) = o_entry.as_object() else {
+                    findings.push(DiagnosticFinding {
+                        section: "illustration_profiles".into(),
+                        code: "illustration-profiles.invalid-schema".into(),
+                        severity: Severity::Error,
+                        file: FILE_LABEL.into(),
+                        line: 1,
+                        column: 1,
+                        message: format!(
+                            "인물 '{}'의 outfits[{oidx}]는 객체여야 합니다.",
+                            pid
+                        ),
+                    });
+                    continue;
+                };
+                for k in slot.keys() {
+                    if !ALLOWED_OUTFIT_KEYS.contains(&k.as_str()) {
+                        findings.push(DiagnosticFinding {
+                            section: "illustration_profiles".into(),
+                            code: "illustration-profiles.invalid-schema".into(),
+                            severity: Severity::Error,
+                            file: FILE_LABEL.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "인물 '{}'의 outfits[{oidx}]에 허용되지 않는 필드 '{k}'가 있습니다.",
+                                pid
+                            ),
+                        });
+                    }
+                }
+                let oid_ok = slot
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty() && s.chars().count() <= 100)
+                    .is_some_and(|s| declared_outfit_ids.insert(s.to_string()));
+                let label_ok = slot
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 100);
+                let prompt_ok = slot
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.chars().count() <= 1000);
+                if !oid_ok || !label_ok || !prompt_ok {
+                    findings.push(DiagnosticFinding {
+                        section: "illustration_profiles".into(),
+                        code: "illustration-profiles.invalid-schema".into(),
+                        severity: Severity::Error,
+                        file: FILE_LABEL.into(),
+                        line: 1,
+                        column: 1,
+                        message: format!(
+                            "인물 '{}'의 outfits[{oidx}]에는 고유한 id(<=100자), label(<=100자), prompt(<=1000자)가 필요합니다.",
+                            pid
+                        ),
+                    });
+                }
+                if let Some(parts_val) = slot.get("parts") {
+                    if let Some(parts_obj) = parts_val.as_object() {
+                        for (pk, pv) in parts_obj {
+                            if !ALLOWED_PARTS_KEYS.contains(&pk.as_str()) {
+                                let hint = if pk == "outer" {
+                                    " — 외투(outer)는 상의(top)에 병합해 주세요"
+                                } else {
+                                    ""
+                                };
+                                findings.push(DiagnosticFinding {
+                                    section: "illustration_profiles".into(),
+                                    code: "illustration-profiles.invalid-schema".into(),
+                                    severity: Severity::Error,
+                                    file: FILE_LABEL.into(),
+                                    line: 1,
+                                    column: 1,
+                                    message: format!(
+                                        "인물 '{}'의 outfits[{oidx}].parts 키 '{pk}'는 허용되지 않습니다(허용: head, top, bottom, legs, feet{hint}).",
+                                        pid
+                                    ),
+                                });
+                            } else if !pv.as_str().is_some_and(|s| s.chars().count() <= 500) {
+                                findings.push(DiagnosticFinding {
+                                    section: "illustration_profiles".into(),
+                                    code: "illustration-profiles.invalid-schema".into(),
+                                    severity: Severity::Error,
+                                    file: FILE_LABEL.into(),
+                                    line: 1,
+                                    column: 1,
+                                    message: format!(
+                                        "인물 '{}'의 outfits[{oidx}].parts.{pk}는 500자 이하 문자열이어야 합니다.",
+                                        pid
+                                    ),
+                                });
+                            }
+                        }
+                    } else {
+                        findings.push(DiagnosticFinding {
+                            section: "illustration_profiles".into(),
+                            code: "illustration-profiles.invalid-schema".into(),
+                            severity: Severity::Error,
+                            file: FILE_LABEL.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "인물 '{}'의 outfits[{oidx}].parts는 객체여야 합니다.",
+                                pid
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(active_val) = obj.get("activeOutfitId") {
+            match active_val.as_str() {
+                Some(aid) if aid.chars().count() <= 100 => {
+                    if !aid.trim().is_empty()
+                        && !declared_outfit_ids.is_empty()
+                        && !declared_outfit_ids.contains(aid)
+                    {
+                        findings.push(DiagnosticFinding {
+                            section: "illustration_profiles".into(),
+                            code: "illustration-profiles.unknown-active-outfit".into(),
+                            severity: Severity::Warning,
+                            file: FILE_LABEL.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "인물 '{}'의 activeOutfitId '{aid}'가 outfits 목록에 없습니다.",
+                                pid
+                            ),
+                        });
+                    }
+                }
+                _ => findings.push(DiagnosticFinding {
+                    section: "illustration_profiles".into(),
+                    code: "illustration-profiles.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: FILE_LABEL.into(),
+                    line: 1,
+                    column: 1,
+                    message: format!(
+                        "인물 '{}'([{idx}])의 'activeOutfitId'는 100자 이하 문자열이어야 합니다.",
+                        pid
+                    ),
+                }),
+            }
+        }
+    }
+}
+
 fn root_doc_labels(kind: ArtifactKind) -> (&'static str, &'static str) {
     match kind {
         ArtifactKind::Risup => ("main-prompt.md", "jailbreak.md"),
@@ -852,6 +1223,10 @@ fn diagnose_document_inner(
         c.lua_units.retain(|k, _| seen_lua_keys.contains(k));
     }
 
+    if let Some(ref profiles) = doc.illustration_profiles {
+        check_illustration_profiles(profiles, &asset_keys, &mut acc.findings);
+    }
+
     for trig in &doc.trigger_scripts {
         let Some(obj) = trig.as_object() else {
             continue;
@@ -1068,5 +1443,74 @@ mod tests {
             .collect();
         assert_eq!(var_warnings.len(), 1);
         assert!(var_warnings[0].message.contains("cv_riha_typo"));
+    }
+
+    #[test]
+    fn validates_illustration_profiles_schema_and_asset_links() {
+        let valid_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            assets: vec![AssetEntry {
+                path: "assets/other/image/Temaia_Default.webp".into(),
+                name: "Temaia_Default".into(),
+                ext: "webp".into(),
+                size_bytes: 512,
+                is_icon: false,
+            }],
+            illustration_profiles: Some(vec![serde_json::json!({
+                "id": "temaia",
+                "name": "테마이아",
+                "gender": "girl",
+                "appearance": "platinum-blonde hair, amber eyes",
+                "referenceImageId": "Temaia_Default",
+                "activeOutfitId": "SaintessGown",
+                "outfits": [{
+                    "id": "SaintessGown",
+                    "label": "성검 예복",
+                    "prompt": "lace veil, ivory halter gown",
+                    "parts": {
+                        "head": "lace veil",
+                        "top": "gold shawl, ivory halter gown"
+                    }
+                }]
+            })]),
+            ..Default::default()
+        };
+        let ok_rep = diagnose_document(&valid_doc);
+        assert!(ok_rep.ok, "findings={:?}", ok_rep.findings);
+        assert_eq!(ok_rep.warning_count, 0);
+
+        let invalid_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            illustration_profiles: Some(vec![serde_json::json!({
+                "id": "temaia",
+                "name": "테마이아",
+                "gender": "girl",
+                "appearance": "platinum-blonde hair",
+                "referenceImageId": "Missing_Stem",
+                "activeOutfitId": "WrongOutfit",
+                "outfits": [{
+                    "id": "SaintessGown",
+                    "label": "성검 예복",
+                    "prompt": "ivory gown",
+                    "parts": {
+                        "outer": "gold shawl"
+                    }
+                }]
+            })]),
+            ..Default::default()
+        };
+        let bad_rep = diagnose_document(&invalid_doc);
+        assert!(!bad_rep.ok);
+        assert!(bad_rep.findings.iter().any(|f| {
+            f.code == "illustration-profiles.invalid-schema" && f.message.contains("outer")
+        }));
+        assert!(bad_rep
+            .findings
+            .iter()
+            .any(|f| f.code == "illustration-profiles.missing-reference-image"));
+        assert!(bad_rep
+            .findings
+            .iter()
+            .any(|f| f.code == "illustration-profiles.unknown-active-outfit"));
     }
 }
