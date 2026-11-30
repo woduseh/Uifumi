@@ -336,3 +336,26 @@ proptest! {
         prop_assert_eq!(fs::read_to_string(&fm_path).unwrap(), disk_msg);
     }
 }
+
+#[test]
+fn risup_preserves_whitespace_only_optional_text_fields() {
+    let archive = RisupArchive {
+        preset: json!({
+            "name": " ",
+            "mainPrompt": " ",
+            "jailbreak": "\n",
+            "globalNote": "  ",
+            "temperature": 80,
+            "maxContext": 4096,
+            "maxResponse": 512,
+        }),
+        envelope_extras: serde_json::Map::new(),
+        compression_mode: RisupCompressionMode::Gzip,
+    };
+    let encoded = build_risup(&archive).unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let risup_path = stage.path().join("ws.risup");
+    fs::write(&risup_path, &encoded).unwrap();
+    let report = verify_archive_roundtrip(&risup_path).unwrap();
+    assert!(report.ok, "whitespace-only risup drift: {:?}", report.drifts);
+}

@@ -29,7 +29,7 @@ fn put_text_if_nonempty(
     keep_if_empty: bool,
 ) {
     let lf = normalize_lf(content);
-    if !keep_if_empty && lf.trim().is_empty() {
+    if !keep_if_empty && lf.is_empty() {
         return;
     }
     files.insert(rel.to_string(), lf.into_bytes());
