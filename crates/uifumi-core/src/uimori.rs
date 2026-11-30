@@ -3,7 +3,8 @@ use crate::{
         normalize_zip_path, reconcile_card_assets, resolve_local_asset_path, CharxAsset,
     },
     codec_risup::strip_sensitive_keys,
-    sha256_hex,
+    diagnose::parallel_map,
+    sha256_file_hex, sha256_hex,
     workspace::{
         build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, load_workspace,
         pack_to_bytes, read_raw_sidecar, scan_assets, unpack_bytes_to_dir, write_atomic,
@@ -18,7 +19,11 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use ureq::{
     tls::{RootCerts, TlsConfig, TlsProvider},
@@ -37,6 +42,17 @@ pub struct UimoriPushRequest {
     pub access_token: Option<String>,
     #[serde(default = "default_create_chat")]
     pub create_chat: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub force_rehash: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssetStatEntry {
+    pub size: u64,
+    pub mtime_sec: u64,
+    pub mtime_nsec: u32,
+    pub sha256: String,
 }
 
 fn default_create_chat() -> bool {
@@ -71,6 +87,9 @@ pub struct UimoriLinkState {
     #[serde(default)]
     #[cfg_attr(test, ts(type = "Record<string, string>"))]
     pub asset_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(test, ts(skip))]
+    pub asset_stats: BTreeMap<String, AssetStatEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,17 +357,86 @@ fn validate_path_segment(id: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn compute_workspace_asset_hashes(workspace_dir: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    if let Ok(assets) = scan_assets(workspace_dir) {
-        for a in assets {
-            let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if let Ok(bytes) = fs::read(&full) {
-                out.insert(a.path, sha256_hex(&bytes));
+const RACY_STAT_WINDOW_NS: u128 = 50_000_000;
+
+fn file_mtime_parts(meta: &fs::Metadata) -> Option<(u64, u32)> {
+    let dur = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn system_now_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+pub fn compute_workspace_asset_hashes_with_cache(
+    workspace_dir: &Path,
+    prev_stats: Option<&BTreeMap<String, AssetStatEntry>>,
+    force_rehash: bool,
+) -> (BTreeMap<String, String>, BTreeMap<String, AssetStatEntry>) {
+    let Ok(assets) = scan_assets(workspace_dir) else {
+        return (BTreeMap::new(), BTreeMap::new());
+    };
+    let now_ns = system_now_ns();
+    let mut hashes = BTreeMap::new();
+    let mut next_stats = BTreeMap::new();
+    let mut to_hash: Vec<(String, PathBuf, u64, u64, u32)> = Vec::new();
+
+    for a in assets {
+        let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let Ok(meta) = fs::metadata(&full) else {
+            continue;
+        };
+        let size = meta.len();
+        let (mtime_sec, mtime_nsec) = file_mtime_parts(&meta).unwrap_or((0, 0));
+        let mtime_ns = (mtime_sec as u128) * 1_000_000_000 + (mtime_nsec as u128);
+        let is_racy = now_ns.saturating_sub(mtime_ns) < RACY_STAT_WINDOW_NS;
+
+        if !force_rehash && !is_racy {
+            if let Some(cached) = prev_stats.and_then(|m| m.get(&a.path)) {
+                if cached.size == size
+                    && cached.mtime_sec == mtime_sec
+                    && cached.mtime_nsec == mtime_nsec
+                    && !cached.sha256.is_empty()
+                {
+                    hashes.insert(a.path.clone(), cached.sha256.clone());
+                    next_stats.insert(a.path, cached.clone());
+                    continue;
+                }
             }
         }
+        to_hash.push((a.path, full, size, mtime_sec, mtime_nsec));
     }
-    out
+
+    let computed: Vec<Option<(String, AssetStatEntry)>> =
+        parallel_map(&to_hash, |(rel, full, size, mtime_sec, mtime_nsec)| {
+            let sha = sha256_file_hex(full).ok()?;
+            Some((
+                rel.clone(),
+                AssetStatEntry {
+                    size: *size,
+                    mtime_sec: *mtime_sec,
+                    mtime_nsec: *mtime_nsec,
+                    sha256: sha,
+                },
+            ))
+        });
+
+    for item in computed.into_iter().flatten() {
+        hashes.insert(item.0.clone(), item.1.sha256.clone());
+        next_stats.insert(item.0, item.1);
+    }
+
+    (hashes, next_stats)
+}
+
+pub fn compute_workspace_asset_hashes(workspace_dir: &Path) -> BTreeMap<String, String> {
+    let existing = get_uimori_link(workspace_dir);
+    let prev = existing.as_ref().map(|l| &l.asset_stats);
+    let (hashes, _) = compute_workspace_asset_hashes_with_cache(workspace_dir, prev, false);
+    hashes
 }
 
 pub fn get_uimori_link(workspace_dir: &Path) -> Option<UimoriLinkState> {
@@ -683,7 +771,7 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     let byte_size = resp.body.len() as u64;
 
     let summary = unpack_bytes_to_dir(ext, &req.target_id, &resp.body, target_dir)?;
-    let asset_hashes = compute_workspace_asset_hashes(target_dir);
+    let (asset_hashes, asset_stats) = compute_workspace_asset_hashes_with_cache(target_dir, None, true);
 
     save_uimori_link(
         target_dir,
@@ -698,6 +786,7 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
             title: summary.name.clone(),
             last_revision: revision,
             asset_hashes,
+            asset_stats,
         },
     )?;
 
@@ -813,30 +902,157 @@ fn sync_content_assets_in_place(
         pending_reads.insert(asset.path.clone(), (sha, bytes));
     }
 
-    let mut uploaded_blobs: HashMap<String, (String, String)> = HashMap::new();
+    let mut unique_uploads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen_shas: HashSet<String> = HashSet::new();
     for (sha, bytes) in pending_reads.values() {
-        if uploaded_blobs.contains_key(sha) {
-            continue;
+        if seen_shas.insert(sha.clone()) {
+            unique_uploads.push((sha.clone(), bytes.clone()));
         }
-        let resp = client.post_json(
-            "/api/package-image-blobs",
-            &json!({ "base64": B64.encode(bytes) }),
-        )?;
-        if resp.status == 400 {
-            return Ok(None);
+    }
+
+    let mut uploaded_blobs: HashMap<String, (String, String)> = HashMap::new();
+    if unique_uploads.len() <= 1 {
+        for (sha, bytes) in &unique_uploads {
+            let resp = client.post_json(
+                "/api/package-image-blobs",
+                &json!({ "base64": B64.encode(bytes) }),
+            )?;
+            if resp.status == 400 {
+                return Ok(None);
+            }
+            let parsed = parse_json_or_err(&resp, "에셋 이미지 업로드")?;
+            let hash = parsed
+                .get("hash")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    UifumiError::Format("Uimori 이미지 업로드 응답에 hash가 없습니다.".into())
+                })?
+                .to_string();
+            let mime = parsed
+                .get("mime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/webp")
+                .to_string();
+            uploaded_blobs.insert(sha.clone(), (hash, mime));
         }
-        let parsed = parse_json_or_err(&resp, "에셋 이미지 업로드")?;
-        let hash = parsed
-            .get("hash")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| UifumiError::Format("Uimori 이미지 업로드 응답에 hash가 없습니다.".into()))?
-            .to_string();
-        let mime = parsed
-            .get("mime")
-            .and_then(|v| v.as_str())
-            .unwrap_or("image/webp")
-            .to_string();
-        uploaded_blobs.insert(sha.clone(), (hash, mime));
+    } else {
+        let base_url = client.base.clone();
+        let origin = client.origin.clone();
+        let cookie_hdr = client.cookie_header();
+        let workers = unique_uploads.len().min(4);
+        let next_idx = AtomicUsize::new(0);
+        type UploadOutcome = Result<Option<(String, String, String)>>;
+        let results: Mutex<Vec<UploadOutcome>> =
+            Mutex::new(Vec::with_capacity(unique_uploads.len()));
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let base_url = base_url.clone();
+                let origin = origin.clone();
+                let cookie_hdr = cookie_hdr.clone();
+                let uploads_ref = &unique_uploads;
+                let next_ref = &next_idx;
+                let results_ref = &results;
+                s.spawn(move || {
+                    let tls_config = TlsConfig::builder()
+                        .provider(TlsProvider::NativeTls)
+                        .root_certs(RootCerts::PlatformVerifier)
+                        .build();
+                    let agent: Agent = Agent::config_builder()
+                        .tls_config(tls_config)
+                        .http_status_as_error(false)
+                        .timeout_connect(Some(Duration::from_secs(10)))
+                        .timeout_global(Some(Duration::from_secs(120)))
+                        .build()
+                        .into();
+                    let url = format!("{base_url}/api/package-image-blobs");
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= uploads_ref.len() {
+                            break;
+                        }
+                        let (sha, bytes) = &uploads_ref[i];
+                        let payload = match serde_json::to_vec(&json!({ "base64": B64.encode(bytes) })) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                if let Ok(mut g) = results_ref.lock() {
+                                    g.push(Err(e.into()));
+                                }
+                                break;
+                            }
+                        };
+                        let mut req = agent
+                            .post(&url)
+                            .header("Origin", &origin)
+                            .header("Content-Type", "application/json");
+                        if let Some(ref c) = cookie_hdr {
+                            req = req.header("Cookie", c);
+                        }
+                        let outcome = match req.send(&payload) {
+                            Ok(resp) => {
+                                let status = resp.status().as_u16();
+                                let headers = UimoriClient::collect_headers(&resp);
+                                match resp
+                                    .into_body()
+                                    .with_config()
+                                    .limit(64 * 1024 * 1024)
+                                    .read_to_vec()
+                                {
+                                    Ok(body) => {
+                                        let http_resp = HttpBytesResponse {
+                                            status,
+                                            body,
+                                            headers,
+                                        };
+                                        if http_resp.status == 400 {
+                                            Ok(None)
+                                        } else {
+                                            parse_json_or_err(&http_resp, "에셋 이미지 업로드")
+                                                .and_then(|parsed| {
+                                                    let hash = parsed
+                                                        .get("hash")
+                                                        .and_then(|v| v.as_str())
+                                                        .ok_or_else(|| {
+                                                            UifumiError::Format(
+                                                                "Uimori 이미지 업로드 응답에 hash가 없습니다."
+                                                                    .into(),
+                                                            )
+                                                        })?
+                                                        .to_string();
+                                                    let mime = parsed
+                                                        .get("mime")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("image/webp")
+                                                        .to_string();
+                                                    Ok(Some((sha.clone(), hash, mime)))
+                                                })
+                                        }
+                                    }
+                                    Err(e) => Err(UifumiError::Format(format!(
+                                        "Uimori 응답 읽기 실패 ({url}): {e}"
+                                    ))),
+                                }
+                            }
+                            Err(e) => Err(UifumiError::Format(format!(
+                                "Uimori 서버에 연결하지 못했습니다 ({url}): {e}"
+                            ))),
+                        };
+                        if let Ok(mut g) = results_ref.lock() {
+                            g.push(outcome);
+                        }
+                    }
+                });
+            }
+        });
+
+        for item in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            match item? {
+                Some((sha, hash, mime)) => {
+                    uploaded_blobs.insert(sha, (hash, mime));
+                }
+                None => return Ok(None),
+            }
+        }
     }
 
     let mut next_images: Vec<Value> = Vec::new();
@@ -1091,6 +1307,7 @@ fn try_in_place_sync(
     workspace_dir: &Path,
     link: &UimoriLinkState,
     current_hashes: &BTreeMap<String, String>,
+    current_stats: &BTreeMap<String, AssetStatEntry>,
 ) -> Result<Option<UimoriPushResult>> {
     validate_path_segment(&link.target_id, "Uimori 링크")?;
     let doc = load_workspace(workspace_dir)?;
@@ -1158,6 +1375,7 @@ fn try_in_place_sync(
                     title: doc.manifest.name.clone(),
                     last_revision: next_rev,
                     asset_hashes: current_hashes.clone(),
+                    asset_stats: current_stats.clone(),
                 },
             )?;
 
@@ -1344,6 +1562,7 @@ fn try_in_place_sync(
                     title: doc.manifest.name.clone(),
                     last_revision: next_rev,
                     asset_hashes: current_hashes.clone(),
+                    asset_stats: current_stats.clone(),
                 },
             )?;
 
@@ -1365,14 +1584,22 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
     let mut client = UimoriClient::new(&req.base_url)?;
     client.ensure_authenticated(req.access_token.as_deref())?;
 
-    let asset_hashes = compute_workspace_asset_hashes(workspace_dir);
     let existing_link = get_uimori_link(workspace_dir);
+    let prev_stats = existing_link.as_ref().map(|l| &l.asset_stats);
+    let (asset_hashes, asset_stats) =
+        compute_workspace_asset_hashes_with_cache(workspace_dir, prev_stats, req.force_rehash);
     let same_server_link = existing_link
         .as_ref()
         .filter(|l| l.base_url.trim_end_matches('/') == client.base);
 
     if let Some(link) = same_server_link {
-        if let Some(in_place) = try_in_place_sync(&mut client, workspace_dir, link, &asset_hashes)? {
+        if let Some(in_place) = try_in_place_sync(
+            &mut client,
+            workspace_dir,
+            link,
+            &asset_hashes,
+            &asset_stats,
+        )? {
             return Ok(in_place);
         }
     }
@@ -1459,6 +1686,7 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                         title: title.clone(),
                         last_revision: Some(1),
                         asset_hashes,
+                        asset_stats,
                     },
                 );
             }
@@ -1531,6 +1759,7 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                         title: title.clone(),
                         last_revision: rev,
                         asset_hashes,
+                        asset_stats,
                     },
                 );
             }
@@ -1652,6 +1881,7 @@ mod tests {
                 base_url: base_url.clone(),
                 access_token: Some("secret-test-token".into()),
                 create_chat: true,
+                force_rehash: false,
             },
         )
         .unwrap();
@@ -1669,6 +1899,7 @@ mod tests {
                 base_url,
                 access_token: Some("secret-test-token".into()),
                 create_chat: true,
+                force_rehash: false,
             },
         )
         .unwrap();
@@ -1801,6 +2032,7 @@ mod tests {
                 title: "AssetBot".into(),
                 last_revision: Some(1),
                 asset_hashes: initial_hashes,
+                asset_stats: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -1925,6 +2157,7 @@ mod tests {
                 base_url: base_url.clone(),
                 access_token: None,
                 create_chat: false,
+                force_rehash: false,
             },
         )
         .unwrap();
@@ -1941,6 +2174,7 @@ mod tests {
                 base_url,
                 access_token: None,
                 create_chat: false,
+                force_rehash: false,
             },
         )
         .unwrap();
@@ -1985,6 +2219,7 @@ mod tests {
                 title: "고서관".into(),
                 last_revision: Some(5),
                 asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -2035,6 +2270,7 @@ mod tests {
                 title: "MockPreset".into(),
                 last_revision: Some(1),
                 asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -2070,11 +2306,48 @@ mod tests {
                 base_url,
                 access_token: None,
                 create_chat: false,
+                force_rehash: false,
             },
         )
         .unwrap_err();
         handle.join().unwrap();
         assert!(err.to_string().contains("400"));
         assert_eq!(get_uimori_link(dir).unwrap().target_id, "preset_existing");
+    }
+
+    #[test]
+    fn asset_stat_cache_reuses_old_entries_and_honors_force_rehash() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "CacheBot").unwrap();
+        let other = dir.join("assets").join("other");
+        fs::create_dir_all(&other).unwrap();
+        let img_path = other.join("sample.png");
+        fs::write(&img_path, b"payload-v1").unwrap();
+
+        std::thread::sleep(Duration::from_millis(80));
+        let (hashes1, stats1) = compute_workspace_asset_hashes_with_cache(dir, None, false);
+        let rel = "assets/other/sample.png";
+        let real_hash = hashes1.get(rel).unwrap().clone();
+        assert_eq!(stats1.get(rel).unwrap().sha256, real_hash);
+
+        let mut poisoned_stats = stats1.clone();
+        poisoned_stats.get_mut(rel).unwrap().sha256 = "cached_sentinel".into();
+
+        let (hashes_cached, _) =
+            compute_workspace_asset_hashes_with_cache(dir, Some(&poisoned_stats), false);
+        assert_eq!(
+            hashes_cached.get(rel).map(String::as_str),
+            Some("cached_sentinel"),
+            "unchanged aged file must reuse stat cache without re-reading"
+        );
+
+        let (hashes_forced, _) =
+            compute_workspace_asset_hashes_with_cache(dir, Some(&poisoned_stats), true);
+        assert_eq!(
+            hashes_forced.get(rel).map(String::as_str),
+            Some(real_hash.as_str()),
+            "force_rehash must bypass stat cache"
+        );
     }
 }

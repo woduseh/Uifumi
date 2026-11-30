@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
-use uifumi_core::session::StudioSession;
+use uifumi_core::{assets::get_or_create_thumbnail, session::StudioSession};
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -315,6 +315,49 @@ fn handle_request(mut req: Request, session: &StudioSession) {
             Ok(bytes) => {
                 let mut resp = Response::from_data(bytes);
                 if let Ok(h) = Header::from_bytes("Content-Type", content_type_for_ext(&rel)) {
+                    resp = resp.with_header(h);
+                }
+                let _ = req.respond(attach_cors(resp, origin_ref));
+            }
+            Err(_) => {
+                let _ = req.respond(attach_cors(Response::empty(404), origin_ref));
+            }
+        }
+        return;
+    }
+
+    if path_only == "/api/thumb" {
+        if req.method() != &Method::Get {
+            let _ = req.respond(json_response(
+                405,
+                json!({ "error": "GET 메서드만 허용됩니다." }),
+                origin_ref,
+            ));
+            return;
+        }
+        let ws = parse_query_param(&url, "workspace").unwrap_or_default();
+        let rel = parse_query_param(&url, "path").unwrap_or_default();
+        if ws.is_empty() || !is_safe_rel_asset_path(&rel) {
+            let _ = req.respond(attach_cors(Response::empty(400), origin_ref));
+            return;
+        }
+        let ws_path = Path::new(&ws);
+        let full = ws_path.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !session.is_path_within_opened_root(ws_path, &full) {
+            let _ = req.respond(json_response(
+                403,
+                json!({ "error": "열려 있는 작업 폴더 밖의 에셋에는 접근할 수 없습니다." }),
+                origin_ref,
+            ));
+            return;
+        }
+        match get_or_create_thumbnail(ws_path, &rel) {
+            Ok((bytes, mime)) => {
+                let mut resp = Response::from_data(bytes);
+                if let Ok(h) = Header::from_bytes("Content-Type", mime) {
+                    resp = resp.with_header(h);
+                }
+                if let Ok(h) = Header::from_bytes("Cache-Control", "public, max-age=3600") {
                     resp = resp.with_header(h);
                 }
                 let _ = req.respond(attach_cors(resp, origin_ref));

@@ -35,6 +35,25 @@ interface LorebookStudioProps {
   onJumpFile: (file: string, line?: number) => void;
 }
 
+const LORE_ROW_HEIGHT = 58;
+const LORE_FOLDER_HEIGHT = 42;
+const LORE_ROW_GAP = 3;
+const LORE_FOLDER_TOP_GAP = 6;
+
+function findFirstVisibleIndex(tops: number[], heights: number[], scrollTop: number): number {
+  let lo = 0;
+  let hi = tops.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (tops[mid] + heights[mid] < scrollTop) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 export function LorebookStudio({
   doc,
   focusRequest,
@@ -50,7 +69,10 @@ export function LorebookStudio({
   );
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ index: number; pos: DropPosition } | null>(null);
+  const [listScrollTop, setListScrollTop] = useState(0);
+  const [listViewportHeight, setListViewportHeight] = useState(640);
   const lastFocusNonceRef = useRef<number | null>(null);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
 
   const masterPane = useResizablePane({
     storageKey: 'uifumi.pane.master.v1',
@@ -61,13 +83,18 @@ export function LorebookStudio({
   });
 
   useEffect(() => {
-    if (!focusRequest || focusRequest.nonce === lastFocusNonceRef.current) return;
-    const idx = doc.lorebook.findIndex((item) => item.file_path === focusRequest.file);
-    if (idx >= 0) {
-      lastFocusNonceRef.current = focusRequest.nonce;
-      setSelectedIdx(idx);
-    }
-  }, [focusRequest, doc.lorebook]);
+    const el = listScrollRef.current;
+    if (!el) return;
+    const sync = () => {
+      const h = el.clientHeight || 640;
+      setListViewportHeight((prev) => (prev === h ? prev : h));
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const folders = useMemo(
     () => doc.lorebook.filter((item) => item.mode === 'folder'),
@@ -87,6 +114,66 @@ export function LorebookStudio({
         );
       });
   }, [doc.lorebook, query]);
+
+  const listLayout = useMemo(() => {
+    const tops: number[] = [];
+    const heights: number[] = [];
+    let y = 0;
+    for (let i = 0; i < visibleEntries.length; i += 1) {
+      const isFolder = visibleEntries[i].item.mode === 'folder';
+      if (isFolder && i > 0) {
+        y += LORE_FOLDER_TOP_GAP;
+      }
+      const h = isFolder ? LORE_FOLDER_HEIGHT : LORE_ROW_HEIGHT;
+      tops.push(y);
+      heights.push(h);
+      y += h + LORE_ROW_GAP;
+    }
+    return { tops, heights, totalHeight: Math.max(0, y - LORE_ROW_GAP) };
+  }, [visibleEntries]);
+
+  useEffect(() => {
+    if (!focusRequest || focusRequest.nonce === lastFocusNonceRef.current) return;
+    const idx = doc.lorebook.findIndex((item) => item.file_path === focusRequest.file);
+    if (idx >= 0) {
+      lastFocusNonceRef.current = focusRequest.nonce;
+      setSelectedIdx(idx);
+      const visIdx = visibleEntries.findIndex((entry) => entry.index === idx);
+      const el = listScrollRef.current;
+      if (el && visIdx >= 0) {
+        const top = listLayout.tops[visIdx];
+        const bottom = top + listLayout.heights[visIdx];
+        if (top < el.scrollTop || bottom > el.scrollTop + el.clientHeight) {
+          el.scrollTop = Math.max(0, top - 24);
+          setListScrollTop(el.scrollTop);
+        }
+      }
+    }
+  }, [focusRequest, doc.lorebook, visibleEntries, listLayout]);
+
+  const virtualWindowIndices = useMemo(() => {
+    const total = visibleEntries.length;
+    if (total === 0) return [];
+    const first = findFirstVisibleIndex(listLayout.tops, listLayout.heights, listScrollTop);
+    const start = Math.max(0, first - 8);
+    const bottomEdge = listScrollTop + Math.max(listViewportHeight, 480);
+    let end = first;
+    while (end < total && listLayout.tops[end] <= bottomEdge) {
+      end += 1;
+    }
+    end = Math.min(total, end + 8);
+    const indices: number[] = [];
+    for (let i = start; i < end; i += 1) {
+      indices.push(i);
+    }
+    if (dragIdx !== null) {
+      const dragVisIdx = visibleEntries.findIndex((entry) => entry.index === dragIdx);
+      if (dragVisIdx >= 0 && (dragVisIdx < start || dragVisIdx >= end)) {
+        indices.push(dragVisIdx);
+      }
+    }
+    return indices;
+  }, [visibleEntries, listLayout, listScrollTop, listViewportHeight, dragIdx]);
 
   const active = selectedIdx >= 0 ? (doc.lorebook[selectedIdx] ?? null) : null;
   const activeFile = active
@@ -221,102 +308,120 @@ export function LorebookStudio({
           </div>
         </div>
 
-        <div className="master-items">
-          {visibleEntries.length === 0 && (
+        <div
+          ref={listScrollRef}
+          className="master-items"
+          onScroll={(e) => setListScrollTop(e.currentTarget.scrollTop)}
+        >
+          {visibleEntries.length === 0 ? (
             <div className="empty-state">표시할 로어북 항목이 없습니다.</div>
+          ) : (
+            <div style={{ position: 'relative', height: listLayout.totalHeight, flexShrink: 0 }}>
+              {virtualWindowIndices.map((visIdx) => {
+                const { item, index } = visibleEntries[visIdx];
+                const isFolder = item.mode === 'folder';
+                const dropClass =
+                  dropTarget?.index === index
+                    ? dropTarget.pos === 'into'
+                      ? ' drop-into'
+                      : dropTarget.pos === 'before'
+                        ? ' drop-before'
+                        : ' drop-after'
+                    : '';
+                return (
+                  <div
+                    key={item.id || item.file_path || `lore-${index}`}
+                    draggable
+                    className={`list-item${isFolder ? ' folder' : ''}${selectedIdx === index ? ' selected' : ''}${dragIdx === index ? ' dragging' : ''}${dropClass}`}
+                    style={{
+                      position: 'absolute',
+                      top: listLayout.tops[visIdx],
+                      left: 0,
+                      right: 0,
+                      height: listLayout.heights[visIdx],
+                      marginTop: 0,
+                      paddingLeft: !isFolder && item.folder_id ? 24 : 12,
+                    }}
+                    onClick={() => setSelectedIdx(index)}
+                    onDragStart={(e) => {
+                      setDragIdx(index);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(index));
+                    }}
+                    onDragOver={(e) => {
+                      if (dragIdx === null || dragIdx === index) return;
+                      e.preventDefault();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const relY = (e.clientY - rect.top) / rect.height;
+                      let pos: DropPosition;
+                      if (isFolder && !draggingIsFolder && relY >= 0.22 && relY <= 0.78) {
+                        pos = 'into';
+                      } else {
+                        pos = relY < 0.5 ? 'before' : 'after';
+                      }
+                      setDropTarget({ index, pos });
+                    }}
+                    onDragLeave={() => {
+                      if (dropTarget?.index === index) setDropTarget(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      if (dropTarget) handleDropLore(dropTarget.index, dropTarget.pos);
+                    }}
+                    onDragEnd={() => {
+                      setDragIdx(null);
+                      setDropTarget(null);
+                    }}
+                  >
+                    <GripVertical size={13} className="drag-grip" aria-hidden="true" />
+                    <div className="list-item-main">
+                      <span className="list-item-title">
+                        {isFolder && (
+                          <Folder size={13} style={{ marginRight: 6, verticalAlign: -2 }} />
+                        )}
+                        {item.comment || '(제목 없음)'}
+                      </span>
+                      {!isFolder && (
+                        <span className="list-item-sub">
+                          {item.always_active || item.mode === 'constant'
+                            ? `상시 활성 · 순서 ${item.insert_order}`
+                            : `${item.keys || '키워드 없음'} · 순서 ${item.insert_order}`}
+                        </span>
+                      )}
+                    </div>
+                    <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="icon-mini"
+                        aria-label="위로 이동"
+                        disabled={index === 0}
+                        onClick={() => moveItem(index, -1)}
+                      >
+                        <ArrowUp size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-mini"
+                        aria-label="아래로 이동"
+                        disabled={index === doc.lorebook.length - 1}
+                        onClick={() => moveItem(index, 1)}
+                      >
+                        <ArrowDown size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-mini danger"
+                        aria-label="삭제"
+                        onClick={() => removeItem(index)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
-          {visibleEntries.map(({ item, index }) => {
-            const isFolder = item.mode === 'folder';
-            const dropClass =
-              dropTarget?.index === index
-                ? dropTarget.pos === 'into'
-                  ? ' drop-into'
-                  : dropTarget.pos === 'before'
-                    ? ' drop-before'
-                    : ' drop-after'
-                : '';
-            return (
-              <div
-                key={item.id || item.file_path || `lore-${index}`}
-                draggable
-                className={`list-item${isFolder ? ' folder' : ''}${selectedIdx === index ? ' selected' : ''}${dragIdx === index ? ' dragging' : ''}${dropClass}`}
-                style={{ paddingLeft: !isFolder && item.folder_id ? 24 : 12 }}
-                onClick={() => setSelectedIdx(index)}
-                onDragStart={(e) => {
-                  setDragIdx(index);
-                  e.dataTransfer.effectAllowed = 'move';
-                  e.dataTransfer.setData('text/plain', String(index));
-                }}
-                onDragOver={(e) => {
-                  if (dragIdx === null || dragIdx === index) return;
-                  e.preventDefault();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const relY = (e.clientY - rect.top) / rect.height;
-                  let pos: DropPosition;
-                  if (isFolder && !draggingIsFolder && relY >= 0.22 && relY <= 0.78) {
-                    pos = 'into';
-                  } else {
-                    pos = relY < 0.5 ? 'before' : 'after';
-                  }
-                  setDropTarget({ index, pos });
-                }}
-                onDragLeave={() => {
-                  if (dropTarget?.index === index) setDropTarget(null);
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  if (dropTarget) handleDropLore(dropTarget.index, dropTarget.pos);
-                }}
-                onDragEnd={() => {
-                  setDragIdx(null);
-                  setDropTarget(null);
-                }}
-              >
-                <GripVertical size={13} className="drag-grip" aria-hidden="true" />
-                <div className="list-item-main">
-                  <span className="list-item-title">
-                    {isFolder && <Folder size={13} style={{ marginRight: 6, verticalAlign: -2 }} />}
-                    {item.comment || '(제목 없음)'}
-                  </span>
-                  {!isFolder && (
-                    <span className="list-item-sub">
-                      {item.always_active || item.mode === 'constant'
-                        ? `상시 활성 · 순서 ${item.insert_order}`
-                        : `${item.keys || '키워드 없음'} · 순서 ${item.insert_order}`}
-                    </span>
-                  )}
-                </div>
-                <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    type="button"
-                    className="icon-mini"
-                    aria-label="위로 이동"
-                    disabled={index === 0}
-                    onClick={() => moveItem(index, -1)}
-                  >
-                    <ArrowUp size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-mini"
-                    aria-label="아래로 이동"
-                    disabled={index === doc.lorebook.length - 1}
-                    onClick={() => moveItem(index, 1)}
-                  >
-                    <ArrowDown size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-mini danger"
-                    aria-label="삭제"
-                    onClick={() => removeItem(index)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
         </div>
       </div>
 

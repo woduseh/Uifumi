@@ -48,8 +48,38 @@ pub fn encode_into(input: &[u8], out: &mut Vec<u8>) {
     out.extend(input.iter().map(|&b| ENCODE_MAP[b as usize]));
 }
 
+pub fn encode_in_place(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = ENCODE_MAP[*b as usize];
+    }
+}
+
 pub fn decode(input: &[u8]) -> Vec<u8> {
     input.iter().map(|&b| DECODE_MAP[b as usize]).collect()
+}
+
+pub fn decode_in_place(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = DECODE_MAP[*b as usize];
+    }
+}
+
+pub fn copy_encoded<R: std::io::Read, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> std::io::Result<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        encode_in_place(&mut buf[..n]);
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -62,5 +92,11 @@ mod tests {
         let encoded = encode(&all);
         assert_ne!(encoded, all);
         assert_eq!(decode(&encoded), all);
+
+        let mut inplace = all.clone();
+        encode_in_place(&mut inplace);
+        assert_eq!(inplace, encoded);
+        decode_in_place(&mut inplace);
+        assert_eq!(inplace, all);
     }
 }

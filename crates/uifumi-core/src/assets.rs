@@ -18,6 +18,140 @@ use uuid::Uuid;
 
 pub const ASSET_OUTPUT_START: &str = "<!-- uifumi:asset-output:start -->";
 pub const ASSET_OUTPUT_END: &str = "<!-- uifumi:asset-output:end -->";
+pub const DEFAULT_WEBP_LOSSY_QUALITY: f32 = 85.0;
+const THUMB_MAX_DIM: u32 = 256;
+const THUMB_WEBP_QUALITY: f32 = 78.0;
+
+fn encode_webp_image(img: &image::DynamicImage, lossless: bool, quality: f32) -> Option<Vec<u8>> {
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        let encoder = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height());
+        let mem = if lossless {
+            encoder.encode_lossless()
+        } else {
+            encoder.encode(quality)
+        };
+        Some(mem.to_vec())
+    } else {
+        let rgb = img.to_rgb8();
+        let encoder = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
+        let mem = if lossless {
+            encoder.encode_lossless()
+        } else {
+            encoder.encode(quality)
+        };
+        Some(mem.to_vec())
+    }
+}
+
+fn is_webp_candidate_ext(ext: &str, lossless: bool) -> bool {
+    if lossless {
+        matches!(ext, "png" | "bmp")
+    } else {
+        matches!(ext, "png" | "bmp" | "jpg" | "jpeg")
+    }
+}
+
+pub fn mime_for_ext(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".avif") {
+        "image/avif"
+    } else if lower.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// 256px WebP 썸네일을 `.uifumi/thumbs/`에 캐싱해 반환합니다.
+/// 애니메이션 GIF·SVG·오디오·비디오 또는 디코딩 불가 파일은 원본 바이트와 MIME을 반환합니다.
+pub fn get_or_create_thumbnail(
+    workspace_dir: &Path,
+    rel_path: &str,
+) -> Result<(Vec<u8>, &'static str)> {
+    let norm_rel = sanitize_rel_path(rel_path)?;
+    if !norm_rel.starts_with("assets/") {
+        return Err(UifumiError::Format(format!(
+            "잘못된 에셋 경로입니다: {rel_path}"
+        )));
+    }
+    let full_path = workspace_dir.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let meta = fs::metadata(&full_path)?;
+    if !meta.is_file() {
+        return Err(UifumiError::Format(format!(
+            "에셋 파일을 찾을 수 없습니다: {norm_rel}"
+        )));
+    }
+
+    let ext = full_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_raster = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "avif");
+    if !is_raster {
+        return Ok((fs::read(&full_path)?, mime_for_ext(&norm_rel)));
+    }
+
+    let (sec, nsec) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let key_src = format!("{norm_rel}|{}|{sec}|{nsec}", meta.len());
+    let key_hash = crate::sha256_hex(key_src.as_bytes());
+    let cache_dir = workspace_dir.join(".uifumi").join("thumbs");
+    let cache_path = cache_dir.join(format!("{}.webp", &key_hash[..24]));
+
+    if let Ok(cached) = fs::read(&cache_path) {
+        if !cached.is_empty() {
+            return Ok((cached, "image/webp"));
+        }
+    }
+
+    let orig_bytes = fs::read(&full_path)?;
+    let Ok(img) = image::load_from_memory(&orig_bytes) else {
+        return Ok((orig_bytes, mime_for_ext(&norm_rel)));
+    };
+    let thumb_img = if img.width() > THUMB_MAX_DIM || img.height() > THUMB_MAX_DIM {
+        img.resize(
+            THUMB_MAX_DIM,
+            THUMB_MAX_DIM,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let Some(webp_bytes) = encode_webp_image(&thumb_img, false, THUMB_WEBP_QUALITY) else {
+        return Ok((orig_bytes, mime_for_ext(&norm_rel)));
+    };
+    let _ = write_atomic(&cache_path, &webp_bytes);
+    Ok((webp_bytes, "image/webp"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -57,6 +191,13 @@ pub fn list_workspace_assets(workspace_dir: &Path) -> Result<Vec<AssetEntry>> {
 }
 
 pub fn optimize_assets_webp(workspace_dir: &Path) -> Result<WebpOptimizeReport> {
+    optimize_assets_webp_with_options(workspace_dir, false)
+}
+
+pub fn optimize_assets_webp_with_options(
+    workspace_dir: &Path,
+    lossless: bool,
+) -> Result<WebpOptimizeReport> {
     let assets = scan_assets(workspace_dir)?;
     let mut raw = read_raw_sidecar(workspace_dir);
     let mut converted = 0usize;
@@ -70,8 +211,7 @@ pub fn optimize_assets_webp(workspace_dir: &Path) -> Result<WebpOptimizeReport> 
     let candidates: Vec<&AssetEntry> = assets
         .iter()
         .filter(|asset| {
-            // image 0.25 uses pure-Rust image-webp (lossless-only), so only convert lossless inputs.
-            if asset.is_icon || !matches!(asset.ext.as_str(), "png" | "bmp") {
+            if asset.is_icon || !is_webp_candidate_ext(&asset.ext, lossless) {
                 return false;
             }
             let full_path =
@@ -86,9 +226,7 @@ pub fn optimize_assets_webp(workspace_dir: &Path) -> Result<WebpOptimizeReport> 
                 workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
             let orig_bytes = fs::read(&full_path).ok()?;
             let img = image::load_from_memory(&orig_bytes).ok()?;
-            let mut webp_buf = std::io::Cursor::new(Vec::new());
-            img.write_to(&mut webp_buf, image::ImageFormat::WebP).ok()?;
-            let new_bytes = webp_buf.into_inner();
+            let new_bytes = encode_webp_image(&img, lossless, DEFAULT_WEBP_LOSSY_QUALITY)?;
             if new_bytes.len() < orig_bytes.len() {
                 let diff = (orig_bytes.len() - new_bytes.len()) as u64;
                 Some((new_bytes, diff))
@@ -366,14 +504,17 @@ fn safe_asset_subdir(subdir: &str) -> &str {
     }
 }
 
-fn maybe_convert_to_webp(bytes: &[u8], ext: &str, convert_webp: bool) -> (Vec<u8>, String, u64) {
-    if !convert_webp || !matches!(ext, "png" | "bmp") {
+fn maybe_convert_to_webp(
+    bytes: &[u8],
+    ext: &str,
+    convert_webp: bool,
+    lossless: bool,
+) -> (Vec<u8>, String, u64) {
+    if !convert_webp || !is_webp_candidate_ext(ext, lossless) {
         return (bytes.to_vec(), ext.to_string(), 0);
     }
     if let Ok(img) = image::load_from_memory(bytes) {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        if img.write_to(&mut buf, image::ImageFormat::WebP).is_ok() {
-            let webp_bytes = buf.into_inner();
+        if let Some(webp_bytes) = encode_webp_image(&img, lossless, DEFAULT_WEBP_LOSSY_QUALITY) {
             if webp_bytes.len() < bytes.len() {
                 let saved = (bytes.len() - webp_bytes.len()) as u64;
                 return (webp_bytes, "webp".into(), saved);
@@ -389,6 +530,7 @@ fn write_imported_asset(
     orig_filename: &str,
     raw_bytes: &[u8],
     convert_webp: bool,
+    lossless: bool,
     raw_sidecar: &mut crate::workspace::RawSidecar,
 ) -> Result<(String, bool, u64)> {
     let p = Path::new(orig_filename);
@@ -403,7 +545,8 @@ fn write_imported_asset(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| detect_magic_ext(raw_bytes).to_string());
 
-    let (final_bytes, final_ext, saved) = maybe_convert_to_webp(raw_bytes, &orig_ext, convert_webp);
+    let (final_bytes, final_ext, saved) =
+        maybe_convert_to_webp(raw_bytes, &orig_ext, convert_webp, lossless);
     let clean_stem = sanitize_slug(orig_stem, "asset");
     let sub = safe_asset_subdir(subdir);
     let target_dir = workspace_dir.join("assets").join(sub);
@@ -450,6 +593,16 @@ pub fn import_asset_files(
     subdir: &str,
     convert_webp: bool,
 ) -> Result<AssetImportReport> {
+    import_asset_files_with_options(workspace_dir, source_paths, subdir, convert_webp, false)
+}
+
+pub fn import_asset_files_with_options(
+    workspace_dir: &Path,
+    source_paths: &[String],
+    subdir: &str,
+    convert_webp: bool,
+    lossless: bool,
+) -> Result<AssetImportReport> {
     let mut raw = read_raw_sidecar(workspace_dir);
     let mut imported = Vec::new();
     let mut converted_webp = 0usize;
@@ -480,7 +633,7 @@ pub fn import_asset_files(
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| detect_magic_ext(&bytes).to_string());
             let (final_bytes, final_ext, saved) =
-                maybe_convert_to_webp(&bytes, &orig_ext, convert_webp);
+                maybe_convert_to_webp(&bytes, &orig_ext, convert_webp, lossless);
             let did_webp = final_ext == "webp" && orig_ext != "webp";
             Ok(PreparedImportAsset {
                 orig_stem,
@@ -542,6 +695,16 @@ pub fn import_asset_bytes(
     subdir: &str,
     convert_webp: bool,
 ) -> Result<AssetImportReport> {
+    import_asset_bytes_with_options(workspace_dir, items, subdir, convert_webp, false)
+}
+
+pub fn import_asset_bytes_with_options(
+    workspace_dir: &Path,
+    items: &[UploadedAssetBytes],
+    subdir: &str,
+    convert_webp: bool,
+    lossless: bool,
+) -> Result<AssetImportReport> {
     let mut raw = read_raw_sidecar(workspace_dir);
     let mut imported = Vec::new();
     let mut converted_webp = 0usize;
@@ -557,6 +720,7 @@ pub fn import_asset_bytes(
             &item.filename,
             &bytes,
             convert_webp,
+            lossless,
             &mut raw,
         )?;
         imported.push(rel);
@@ -817,5 +981,52 @@ mod tests {
         );
         assert!(other.join("existing.png").exists());
         assert_eq!(opt.converted, opt.renamed_paths.len());
+    }
+
+    #[test]
+    fn webp_lossy_and_lossless_modes_plus_thumbnail_cache() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "WebpBot").unwrap();
+        let other = dir.join("assets").join("other");
+        fs::create_dir_all(&other).unwrap();
+
+        let img = image::RgbImage::from_fn(384, 384, |x, y| {
+            let r = ((x * 3 + y) % 255) as u8;
+            let g = ((x + y * 5) % 255) as u8;
+            let b = (((x ^ y) * 7) % 255) as u8;
+            image::Rgb([r, g, b])
+        });
+        let dyn_img = image::DynamicImage::ImageRgb8(img);
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        dyn_img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let mut jpg_buf = std::io::Cursor::new(Vec::new());
+        dyn_img.write_to(&mut jpg_buf, image::ImageFormat::Jpeg).unwrap();
+
+        fs::write(other.join("photo.jpg"), jpg_buf.get_ref()).unwrap();
+        fs::write(other.join("art.png"), png_buf.get_ref()).unwrap();
+
+        let (thumb_bytes, thumb_mime) =
+            get_or_create_thumbnail(dir, "assets/other/art.png").unwrap();
+        assert_eq!(thumb_mime, "image/webp");
+        let decoded_thumb = image::load_from_memory(&thumb_bytes).unwrap();
+        assert!(decoded_thumb.width() <= THUMB_MAX_DIM && decoded_thumb.height() <= THUMB_MAX_DIM);
+        let thumbs_dir = dir.join(".uifumi").join("thumbs");
+        assert!(thumbs_dir.is_dir());
+        let (thumb_hit, _) = get_or_create_thumbnail(dir, "assets/other/art.png").unwrap();
+        assert_eq!(thumb_bytes, thumb_hit);
+
+        let opt_lossless = optimize_assets_webp_with_options(dir, true).unwrap();
+        assert!(other.join("photo.jpg").exists(), "lossless mode skips JPEG");
+        assert!(
+            opt_lossless.converted <= 1,
+            "lossless mode only considers PNG/BMP"
+        );
+
+        let opt_lossy = optimize_assets_webp_with_options(dir, false).unwrap();
+        assert!(
+            other.join("photo.webp").exists() || other.join("art.webp").exists(),
+            "lossy mode converts eligible assets to smaller WebP: {opt_lossy:?}"
+        );
     }
 }

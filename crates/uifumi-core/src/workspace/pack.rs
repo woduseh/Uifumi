@@ -1,8 +1,9 @@
 use crate::{
     codec_charx::{
-        build_charx_bytes, risu_lore_to_ccv3, sanitize_rel_path, CharxArchive, CharxAsset,
+        build_charx_bytes, build_charx_streaming_to_writer, risu_lore_to_ccv3, sanitize_rel_path,
+        CharxArchive, CharxAsset,
     },
-    codec_risum::build_risum,
+    codec_risum::{build_risum, build_risum_streaming_to_writer},
     codec_risup::{build_risup, RisupArchive},
     workspace::{
         load::load_workspace,
@@ -16,7 +17,12 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Map, Value};
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 fn ensure_object_mut<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
@@ -53,13 +59,48 @@ pub fn pack_to_bytes(workspace_dir: &Path) -> Result<(String, ArtifactKind, Vec<
 pub fn pack_from_dir(workspace_dir: &Path, output_file: &Path) -> Result<PackReport> {
     let doc = load_workspace(workspace_dir)?;
     let raw = load_raw_sidecar(workspace_dir)?;
-    let bytes = pack_loaded(workspace_dir, &doc, &raw)?;
-    write_atomic(output_file, &bytes)?;
+
+    let parent = output_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let byte_size = match doc.kind {
+        ArtifactKind::Charx => {
+            let tmp = tempfile::Builder::new()
+                .prefix(".uifumi-")
+                .suffix(".tmp")
+                .tempfile_in(parent)?;
+            {
+                let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file());
+                pack_charx_streaming(workspace_dir, &doc, &raw, &mut writer)?;
+                writer.flush()?;
+            }
+            let len = tmp.as_file().metadata()?.len();
+            tmp.persist(output_file).map_err(|e| e.error)?;
+            len
+        }
+        ArtifactKind::Risum => {
+            let tmp = tempfile::Builder::new()
+                .prefix(".uifumi-")
+                .suffix(".tmp")
+                .tempfile_in(parent)?;
+            let len = pack_risum_streaming(workspace_dir, &doc, &raw, tmp.as_file())?;
+            tmp.persist(output_file).map_err(|e| e.error)?;
+            len
+        }
+        ArtifactKind::Risup => {
+            let bytes = pack_risup(&doc, &raw)?;
+            write_atomic(output_file, &bytes)?;
+            bytes.len() as u64
+        }
+    };
 
     Ok(PackReport {
         output_path: output_file.to_string_lossy().to_string(),
         kind: doc.kind,
-        byte_size: bytes.len() as u64,
+        byte_size,
         lorebook_count: doc.lorebook.len(),
         regex_count: doc.regex_scripts.len(),
         asset_count: doc.assets.len(),
@@ -229,6 +270,50 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
     (card, module_json)
 }
 
+fn pack_charx_streaming<W: std::io::Write + std::io::Seek>(
+    workspace_dir: &Path,
+    doc: &WorkspaceDocument,
+    raw: &RawSidecar,
+    writer: W,
+) -> Result<()> {
+    let (card, module_json) = build_charx_doc_values(doc, raw);
+
+    let asset_files: Vec<(String, PathBuf)> = doc
+        .assets
+        .iter()
+        .map(|a| {
+            let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            (a.path.clone(), full)
+        })
+        .collect();
+
+    let extra_entries: Vec<CharxAsset> = raw
+        .extra_entries_b64
+        .iter()
+        .filter_map(|(p, b64)| {
+            B64.decode(b64).ok().map(|data| CharxAsset {
+                path: p.clone(),
+                data,
+            })
+        })
+        .collect();
+    let risum_assets: Vec<Vec<u8>> = raw
+        .charx_risum_assets_b64
+        .iter()
+        .filter_map(|b64| B64.decode(b64).ok())
+        .collect();
+
+    build_charx_streaming_to_writer(
+        &card,
+        Some(&module_json),
+        &risum_assets,
+        &raw.x_meta,
+        &extra_entries,
+        &asset_files,
+        writer,
+    )
+}
+
 fn pack_charx(workspace_dir: &Path, doc: &WorkspaceDocument, raw: &RawSidecar) -> Result<Vec<u8>> {
     let (card, module_json) = build_charx_doc_values(doc, raw);
 
@@ -351,6 +436,48 @@ pub fn build_risum_doc_value(doc: &WorkspaceDocument, raw: &RawSidecar) -> Value
     }
 
     module_json
+}
+
+fn pack_risum_streaming<W: Write>(
+    workspace_dir: &Path,
+    doc: &WorkspaceDocument,
+    raw: &RawSidecar,
+    writer: W,
+) -> Result<u64> {
+    let mut module_json = build_risum_doc_value(doc, raw);
+
+    let mut asset_tuples: Vec<Value> = Vec::new();
+    let mut asset_paths: Vec<PathBuf> = Vec::new();
+
+    let mut seen_paths = HashSet::new();
+    for rec in &raw.risum_asset_map {
+        let safe_rel = sanitize_rel_path(&rec.file_path)?;
+        let full = workspace_dir.join(safe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if full.exists() {
+            seen_paths.insert(safe_rel);
+            asset_tuples.push(json!([rec.name, rec.uri, rec.ext]));
+            asset_paths.push(full);
+        }
+    }
+    for a in &doc.assets {
+        if seen_paths.contains(&a.path) {
+            continue;
+        }
+        let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        asset_tuples.push(json!([a.name, "", a.ext]));
+        asset_paths.push(full);
+    }
+
+    let target_mod = if module_json.get("module").is_some() {
+        module_json.get_mut("module")
+    } else {
+        Some(&mut module_json)
+    };
+    if let Some(m) = target_mod.and_then(|v| v.as_object_mut()) {
+        m.insert("assets".into(), Value::Array(asset_tuples));
+    }
+
+    build_risum_streaming_to_writer(&module_json, &asset_paths, writer)
 }
 
 fn pack_risum(workspace_dir: &Path, doc: &WorkspaceDocument, raw: &RawSidecar) -> Result<Vec<u8>> {

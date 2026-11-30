@@ -1,5 +1,11 @@
 use crate::{rpack, Result, UifumiError};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
 
 // RisuAI .risum binary framing:
 // [0x6F, 0x00] + u32_le(len) + rpack(json) + repeat([0x01] + u32_le(len) + rpack(asset)) + [0x00]
@@ -9,6 +15,12 @@ const RISUM_MAGIC: u8 = 0x6F;
 pub struct RisumArchive {
     pub module_json: Value,
     pub assets: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RisumFileLayout {
+    pub module_json: Value,
+    pub asset_spans: Vec<(u64, u32)>,
 }
 
 pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
@@ -112,6 +124,188 @@ pub fn build_risum(module_json: &Value, assets: &[Vec<u8>]) -> Result<Vec<u8>> {
 
     out.push(0x00);
     Ok(out)
+}
+
+pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 6 {
+        return Err(UifumiError::Format("RISUM 데이터가 너무 짧습니다.".into()));
+    }
+    let mut reader = BufReader::new(file);
+    let mut header = [0u8; 6];
+    reader.read_exact(&mut header)?;
+    if header[0] != RISUM_MAGIC {
+        return Err(UifumiError::Format(format!(
+            "유효하지 않은 RISUM 매직 바이트입니다: 0x{:02X}",
+            header[0]
+        )));
+    }
+    if header[1] != 0x00 {
+        return Err(UifumiError::Format(format!(
+            "지원하지 않는 RISUM 헤더 버전 바이트입니다: 0x{:02X}",
+            header[1]
+        )));
+    }
+
+    let main_len = u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as u64;
+    let main_end = 6u64
+        .checked_add(main_len)
+        .filter(|&end| end <= file_len)
+        .ok_or_else(|| UifumiError::Format("RISUM 본문 길이가 파일 크기를 초과합니다.".into()))?;
+
+    let mut main_buf = vec![0u8; main_len as usize];
+    reader.read_exact(&mut main_buf)?;
+    rpack::decode_in_place(&mut main_buf);
+    let module_json: Value = serde_json::from_slice(&main_buf)?;
+
+    let mut offset = main_end;
+    let mut asset_spans = Vec::new();
+    while offset < file_len {
+        let mut marker = [0u8; 1];
+        reader.read_exact(&mut marker)?;
+        offset += 1;
+        if marker[0] == 0x00 {
+            break;
+        }
+        if marker[0] != 0x01 {
+            return Err(UifumiError::Format(format!(
+                "예상치 못한 RISUM 에셋 마커입니다: 0x{:02X}",
+                marker[0]
+            )));
+        }
+        if offset + 4 > file_len {
+            return Err(UifumiError::Format(
+                "RISUM 에셋 길이 헤더가 손상되었습니다.".into(),
+            ));
+        }
+        let mut len_bytes = [0u8; 4];
+        reader.read_exact(&mut len_bytes)?;
+        offset += 4;
+        let asset_len = u32::from_le_bytes(len_bytes);
+        let asset_end = offset
+            .checked_add(asset_len as u64)
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| {
+                UifumiError::Format("RISUM 에셋 데이터가 파일 크기를 초과합니다.".into())
+            })?;
+        asset_spans.push((offset, asset_len));
+        reader.seek(SeekFrom::Start(asset_end))?;
+        offset = asset_end;
+    }
+
+    Ok(RisumFileLayout {
+        module_json,
+        asset_spans,
+    })
+}
+
+pub fn peek_risum_asset_magic(src_path: &Path, offset: u64, len: u32) -> Result<[u8; 16]> {
+    let mut file = File::open(src_path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut head = [0u8; 16];
+    let n = (len as usize).min(head.len());
+    file.read_exact(&mut head[..n])?;
+    rpack::decode_in_place(&mut head[..n]);
+    Ok(head)
+}
+
+pub fn extract_risum_asset_streaming(
+    src_path: &Path,
+    offset: u64,
+    len: u32,
+    dst_path: &Path,
+) -> Result<String> {
+    let mut src = File::open(src_path)?;
+    src.seek(SeekFrom::Start(offset))?;
+    let mut limited = src.take(len as u64);
+
+    if let Some(parent) = dst_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+
+    if dst_path.exists() {
+        let parent = dst_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = tempfile::Builder::new()
+            .prefix(".uifumi-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file());
+            loop {
+                let n = limited.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                rpack::decode_in_place(&mut buf[..n]);
+                hasher.update(&buf[..n]);
+                writer.write_all(&buf[..n])?;
+            }
+            writer.flush()?;
+        }
+        tmp.persist(dst_path).map_err(|e| e.error)?;
+    } else {
+        let file = File::create(dst_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        loop {
+            let n = limited.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            rpack::decode_in_place(&mut buf[..n]);
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+    }
+
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+pub fn build_risum_streaming_to_writer<W: Write>(
+    module_json: &Value,
+    asset_paths: &[PathBuf],
+    writer: W,
+) -> Result<u64> {
+    let mut out = BufWriter::with_capacity(64 * 1024, writer);
+    let mut json_bytes = serde_json::to_vec(module_json)?;
+    let main_len = u32::try_from(json_bytes.len())
+        .map_err(|_| UifumiError::Format("RISUM 본문 크기가 4GB 제한을 초과합니다.".into()))?;
+
+    out.write_all(&[RISUM_MAGIC, 0x00])?;
+    out.write_all(&main_len.to_le_bytes())?;
+    rpack::encode_in_place(&mut json_bytes);
+    out.write_all(&json_bytes)?;
+    let mut written = 6u64 + json_bytes.len() as u64;
+
+    for path in asset_paths {
+        let meta = fs::metadata(path)?;
+        let asset_len = u32::try_from(meta.len())
+            .map_err(|_| UifumiError::Format("RISUM 에셋 크기가 4GB 제한을 초과합니다.".into()))?;
+        out.write_all(&[0x01])?;
+        out.write_all(&asset_len.to_le_bytes())?;
+        let mut file = File::open(path)?;
+        let copied = rpack::copy_encoded(&mut file, &mut out)?;
+        if copied != meta.len() {
+            return Err(UifumiError::Format(format!(
+                "RISUM 에셋 스트리밍 중 파일 크기가 변경되었습니다: {}",
+                path.display()
+            )));
+        }
+        written += 5 + copied;
+    }
+
+    out.write_all(&[0x00])?;
+    out.flush()?;
+    Ok(written + 1)
 }
 
 #[cfg(test)]

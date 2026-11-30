@@ -285,6 +285,7 @@ export interface UimoriPushRequest {
   base_url: string;
   access_token?: string | null;
   create_chat: boolean;
+  force_rehash?: boolean;
 }
 
 export interface UimoriPushResult {

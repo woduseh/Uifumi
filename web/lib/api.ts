@@ -184,10 +184,11 @@ export function simulateWorkspace(
   });
 }
 
-export function optimizeAssetsWebp(workspaceDir: string) {
+export function optimizeAssetsWebp(workspaceDir: string, lossless = false) {
   return callBackend<WebpOptimizeReport>('manage_assets', {
     workspaceDir,
     action: 'optimize_webp',
+    lossless,
   });
 }
 
@@ -216,12 +217,14 @@ export function importAssetFiles(
   sourcePaths: string[],
   convertWebp: boolean,
   subdir = 'other',
+  lossless = false,
 ) {
   return callBackend<AssetImportReport>('manage_assets', {
     workspaceDir,
     action: 'import_files',
     sourcePaths,
     convertWebp,
+    lossless,
     subdir,
   });
 }
@@ -231,12 +234,14 @@ export function importAssetBytes(
   items: UploadedAssetBytes[],
   convertWebp: boolean,
   subdir = 'other',
+  lossless = false,
 ) {
   return callBackend<AssetImportReport>('manage_assets', {
     workspaceDir,
     action: 'import_bytes',
     items,
     convertWebp,
+    lossless,
     subdir,
   });
 }
@@ -330,6 +335,15 @@ export function assetUrl(workspaceDir: string, relPath: string): string {
   }
   const params = new URLSearchParams({ workspace: workspaceDir, path: relPath });
   return `/api/asset?${params.toString()}`;
+}
+
+export function thumbUrl(workspaceDir: string, relPath: string): string {
+  if (isTauriRuntime()) {
+    const clean = `${workspaceDir.replace(/\\/g, '/')}/${relPath.replace(/^\/+/, '')}`;
+    return convertFileSrc(clean, 'uifumi-thumb');
+  }
+  const params = new URLSearchParams({ workspace: workspaceDir, path: relPath });
+  return `/api/thumb?${params.toString()}`;
 }
 
 export async function subscribeExternalChanges(

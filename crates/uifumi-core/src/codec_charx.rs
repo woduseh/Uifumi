@@ -4,10 +4,16 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{Cursor, Read, Write},
-    path::{Component, Path},
+    fs::{self, File},
+    io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
 };
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
@@ -682,6 +688,375 @@ pub fn build_charx_bytes(archive: &CharxArchive) -> Result<Vec<u8>> {
         zip.finish()?;
     }
     Ok(cursor.into_inner())
+}
+
+struct OffsetReader<R> {
+    inner: R,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl<R: Read + Seek> OffsetReader<R> {
+    fn new(mut inner: R, start: u64) -> std::io::Result<Self> {
+        let total_len = inner.seek(SeekFrom::End(0))?;
+        let clamped_start = start.min(total_len);
+        inner.seek(SeekFrom::Start(clamped_start))?;
+        Ok(Self {
+            inner,
+            start: clamped_start,
+            len: total_len - clamped_start,
+            pos: 0,
+        })
+    }
+}
+
+impl<R: Read + Seek> Read for OffsetReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = self.len.saturating_sub(self.pos);
+        if rem == 0 {
+            return Ok(0);
+        }
+        let max_len = (buf.len() as u64).min(rem) as usize;
+        let n = self.inner.read(&mut buf[..max_len])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for OffsetReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let target: i128 = match pos {
+            SeekFrom::Start(o) => o as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => self.len as i128 + d as i128,
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start of zip slice",
+            ));
+        }
+        let next = target as u64;
+        self.inner.seek(SeekFrom::Start(self.start + next))?;
+        self.pos = next;
+        Ok(next)
+    }
+}
+
+fn find_zip_start_in_file(path: &Path) -> Result<u64> {
+    let mut file = File::open(path)?;
+    let mut head = [0u8; 4];
+    let n = file.read(&mut head)?;
+    if n == 4 && head == ZIP_LOCAL_HEADER {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut offset = 0u64;
+    let mut carry = 0usize;
+    loop {
+        let read_n = file.read(&mut buf[carry..])?;
+        if read_n == 0 {
+            return Ok(0);
+        }
+        let valid = carry + read_n;
+        if let Some(pos) = buf[..valid].windows(4).position(|w| w == ZIP_LOCAL_HEADER) {
+            return Ok(offset + pos as u64);
+        }
+        if valid >= 3 {
+            buf.copy_within(valid - 3..valid, 0);
+            offset += (valid - 3) as u64;
+            carry = 3;
+        } else {
+            offset += valid as u64;
+            carry = 0;
+        }
+    }
+}
+
+pub struct StreamedCharxMeta {
+    pub card: Value,
+    pub module_json: Option<Value>,
+    pub risum_assets: Vec<Vec<u8>>,
+    pub x_meta: BTreeMap<String, Value>,
+    pub extra_entries: Vec<CharxAsset>,
+    pub asset_hashes: BTreeMap<String, String>,
+}
+
+fn stream_reader_to_file_and_hash<R: Read>(mut reader: R, dst: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+
+    if dst.exists() {
+        let parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = tempfile::Builder::new()
+            .prefix(".uifumi-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file());
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                writer.write_all(&buf[..n])?;
+            }
+            writer.flush()?;
+        }
+        tmp.persist(dst).map_err(|e| e.error)?;
+    } else {
+        let file = File::create(dst)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+    }
+
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Result<StreamedCharxMeta> {
+    let zip_start = find_zip_start_in_file(src_path)?;
+    let reader = OffsetReader::new(BufReader::new(File::open(src_path)?), zip_start)?;
+    let mut zip = ZipArchive::new(reader)?;
+
+    let mut card: Option<Value> = None;
+    let mut module_json: Option<Value> = None;
+    let mut risum_assets: Vec<Vec<u8>> = Vec::new();
+    let mut x_meta: BTreeMap<String, Value> = BTreeMap::new();
+    let mut extra_entries: Vec<CharxAsset> = Vec::new();
+    let mut asset_jobs: Vec<(usize, String)> = Vec::new();
+
+    for idx in 0..zip.len() {
+        let mut entry = zip.by_index(idx)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = normalize_zip_path(entry.name());
+        if name.starts_with("assets/") {
+            let safe = sanitize_rel_path(&name)?;
+            if !safe.starts_with("assets/") {
+                return Err(UifumiError::Format(format!(
+                    "허용되지 않은 에셋 경로입니다: {safe}"
+                )));
+            }
+            asset_jobs.push((idx, safe));
+            continue;
+        }
+
+        let cap = (entry.size().min(256 * 1024 * 1024)) as usize;
+        let mut data = Vec::with_capacity(cap);
+        entry.read_to_end(&mut data)?;
+
+        if name == "card.json" {
+            card = Some(serde_json::from_slice(&data)?);
+        } else if name == "module.risum" {
+            let parsed = parse_risum(&data)?;
+            module_json = Some(parsed.module_json);
+            risum_assets = parsed.assets;
+        } else if name.starts_with("x_meta/") && name.ends_with(".json") {
+            let safe = sanitize_rel_path(&name)?;
+            let meta_key = safe
+                .trim_start_matches("x_meta/")
+                .trim_end_matches(".json")
+                .to_string();
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&data) {
+                x_meta.insert(meta_key, parsed);
+            } else {
+                extra_entries.push(CharxAsset { path: safe, data });
+            }
+        } else {
+            extra_entries.push(CharxAsset { path: name, data });
+        }
+    }
+
+    let card = card.ok_or_else(|| {
+        UifumiError::Format(".charx 아카이브 안에 card.json이 없습니다.".into())
+    })?;
+
+    let mut parent_dirs: HashSet<PathBuf> = HashSet::new();
+    for (_, rel) in &asset_jobs {
+        let dst = target_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(p) = dst.parent() {
+            parent_dirs.insert(p.to_path_buf());
+        }
+    }
+    for dir in parent_dirs {
+        fs::create_dir_all(dir)?;
+    }
+
+    let mut asset_hashes = BTreeMap::new();
+    if asset_jobs.len() <= 2 {
+        for (idx, rel) in asset_jobs {
+            let entry = zip.by_index(idx)?;
+            let dst = target_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let hash = stream_reader_to_file_and_hash(entry, &dst)?;
+            asset_hashes.insert(rel, hash);
+        }
+    } else {
+        drop(zip);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(asset_jobs.len());
+        let next_idx = AtomicUsize::new(0);
+        let results: Mutex<Vec<Result<(String, String)>>> =
+            Mutex::new(Vec::with_capacity(asset_jobs.len()));
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let open_zip = || -> Result<ZipArchive<OffsetReader<BufReader<File>>>> {
+                        let r = OffsetReader::new(BufReader::new(File::open(src_path)?), zip_start)?;
+                        Ok(ZipArchive::new(r)?)
+                    };
+                    let mut local_zip = match open_zip() {
+                        Ok(z) => z,
+                        Err(err) => {
+                            if let Ok(mut guard) = results.lock() {
+                                guard.push(Err(err));
+                            }
+                            return;
+                        }
+                    };
+                    let mut local_out: Vec<Result<(String, String)>> = Vec::new();
+                    loop {
+                        let job_i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if job_i >= asset_jobs.len() {
+                            break;
+                        }
+                        let (zip_idx, ref rel) = asset_jobs[job_i];
+                        let dst = target_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        let res = local_zip
+                            .by_index(zip_idx)
+                            .map_err(UifumiError::from)
+                            .and_then(|entry| stream_reader_to_file_and_hash(entry, &dst))
+                            .map(|hash| (rel.clone(), hash));
+                        local_out.push(res);
+                    }
+                    if let Ok(mut guard) = results.lock() {
+                        guard.extend(local_out);
+                    }
+                });
+            }
+        });
+
+        for item in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            let (rel, hash) = item?;
+            asset_hashes.insert(rel, hash);
+        }
+    }
+
+    Ok(StreamedCharxMeta {
+        card,
+        module_json,
+        risum_assets,
+        x_meta,
+        extra_entries,
+        asset_hashes,
+    })
+}
+
+pub fn build_charx_streaming_to_writer<W: Write + Seek>(
+    card: &Value,
+    module_json: Option<&Value>,
+    risum_assets: &[Vec<u8>],
+    x_meta: &BTreeMap<String, Value>,
+    extra_entries: &[CharxAsset],
+    asset_files: &[(String, PathBuf)],
+    writer: W,
+) -> Result<()> {
+    let mut zip = ZipWriter::new(writer);
+
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    for extra in extra_entries {
+        let p = normalize_zip_path(&extra.path);
+        let opts = if is_precompressed_ext(&p) {
+            stored
+        } else {
+            deflated
+        };
+        zip.start_file(&p, opts)?;
+        zip.write_all(&extra.data)?;
+    }
+
+    let mut card_copy = card.clone();
+    let stubs: Vec<CharxAsset> = asset_files
+        .iter()
+        .map(|(rel, _)| CharxAsset {
+            path: rel.clone(),
+            data: Vec::new(),
+        })
+        .collect();
+    reconcile_card_assets(&mut card_copy, &stubs);
+    let card_bytes = serde_json::to_vec_pretty(&card_copy)?;
+    zip.start_file("card.json", deflated)?;
+    zip.write_all(&card_bytes)?;
+
+    let resolved_module = module_json.cloned().unwrap_or_else(|| {
+        let name = card_copy
+            .pointer("/data/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Character");
+        json!({
+            "type": "risuModule",
+            "module": {
+                "name": format!("{name} Module"),
+                "description": format!("Module for {name}"),
+                "id": Uuid::new_v4().to_string(),
+                "trigger": [],
+                "regex": [],
+                "lorebook": [],
+                "assets": []
+            }
+        })
+    });
+    let risum_bytes = build_risum(&resolved_module, risum_assets)?;
+    zip.start_file("module.risum", deflated)?;
+    zip.write_all(&risum_bytes)?;
+
+    let mut copy_buf = vec![0u8; 64 * 1024];
+    for (rel_path, disk_path) in asset_files {
+        let p = normalize_zip_path(rel_path);
+        let opts = if is_precompressed_ext(&p) {
+            stored
+        } else {
+            deflated
+        };
+        zip.start_file(&p, opts)?;
+        let mut src = File::open(disk_path)?;
+        loop {
+            let n = src.read(&mut copy_buf)?;
+            if n == 0 {
+                break;
+            }
+            zip.write_all(&copy_buf[..n])?;
+        }
+    }
+
+    for (meta_name, meta_val) in x_meta {
+        let path = format!("x_meta/{meta_name}.json");
+        zip.start_file(path, deflated)?;
+        zip.write_all(&serde_json::to_vec(meta_val)?)?;
+    }
+
+    zip.finish()?;
+    Ok(())
 }
 
 pub(crate) fn resolve_local_asset_path(uri: &str) -> Option<String> {

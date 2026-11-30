@@ -33,6 +33,8 @@ struct TagEntry {
     name: &'static str,
     category: &'static str,
     count: u64,
+    parts: Vec<&'static str>,
+    stems: Vec<String>,
 }
 
 impl TagEntry {
@@ -49,6 +51,8 @@ impl TagEntry {
 struct TagIndex {
     list: Vec<TagEntry>,
     by_name: HashMap<&'static str, usize>,
+    by_stem: HashMap<String, Vec<usize>>,
+    sorted_parts: Vec<(&'static str, Vec<usize>)>,
 }
 
 fn category_name(id: u8) -> &'static str {
@@ -71,10 +75,13 @@ fn index() -> &'static TagIndex {
             if i == 0 || line.trim().is_empty() {
                 continue;
             }
-            let mut parts = line.split(',');
-            let (Some(p0), Some(p1), Some(p2), Some(p3)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
+            let mut parts_iter = line.split(',');
+            let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                parts_iter.next(),
+                parts_iter.next(),
+                parts_iter.next(),
+                parts_iter.next(),
+            ) else {
                 continue;
             };
             let Ok(id) = p0.trim().parse::<u64>() else {
@@ -87,19 +94,44 @@ fn index() -> &'static TagIndex {
             );
             let cat_id = p2.trim().parse::<u8>().unwrap_or(0);
             let count = p3.trim().parse::<u64>().unwrap_or(0);
+            let parts: Vec<&'static str> = name.split('_').filter(|s| !s.is_empty()).collect();
+            let stems: Vec<String> = parts.iter().map(|p| stem_token(p)).collect();
             list.push(TagEntry {
                 id,
                 name,
                 category: category_name(cat_id),
                 count,
+                parts,
+                stems,
             });
         }
         list.sort_by_key(|a| std::cmp::Reverse(a.count));
         let mut by_name = HashMap::with_capacity(list.len());
+        let mut by_stem: HashMap<String, Vec<usize>> = HashMap::with_capacity(list.len());
+        let mut by_part: HashMap<&'static str, Vec<usize>> = HashMap::with_capacity(list.len());
         for (idx, tag) in list.iter().enumerate() {
             by_name.insert(tag.name, idx);
+            for s in &tag.stems {
+                let entry = by_stem.entry(s.clone()).or_default();
+                if entry.last() != Some(&idx) {
+                    entry.push(idx);
+                }
+            }
+            for &p in &tag.parts {
+                let entry = by_part.entry(p).or_default();
+                if entry.last() != Some(&idx) {
+                    entry.push(idx);
+                }
+            }
         }
-        TagIndex { list, by_name }
+        let mut sorted_parts: Vec<(&'static str, Vec<usize>)> = by_part.into_iter().collect();
+        sorted_parts.sort_unstable_by_key(|(part, _)| *part);
+        TagIndex {
+            list,
+            by_name,
+            by_stem,
+            sorted_parts,
+        }
     })
 }
 
@@ -139,8 +171,28 @@ fn fuzzy_token_hits<'a>(
         return Vec::new();
     }
 
+    let mut candidate_ids: Vec<usize> = Vec::new();
+    for qs in &q_stems {
+        if let Some(ids) = idx.by_stem.get(qs.as_str()) {
+            candidate_ids.extend_from_slice(ids);
+        }
+        let start = idx.sorted_parts.partition_point(|(part, _)| *part < qs.as_str());
+        for (part, ids) in &idx.sorted_parts[start..] {
+            if !part.starts_with(qs.as_str()) {
+                break;
+            }
+            candidate_ids.extend_from_slice(ids);
+        }
+    }
+    candidate_ids.sort_unstable();
+    candidate_ids.dedup();
+
+    let min_req = if q_stems.len() >= 2 { 2 } else { 1 };
     let mut scored: Vec<((usize, bool, u64), &'a TagEntry)> = Vec::new();
-    for tag in &idx.list {
+    let mut used = vec![false; q_stems.len()];
+
+    for tag_idx in candidate_ids {
+        let tag = &idx.list[tag_idx];
         if exclude.contains(tag.name) {
             continue;
         }
@@ -149,24 +201,18 @@ fn fuzzy_token_hits<'a>(
                 continue;
             }
         }
-        let mut t_count = 0usize;
+        used.fill(false);
         let mut matched = 0usize;
-        let mut used = vec![false; q_stems.len()];
-        for raw_part in tag.name.split('_').filter(|s| !s.is_empty()) {
-            t_count += 1;
-            let t_stem = stem_token(raw_part);
-            if let Some((qi, _)) = q_stems
-                .iter()
-                .enumerate()
-                .find(|(i, qs)| !used[*i] && (**qs == t_stem || raw_part.starts_with(qs.as_str())))
-            {
+        for (raw_part, t_stem) in tag.parts.iter().zip(tag.stems.iter()) {
+            if let Some((qi, _)) = q_stems.iter().enumerate().find(|(i, qs)| {
+                !used[*i] && (qs.as_str() == t_stem.as_str() || raw_part.starts_with(qs.as_str()))
+            }) {
                 used[qi] = true;
                 matched += 1;
             }
         }
-        let min_req = if q_stems.len() >= 2 { 2 } else { 1 };
         if matched >= min_req {
-            let exact_len = matched == q_stems.len() && t_count == q_stems.len();
+            let exact_len = matched == q_stems.len() && tag.parts.len() == q_stems.len();
             scored.push(((matched, exact_len, tag.count), tag));
         }
     }

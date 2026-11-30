@@ -16,6 +16,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use uifumi_core::{
+    assets::get_or_create_thumbnail,
     session::StudioSession,
     uimori::{parse_uifumi_uri, UimoriDeepLink},
 };
@@ -683,6 +684,39 @@ fn consume_pending_deep_link(state: State<'_, WatcherState>) -> Option<UimoriDee
         .take()
 }
 
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(s, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_thumb_protocol_path(uri_path: &str) -> PathBuf {
+    let stripped = uri_path.strip_prefix('/').unwrap_or(uri_path);
+    let decoded = percent_decode_path(stripped);
+    if cfg!(windows) {
+        let trimmed = decoded.strip_prefix('/').unwrap_or(&decoded);
+        PathBuf::from(trimmed)
+    } else if decoded.starts_with('/') {
+        PathBuf::from(decoded)
+    } else {
+        PathBuf::from(format!("/{decoded}"))
+    }
+}
+
 pub fn run() {
     let initial_deep_link = std::env::args()
         .skip(1)
@@ -697,6 +731,40 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(WatcherState::with_initial_deep_link(initial_deep_link))
+        .register_asynchronous_uri_scheme_protocol("uifumi-thumb", |ctx, request, responder| {
+            let session = Arc::clone(&ctx.app_handle().state::<WatcherState>().session);
+            let uri_path = request.uri().path().to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                let target_path = decode_thumb_protocol_path(&uri_path);
+                let Some((ws_root, rel_path)) = session.resolve_opened_asset_path(&target_path)
+                else {
+                    let resp = tauri::http::Response::builder()
+                        .status(403)
+                        .body(Vec::new())
+                        .unwrap_or_default();
+                    responder.respond(resp);
+                    return;
+                };
+                match get_or_create_thumbnail(&ws_root, &rel_path) {
+                    Ok((bytes, mime)) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "public, max-age=3600")
+                            .body(bytes)
+                            .unwrap_or_default();
+                        responder.respond(resp);
+                    }
+                    Err(_) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(404)
+                            .body(Vec::new())
+                            .unwrap_or_default();
+                        responder.respond(resp);
+                    }
+                }
+            });
+        })
         .setup(|app| {
             let _ = app.get_webview_window("main");
             start_single_instance_listener(app.handle().clone());

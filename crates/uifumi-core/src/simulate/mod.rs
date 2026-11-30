@@ -11,7 +11,11 @@ use crate::{
 use cbs_eval::eval_cbs_text_with_temp;
 use fancy_regex::RegexBuilder as FancyRegexBuilder;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::{Arc, OnceLock, RwLock},
+};
 
 fn default_true() -> bool {
     true
@@ -193,11 +197,31 @@ pub(crate) fn parse_default_toggles(raw: &str) -> BTreeMap<String, String> {
     map
 }
 
-pub(crate) fn compile_fancy_regex(
-    pattern: &str,
-    flag: &str,
-) -> std::result::Result<fancy_regex::Regex, String> {
-    let mut prefix = String::new();
+const REGEX_CACHE_MAX_ENTRIES: usize = 512;
+
+pub(crate) enum CompiledRegex {
+    Fast(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+impl CompiledRegex {
+    pub(crate) fn is_match(&self, text: &str) -> bool {
+        match self {
+            CompiledRegex::Fast(re) => re.is_match(text),
+            CompiledRegex::Fancy(re) => re.is_match(text).unwrap_or(false),
+        }
+    }
+
+    pub(crate) fn replace_js_style(&self, text: &str, replacement: &str, global: bool) -> String {
+        match self {
+            CompiledRegex::Fast(re) => replace_js_style_fast(re, text, replacement, global),
+            CompiledRegex::Fancy(re) => replace_js_style(re, text, replacement, global),
+        }
+    }
+}
+
+fn canonical_compile_flags(flag: &str) -> String {
+    let mut prefix = String::with_capacity(3);
     if flag.contains('i') {
         prefix.push('i');
     }
@@ -207,6 +231,63 @@ pub(crate) fn compile_fancy_regex(
     if flag.contains('s') {
         prefix.push('s');
     }
+    prefix
+}
+
+type RegexCacheMap = HashMap<(String, String), Arc<CompiledRegex>>;
+
+pub(crate) fn compile_cached_regex(
+    pattern: &str,
+    flag: &str,
+) -> std::result::Result<Arc<CompiledRegex>, String> {
+    static CACHE: OnceLock<RwLock<RegexCacheMap>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let prefix = canonical_compile_flags(flag);
+    let key = (pattern.to_string(), prefix.clone());
+
+    if let Ok(guard) = cache.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+
+    let full = if prefix.is_empty() {
+        pattern.to_string()
+    } else {
+        format!("(?{prefix}){pattern}")
+    };
+
+    let compiled = match regex::Regex::new(&full) {
+        Ok(fast) => Arc::new(CompiledRegex::Fast(fast)),
+        Err(_) => {
+            let fancy = FancyRegexBuilder::new(&full)
+                .backtrack_limit(250_000)
+                .build()
+                .map_err(|e| e.to_string())?;
+            Arc::new(CompiledRegex::Fancy(fancy))
+        }
+    };
+
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= REGEX_CACHE_MAX_ENTRIES {
+            let drop_count = guard.len() / 2;
+            let keys: Vec<(String, String)> = guard.keys().take(drop_count).cloned().collect();
+            for k in keys {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(key, Arc::clone(&compiled));
+    }
+
+    Ok(compiled)
+}
+
+#[allow(dead_code)]
+pub(crate) fn compile_fancy_regex(
+    pattern: &str,
+    flag: &str,
+) -> std::result::Result<fancy_regex::Regex, String> {
+    let prefix = canonical_compile_flags(flag);
     let full = if prefix.is_empty() {
         pattern.to_string()
     } else {
@@ -229,8 +310,8 @@ fn match_lore_keys(
         return None;
     }
     if use_regex {
-        if let Ok(re) = compile_fancy_regex(trimmed, "i") {
-            if re.is_match(haystack).unwrap_or(false) {
+        if let Ok(re) = compile_cached_regex(trimmed, "i") {
+            if re.is_match(haystack) {
                 return Some(format!("regex:{trimmed}"));
             }
         }
@@ -263,9 +344,9 @@ fn match_secondary_lore_keys(
     }
 
     if use_regex {
-        let matched = compile_fancy_regex(trimmed, "i")
+        let matched = compile_cached_regex(trimmed, "i")
             .ok()
-            .and_then(|re| re.is_match(haystack).ok())
+            .map(|re| re.is_match(haystack))
             .unwrap_or(false);
         return match selective_logic {
             1 | 2 => (!matched).then(|| format!("not-regex:{trimmed}")),
@@ -300,10 +381,47 @@ fn match_secondary_lore_keys(
     }
 }
 
-fn expand_js_replacement(
+trait CapturesAccess<'t> {
+    fn group_count(&self) -> usize;
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)>;
+    fn group_str(&self, idx: usize) -> Option<&'t str>;
+    fn named_str(&self, name: &str) -> Option<&'t str>;
+}
+
+impl<'t> CapturesAccess<'t> for fancy_regex::Captures<'t> {
+    fn group_count(&self) -> usize {
+        self.len()
+    }
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)> {
+        self.get(idx).map(|m| (m.start(), m.end()))
+    }
+    fn group_str(&self, idx: usize) -> Option<&'t str> {
+        self.get(idx).map(|m| m.as_str())
+    }
+    fn named_str(&self, name: &str) -> Option<&'t str> {
+        self.name(name).map(|m| m.as_str())
+    }
+}
+
+impl<'t> CapturesAccess<'t> for regex::Captures<'t> {
+    fn group_count(&self) -> usize {
+        self.len()
+    }
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)> {
+        self.get(idx).map(|m| (m.start(), m.end()))
+    }
+    fn group_str(&self, idx: usize) -> Option<&'t str> {
+        self.get(idx).map(|m| m.as_str())
+    }
+    fn named_str(&self, name: &str) -> Option<&'t str> {
+        self.name(name).map(|m| m.as_str())
+    }
+}
+
+fn expand_js_replacement<'t, C: CapturesAccess<'t>>(
     template: &str,
     full_text: &str,
-    caps: &fancy_regex::Captures<'_>,
+    caps: &C,
 ) -> String {
     let mut out = String::with_capacity(template.len());
     let bytes = template.as_bytes();
@@ -320,22 +438,22 @@ fn expand_js_replacement(
                     continue;
                 }
                 b'&' => {
-                    if let Some(m) = caps.get(0) {
-                        out.push_str(m.as_str());
+                    if let Some(s) = caps.group_str(0) {
+                        out.push_str(s);
                     }
                     i += 2;
                     continue;
                 }
                 b'`' => {
-                    if let Some(m) = caps.get(0) {
-                        out.push_str(&full_text[..m.start()]);
+                    if let Some((start, _)) = caps.group_span(0) {
+                        out.push_str(&full_text[..start]);
                     }
                     i += 2;
                     continue;
                 }
                 b'\'' => {
-                    if let Some(m) = caps.get(0) {
-                        out.push_str(&full_text[m.end()..]);
+                    if let Some((_, end)) = caps.group_span(0) {
+                        out.push_str(&full_text[end..]);
                     }
                     i += 2;
                     continue;
@@ -343,8 +461,8 @@ fn expand_js_replacement(
                 b'<' => {
                     if let Some(end) = template[i + 2..].find('>') {
                         let name = &template[i + 2..i + 2 + end];
-                        if let Some(m) = caps.name(name) {
-                            out.push_str(m.as_str());
+                        if let Some(s) = caps.named_str(name) {
+                            out.push_str(s);
                         }
                         i = i + 2 + end + 1;
                         continue;
@@ -353,9 +471,9 @@ fn expand_js_replacement(
                 b'0' => {
                     if i + 2 < len && bytes[i + 2].is_ascii_digit() {
                         let two = (bytes[i + 2] - b'0') as usize;
-                        if two >= 1 && two < caps.len() {
-                            if let Some(m) = caps.get(two) {
-                                out.push_str(m.as_str());
+                        if two >= 1 && two < caps.group_count() {
+                            if let Some(s) = caps.group_str(two) {
+                                out.push_str(s);
                             }
                             i += 3;
                             continue;
@@ -367,14 +485,14 @@ fn expand_js_replacement(
                     let mut consumed = 2usize;
                     if i + 2 < len && bytes[i + 2].is_ascii_digit() {
                         let two = idx_val * 10 + (bytes[i + 2] - b'0') as usize;
-                        if two < caps.len() {
+                        if two < caps.group_count() {
                             idx_val = two;
                             consumed = 3;
                         }
                     }
-                    if idx_val < caps.len() {
-                        if let Some(m) = caps.get(idx_val) {
-                            out.push_str(m.as_str());
+                    if idx_val < caps.group_count() {
+                        if let Some(s) = caps.group_str(idx_val) {
+                            out.push_str(s);
                         }
                         i += consumed;
                         continue;
@@ -387,6 +505,44 @@ fn expand_js_replacement(
         out.push(ch);
         i += ch.len_utf8();
     }
+    out
+}
+
+fn replace_js_style_fast(
+    re: &regex::Regex,
+    text: &str,
+    replacement: &str,
+    global: bool,
+) -> String {
+    if !global {
+        let Some(caps) = re.captures(text) else {
+            return text.to_string();
+        };
+        let Some(m) = caps.get(0) else {
+            return text.to_string();
+        };
+        let mut out = String::with_capacity(text.len());
+        out.push_str(&text[..m.start()]);
+        out.push_str(&expand_js_replacement(replacement, text, &caps));
+        out.push_str(&text[m.end()..]);
+        return out;
+    }
+
+    let mut iter = re.captures_iter(text).peekable();
+    if iter.peek().is_none() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last_end = 0usize;
+    for caps in iter {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        out.push_str(&text[last_end..m.start()]);
+        out.push_str(&expand_js_replacement(replacement, text, &caps));
+        last_end = m.end();
+    }
+    out.push_str(&text[last_end..]);
     out
 }
 
@@ -465,9 +621,9 @@ pub fn simulate_single_regex(
     } else {
         ("g", true)
     };
-    let re = compile_fancy_regex(&rule.in_pattern, effective_flag)
+    let re = compile_cached_regex(&rule.in_pattern, effective_flag)
         .map_err(|e| format!("정규식 오류: {e}"))?;
-    let replaced = replace_js_style(&re, &first_pass, &rule.out_pattern, is_global);
+    let replaced = re.replace_js_style(&first_pass, &rule.out_pattern, is_global);
     Ok(eval_cbs_text_with_temp(
         &replaced,
         &doc.manifest.name,
@@ -762,8 +918,8 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         } else {
             ("g", true)
         };
-        if let Ok(re) = compile_fancy_regex(&rule.in_pattern, eff_flag) {
-            let replaced = replace_js_style(&re, &current, &rule.out_pattern, is_global);
+        if let Ok(re) = compile_cached_regex(&rule.in_pattern, eff_flag) {
+            let replaced = re.replace_js_style(&current, &rule.out_pattern, is_global);
             if replaced != current {
                 applied_regex.push(if rule.comment.is_empty() {
                     rule.in_pattern.clone()

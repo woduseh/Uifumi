@@ -11,8 +11,8 @@ use crate::{
     workspace::{
         build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, load_workspace,
         pack_to_bytes, read_raw_sidecar, save_workspace, unpack_bytes_to_dir,
-        unpack_charx_archive, unpack_risum_archive, unpack_risup_archive, ArtifactKind, RawSidecar,
-        WorkspaceDocument, WorkspaceSummary,
+        unpack_charx_archive, unpack_charx_file_streaming, unpack_risum_file_streaming,
+        unpack_risup_archive, ArtifactKind, RawSidecar, WorkspaceDocument, WorkspaceSummary,
     },
     Result, UifumiError,
 };
@@ -560,7 +560,6 @@ pub fn unpack_and_verify_fast(
     source_path: &Path,
     target_dir: &Path,
 ) -> Result<(WorkspaceSummary, WorkspaceDocument, RoundtripReport)> {
-    let bytes = fs::read(source_path)?;
     let lower_ext = source_path
         .extension()
         .and_then(|s| s.to_str())
@@ -573,49 +572,157 @@ pub fn unpack_and_verify_fast(
         .unwrap_or("workspace");
     fs::create_dir_all(target_dir)?;
 
-    let (kind, expected_json, expected_assets, summary) = match lower_ext.as_str() {
-        "charx" | "png" | "json" => {
-            let archive = match lower_ext.as_str() {
-                "png" => parse_png_card(&bytes)?,
-                "json" => parse_json_card(&bytes)?,
-                _ => parse_charx_bytes(&bytes)?,
-            };
-            let (canon, assets) = canonicalize_charx(&archive);
-            let summary = unpack_charx_archive(archive, target_dir, fallback_name)?;
-            (ArtifactKind::Charx, canon, assets, summary)
+    match lower_ext.as_str() {
+        "charx" => {
+            let (summary, meta) =
+                unpack_charx_file_streaming(source_path, target_dir, fallback_name)?;
+            let expected_json =
+                canonicalize_charx_meta(&meta.card, meta.module_json.as_ref(), &meta.x_meta);
+            let mut expected_assets = meta.asset_hashes;
+            for e in &meta.extra_entries {
+                expected_assets.insert(
+                    format!("extra:{}", normalize_zip_path(&e.path)),
+                    sha256_hex(&e.data),
+                );
+            }
+
+            let doc = load_workspace(target_dir)?;
+            let raw = read_raw_sidecar(target_dir);
+            let (card, module_json) = build_charx_doc_values(&doc, &raw);
+            let actual_json = canonicalize_charx_meta(&card, Some(&module_json), &raw.x_meta);
+
+            let disk_paths: HashSet<String> = doc
+                .assets
+                .iter()
+                .map(|a| normalize_zip_path(&a.path))
+                .collect();
+            let mut actual_assets = BTreeMap::new();
+            for (k, h) in &expected_assets {
+                if !k.starts_with("extra:") && disk_paths.contains(k) {
+                    actual_assets.insert(k.clone(), h.clone());
+                }
+            }
+            for path in &disk_paths {
+                if !actual_assets.contains_key(path) {
+                    let full = target_dir.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    actual_assets.insert(path.clone(), sha256_file_hex(&full)?);
+                }
+            }
+            for (p, b64) in &raw.extra_entries_b64 {
+                if let Ok(data) = B64.decode(b64) {
+                    actual_assets.insert(format!("extra:{}", normalize_zip_path(p)), sha256_hex(&data));
+                }
+            }
+
+            let report = compare_canonical(
+                ArtifactKind::Charx,
+                &source_path.display().to_string(),
+                &expected_json,
+                &expected_assets,
+                &actual_json,
+                &actual_assets,
+            );
+            Ok((summary, doc, report))
         }
         "risum" => {
-            let archive = parse_risum(&bytes)?;
-            let (canon, assets) = canonicalize_risum(&archive.module_json, &archive.assets);
-            let summary =
-                unpack_risum_archive(archive.module_json, archive.assets, target_dir, fallback_name)?;
-            (ArtifactKind::Risum, canon, assets, summary)
+            let (summary, module_json, expected_assets) =
+                unpack_risum_file_streaming(source_path, target_dir, fallback_name)?;
+            let expected_json = canonicalize_risum_meta(&module_json);
+
+            let doc = load_workspace(target_dir)?;
+            let raw = read_raw_sidecar(target_dir);
+            let mut rebuilt = build_risum_doc_value(&doc, &raw);
+            let mut asset_tuples: Vec<Value> = Vec::new();
+            let mut actual_assets = BTreeMap::new();
+            let mut seen_paths = HashSet::new();
+            for (idx, rec) in raw.risum_asset_map.iter().enumerate() {
+                let safe_rel = sanitize_rel_path(&rec.file_path)?;
+                let full = target_dir.join(safe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if full.exists() {
+                    seen_paths.insert(safe_rel);
+                    asset_tuples.push(json!([rec.name, rec.uri, rec.ext]));
+                    let key = format!("asset[{idx}]");
+                    if let Some(h) = expected_assets.get(&key) {
+                        actual_assets.insert(key, h.clone());
+                    } else {
+                        actual_assets.insert(key, sha256_file_hex(&full)?);
+                    }
+                }
+            }
+            for a in &doc.assets {
+                if seen_paths.contains(&a.path) {
+                    continue;
+                }
+                let full = target_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let idx = asset_tuples.len();
+                asset_tuples.push(json!([a.name, "", a.ext]));
+                actual_assets.insert(format!("asset[{idx}]"), sha256_file_hex(&full)?);
+            }
+            let target_mod = if rebuilt.get("module").is_some() {
+                rebuilt.get_mut("module")
+            } else {
+                Some(&mut rebuilt)
+            };
+            if let Some(m) = target_mod.and_then(|v| v.as_object_mut()) {
+                m.insert("assets".into(), Value::Array(asset_tuples));
+            }
+            let actual_json = canonicalize_risum_meta(&rebuilt);
+            let report = compare_canonical(
+                ArtifactKind::Risum,
+                &source_path.display().to_string(),
+                &expected_json,
+                &expected_assets,
+                &actual_json,
+                &actual_assets,
+            );
+            Ok((summary, doc, report))
+        }
+        "png" | "json" => {
+            let bytes = fs::read(source_path)?;
+            let archive = if lower_ext == "png" {
+                parse_png_card(&bytes)?
+            } else {
+                parse_json_card(&bytes)?
+            };
+            let (expected_json, expected_assets) = canonicalize_charx(&archive);
+            let summary = unpack_charx_archive(archive, target_dir, fallback_name)?;
+            let doc = load_workspace(target_dir)?;
+            let raw = read_raw_sidecar(target_dir);
+            let (actual_json, actual_assets) =
+                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw)?;
+            let report = compare_canonical(
+                ArtifactKind::Charx,
+                &source_path.display().to_string(),
+                &expected_json,
+                &expected_assets,
+                &actual_json,
+                &actual_assets,
+            );
+            Ok((summary, doc, report))
         }
         "risup" => {
+            let bytes = fs::read(source_path)?;
             let archive = parse_risup(&bytes)?;
-            let canon = canonicalize_risup(&archive);
+            let expected_json = canonicalize_risup(&archive);
             let summary = unpack_risup_archive(archive, target_dir, fallback_name)?;
-            (ArtifactKind::Risup, canon, BTreeMap::new(), summary)
+            let doc = load_workspace(target_dir)?;
+            let raw = read_raw_sidecar(target_dir);
+            let (actual_json, actual_assets) =
+                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw)?;
+            let report = compare_canonical(
+                ArtifactKind::Risup,
+                &source_path.display().to_string(),
+                &expected_json,
+                &BTreeMap::new(),
+                &actual_json,
+                &actual_assets,
+            );
+            Ok((summary, doc, report))
         }
-        _ => {
-            return Err(UifumiError::Format(format!(
-                "지원하지 않는 파일 형식입니다: .{lower_ext}"
-            )))
-        }
-    };
-
-    let doc = load_workspace(target_dir)?;
-    let raw = read_raw_sidecar(target_dir);
-    let (actual_json, actual_assets) = canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw)?;
-    let report = compare_canonical(
-        kind,
-        &source_path.display().to_string(),
-        &expected_json,
-        &expected_assets,
-        &actual_json,
-        &actual_assets,
-    );
-    Ok((summary, doc, report))
+        _ => Err(UifumiError::Format(format!(
+            "지원하지 않는 파일 형식입니다: .{lower_ext}"
+        ))),
+    }
 }
 
 fn compare_repacked_bytes(

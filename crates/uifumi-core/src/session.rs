@@ -1,8 +1,8 @@
 use crate::{
     assets::{
-        analyze_asset_wizard, apply_asset_wizard, delete_workspace_asset, import_asset_bytes,
-        import_asset_files, list_workspace_assets, optimize_assets_webp, rename_workspace_asset,
-        UploadedAssetBytes,
+        analyze_asset_wizard, apply_asset_wizard, delete_workspace_asset,
+        import_asset_bytes_with_options, import_asset_files_with_options, list_workspace_assets,
+        optimize_assets_webp_with_options, rename_workspace_asset, UploadedAssetBytes,
     },
     codec_charx::has_png_card_chunk,
     danbooru::search_tags,
@@ -215,6 +215,8 @@ struct ManageAssetsParams {
     #[serde(default, alias = "convert_webp")]
     convert_webp: bool,
     #[serde(default)]
+    lossless: bool,
+    #[serde(default)]
     subdir: Option<String>,
     #[serde(default)]
     items: Vec<UploadedAssetBytes>,
@@ -344,6 +346,23 @@ impl StudioSession {
         roots
             .iter()
             .any(|root| ws_canon == *root || ws_canon.starts_with(root))
+    }
+
+    pub fn resolve_opened_asset_path(&self, full_path: &Path) -> Option<(PathBuf, String)> {
+        let full_canon = fs::canonicalize(full_path).ok()?;
+        let roots = self
+            .opened_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for root in roots.iter() {
+            if let Ok(rel) = full_canon.strip_prefix(root) {
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if norm.starts_with("assets/") {
+                    return Some((root.clone(), norm));
+                }
+            }
+        }
+        None
     }
 
     fn refresh_after_disk_mutation(
@@ -675,7 +694,8 @@ impl StudioSession {
                         ))
                     }),
                     "optimize_webp" => self.with_workspace_write(&p.workspace_dir, || {
-                        let report = optimize_assets_webp(ws).map_err(|e| e.to_string())?;
+                        let report = optimize_assets_webp_with_options(ws, p.lossless)
+                            .map_err(|e| e.to_string())?;
                         let mut extra = report.updated_files.clone();
                         for (old_p, new_p) in &report.renamed_paths {
                             extra.push(old_p.clone());
@@ -696,17 +716,28 @@ impl StudioSession {
                     }),
                     "import_files" => self.with_workspace_write(&p.workspace_dir, || {
                         let subdir = p.subdir.as_deref().unwrap_or("other");
-                        let report =
-                            import_asset_files(ws, &p.source_paths, subdir, p.convert_webp)
-                                .map_err(|e| e.to_string())?;
+                        let report = import_asset_files_with_options(
+                            ws,
+                            &p.source_paths,
+                            subdir,
+                            p.convert_webp,
+                            p.lossless,
+                        )
+                        .map_err(|e| e.to_string())?;
                         let extra = report.imported.clone();
                         let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
                         Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
                     }),
                     "import_bytes" => self.with_workspace_write(&p.workspace_dir, || {
                         let subdir = p.subdir.as_deref().unwrap_or("other");
-                        let report = import_asset_bytes(ws, &p.items, subdir, p.convert_webp)
-                            .map_err(|e| e.to_string())?;
+                        let report = import_asset_bytes_with_options(
+                            ws,
+                            &p.items,
+                            subdir,
+                            p.convert_webp,
+                            p.lossless,
+                        )
+                        .map_err(|e| e.to_string())?;
                         let extra = report.imported.clone();
                         let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
                         Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))

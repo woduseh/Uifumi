@@ -99,6 +99,7 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
   const [convertWebpOnImport, setConvertWebpOnImport] = useState(true);
+  const [webpLossless, setWebpLossless] = useState(false);
   const [packModalOpen, setPackModalOpen] = useState(false);
 
   const [showFirstRunBanner, setShowFirstRunBanner] = useState(
@@ -123,12 +124,14 @@ export function App() {
   const focusNonceRef = useRef(0);
   const sectionRef = useRef<StudioSection>(section);
   const convertWebpRef = useRef<boolean>(convertWebpOnImport);
+  const webpLosslessRef = useRef<boolean>(webpLossless);
   const scheduleLiveLinkRef = useRef<(dir: string) => void>(() => {});
   const refreshUimoriLinkRef = useRef<(dir: string) => void>(() => {});
   const resetUimoriLinkRef = useRef<() => void>(() => {});
 
   sectionRef.current = section;
   convertWebpRef.current = convertWebpOnImport;
+  webpLosslessRef.current = webpLossless;
 
   useEffect(() => {
     return () => {
@@ -317,6 +320,8 @@ export function App() {
                   currentDoc.workspace_dir,
                   imagePaths,
                   convertWebpRef.current,
+                  'other',
+                  webpLosslessRef.current,
                 );
                 await syncBackendDocument(report.document);
                 showToast(`에셋 ${report.imported.length}개를 공방에 입고했습니다.`);
@@ -685,7 +690,9 @@ export function App() {
                   <AssetsStudio
                     doc={doc}
                     convertWebpOnImport={convertWebpOnImport}
+                    webpLossless={webpLossless}
                     onChangeConvertWebp={setConvertWebpOnImport}
+                    onChangeWebpLossless={setWebpLossless}
                     onSyncDocument={syncBackendDocument}
                     onNotify={showNotice}
                   />

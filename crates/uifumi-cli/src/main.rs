@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 use uifumi_core::{
+    assets::optimize_assets_webp_with_options,
     diagnose::{diagnose_workspace, diagnose_workspaces_parallel, discover_workspaces},
     diff::{diff_targets, format_diff_report_text},
     doctor::{
@@ -203,6 +204,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 공방 내 이미지 에셋을 WebP로 일괄 최적화하고 본문 참조를 갱신합니다.
+    OptimizeWebp {
+        /// 대상 공방 폴더 경로
+        workspace_dir: PathBuf,
+        /// 무손실 WebP 모드 사용 (기본은 손실 quality=85)
+        #[arg(long)]
+        lossless: bool,
+    },
     /// 공방 변경 사항을 Uimori 서재로 푸시(신규 등록 또는 인플레이스 동기화)합니다.
     PushUimori {
         /// 푸시할 공방 폴더 경로
@@ -219,6 +228,9 @@ enum Commands {
         /// 폴더 변경을 감시하며 저장할 때마다 자동으로 증분 푸시
         #[arg(long)]
         watch: bool,
+        /// 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산
+        #[arg(long)]
+        force_rehash: bool,
     },
     /// Uimori 서재의 콘텐츠 및 프리셋 목록을 조회합니다.
     ListUimori {
@@ -369,6 +381,7 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
         base_url: req.base_url.clone(),
         access_token: req.access_token.clone(),
         create_chat: false,
+        force_rehash: req.force_rehash,
     };
 
     loop {
@@ -631,12 +644,19 @@ fn main() -> ExitCode {
                     Ok(())
                 }
             }),
+        Commands::OptimizeWebp {
+            workspace_dir,
+            lossless,
+        } => optimize_assets_webp_with_options(&workspace_dir, lossless)
+            .map_err(|e| e.to_string())
+            .and_then(|report| print_json!(&report)),
         Commands::PushUimori {
             workspace_dir,
             url,
             token_env,
             no_chat,
             watch,
+            force_rehash,
         } => {
             let token = std::env::var(&token_env)
                 .ok()
@@ -645,6 +665,7 @@ fn main() -> ExitCode {
                 base_url: url,
                 access_token: token,
                 create_chat: !no_chat,
+                force_rehash,
             };
             if watch {
                 run_watch_push_uimori(&workspace_dir, &req)

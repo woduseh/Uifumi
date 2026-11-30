@@ -8,8 +8,8 @@ use std::{
 use uifumi_core::{
     assets::{
         analyze_asset_wizard, apply_asset_wizard, delete_workspace_asset,
-        delete_workspace_assets_batch, import_asset_files, list_workspace_assets,
-        optimize_assets_webp, rename_workspace_asset, rename_workspace_assets_batch,
+        delete_workspace_assets_batch, import_asset_files_with_options, list_workspace_assets,
+        optimize_assets_webp_with_options, rename_workspace_asset, rename_workspace_assets_batch,
     },
     danbooru::{search_tags, search_tags_batch, validate_tags},
     diagnose::{
@@ -123,7 +123,8 @@ fn tool_definitions() -> Value {
                     "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL 또는 http://127.0.0.1:4310)" },
                     "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수 조회)" },
                     "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
-                    "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" }
+                    "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
+                    "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" }
                 }
             }
         }),
@@ -265,6 +266,10 @@ fn tool_definitions() -> Value {
                     "convert_webp": {
                         "type": "boolean",
                         "description": "import 시 WebP 변환 여부 (기본 false)"
+                    },
+                    "lossless": {
+                        "type": "boolean",
+                        "description": "optimize_webp 또는 import(convert_webp=true) 시 무손실 WebP 사용 여부 (기본 false: 손실 q=85)"
                     },
                     "rel_path": {
                         "type": "string",
@@ -657,10 +662,15 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                         .get("create_chat")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let force_rehash = args
+                        .get("force_rehash")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let req = UimoriPushRequest {
                         base_url,
                         access_token,
                         create_chat,
+                        force_rehash,
                     };
                     let batch_dirs = parse_string_vec(args.get("workspace_dirs"));
                     if !batch_dirs.is_empty() {
@@ -959,10 +969,17 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     list_workspace_assets(ws).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string()),
-                "optimize_webp" => serde_json::to_value(
-                    optimize_assets_webp(ws).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string()),
+                "optimize_webp" => {
+                    let lossless = args
+                        .get("lossless")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    serde_json::to_value(
+                        optimize_assets_webp_with_options(ws, lossless)
+                            .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())
+                }
                 "analyze_wizard" => serde_json::to_value(
                     analyze_asset_wizard(ws).map_err(|e| e.to_string())?,
                 )
@@ -986,12 +1003,16 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                         .get("convert_webp")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let lossless = args
+                        .get("lossless")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let subdir = args
                         .get("subdir")
                         .and_then(|v| v.as_str())
                         .unwrap_or("other");
                     serde_json::to_value(
-                        import_asset_files(ws, &paths, subdir, convert)
+                        import_asset_files_with_options(ws, &paths, subdir, convert, lossless)
                             .map_err(|e| e.to_string())?,
                     )
                     .map_err(|e| e.to_string())

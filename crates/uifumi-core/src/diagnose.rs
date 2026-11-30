@@ -2,7 +2,7 @@ use crate::{
     cbs::{analyze_cbs, Severity},
     codec_charx::normalize_regex_type,
     lua_analysis::{analyze_lua_detailed, LuaVarWritePattern},
-    simulate::{compile_fancy_regex, parse_default_toggles, parse_default_vars},
+    simulate::{compile_cached_regex, parse_default_toggles, parse_default_vars},
     workspace::{load_workspace, ArtifactKind, WorkspaceDocument},
     Result,
 };
@@ -479,7 +479,7 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
             );
             if lore.use_regex {
                 if !lore.keys.trim().is_empty() {
-                    if let Err(err) = compile_fancy_regex(lore.keys.trim(), "i") {
+                    if let Err(err) = compile_cached_regex(lore.keys.trim(), "i") {
                         acc.findings.push(DiagnosticFinding {
                             section: "lore".into(),
                             code: "lore.invalid-regex".into(),
@@ -492,7 +492,7 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
                     }
                 }
                 if lore.selective && !lore.secondary_keys.trim().is_empty() {
-                    if let Err(err) = compile_fancy_regex(lore.secondary_keys.trim(), "i") {
+                    if let Err(err) = compile_cached_regex(lore.secondary_keys.trim(), "i") {
                         acc.findings.push(DiagnosticFinding {
                             section: "lore".into(),
                             code: "lore.invalid-regex".into(),
@@ -623,7 +623,7 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
             } else {
                 "g"
             };
-            if let Err(err) = compile_fancy_regex(&rule.in_pattern, eff_flag) {
+            if let Err(err) = compile_cached_regex(&rule.in_pattern, eff_flag) {
                 acc.findings.push(DiagnosticFinding {
                     section: "regex".into(),
                     code: "regex.invalid-pattern".into(),
