@@ -35,6 +35,7 @@ struct TagEntry {
     count: u64,
     parts: Vec<&'static str>,
     stems: Vec<String>,
+    alnum: String,
 }
 
 impl TagEntry {
@@ -51,8 +52,16 @@ impl TagEntry {
 struct TagIndex {
     list: Vec<TagEntry>,
     by_name: HashMap<&'static str, usize>,
+    by_alnum: HashMap<String, Vec<usize>>,
     by_stem: HashMap<String, Vec<usize>>,
     sorted_parts: Vec<(&'static str, Vec<usize>)>,
+}
+
+fn alnum_key(s: &str) -> String {
+    s.bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
 }
 
 fn category_name(id: u8) -> &'static str {
@@ -96,6 +105,7 @@ fn index() -> &'static TagIndex {
             let count = p3.trim().parse::<u64>().unwrap_or(0);
             let parts: Vec<&'static str> = name.split('_').filter(|s| !s.is_empty()).collect();
             let stems: Vec<String> = parts.iter().map(|p| stem_token(p)).collect();
+            let alnum = alnum_key(name);
             list.push(TagEntry {
                 id,
                 name,
@@ -103,14 +113,19 @@ fn index() -> &'static TagIndex {
                 count,
                 parts,
                 stems,
+                alnum,
             });
         }
         list.sort_by_key(|a| std::cmp::Reverse(a.count));
         let mut by_name = HashMap::with_capacity(list.len());
+        let mut by_alnum: HashMap<String, Vec<usize>> = HashMap::with_capacity(list.len());
         let mut by_stem: HashMap<String, Vec<usize>> = HashMap::with_capacity(list.len());
         let mut by_part: HashMap<&'static str, Vec<usize>> = HashMap::with_capacity(list.len());
         for (idx, tag) in list.iter().enumerate() {
             by_name.insert(tag.name, idx);
+            if !tag.alnum.is_empty() {
+                by_alnum.entry(tag.alnum.clone()).or_default().push(idx);
+            }
             for s in &tag.stems {
                 let entry = by_stem.entry(s.clone()).or_default();
                 if entry.last() != Some(&idx) {
@@ -129,6 +144,7 @@ fn index() -> &'static TagIndex {
         TagIndex {
             list,
             by_name,
+            by_alnum,
             by_stem,
             sorted_parts,
         }
@@ -222,37 +238,92 @@ fn fuzzy_token_hits<'a>(
 }
 
 pub fn search_tags(query: &str, category: Option<&str>, limit: usize) -> Vec<DanbooruTag> {
-    let q = query
-        .trim()
-        .to_ascii_lowercase()
-        .replace([' ', '-'], "_");
+    let raw_lower = query.trim().to_ascii_lowercase().replace(' ', "_");
+    let q = raw_lower.replace('-', "_");
     let cap = limit.clamp(1, 100);
     let idx = index();
 
-    let mut prefix_hits: Vec<&TagEntry> = Vec::with_capacity(cap);
-    let mut contains_hits: Vec<&TagEntry> = Vec::new();
-
-    for tag in &idx.list {
-        if let Some(cat) = category {
-            if !cat.is_empty() && !tag.category.eq_ignore_ascii_case(cat) {
-                continue;
-            }
+    let matches_cat = |tag: &TagEntry| -> bool {
+        match category {
+            Some(cat) if !cat.is_empty() => tag.category.eq_ignore_ascii_case(cat),
+            _ => true,
         }
-        if q.is_empty() || tag.name.starts_with(&q) {
-            prefix_hits.push(tag);
+    };
+
+    let mut prefix_hits: Vec<(usize, &TagEntry)> = Vec::with_capacity(cap);
+    let mut contains_hits: Vec<(usize, &TagEntry)> = Vec::new();
+
+    for (tag_idx, tag) in idx.list.iter().enumerate() {
+        if !matches_cat(tag) {
+            continue;
+        }
+        if q.is_empty() || tag.name.starts_with(&raw_lower) || tag.name.starts_with(&q) {
+            prefix_hits.push((tag_idx, tag));
             if prefix_hits.len() >= cap {
                 break;
             }
-        } else if contains_hits.len() < cap && tag.name.contains(&q) {
-            contains_hits.push(tag);
+        } else if contains_hits.len() < cap
+            && (tag.name.contains(&raw_lower) || tag.name.contains(&q))
+        {
+            contains_hits.push((tag_idx, tag));
         }
     }
 
     let rem = cap.saturating_sub(prefix_hits.len());
-    let mut results: Vec<&TagEntry> = prefix_hits
+    let mut seen_indices: HashSet<usize> = HashSet::with_capacity(cap);
+    let mut results: Vec<&TagEntry> = Vec::with_capacity(cap);
+    for (tag_idx, tag) in prefix_hits
         .into_iter()
         .chain(contains_hits.into_iter().take(rem))
-        .collect();
+    {
+        if seen_indices.insert(tag_idx) {
+            results.push(tag);
+        }
+    }
+
+    if results.len() < cap && !q.is_empty() {
+        let q_alnum = alnum_key(query);
+        if !q_alnum.is_empty() {
+            if let Some(exact_ids) = idx.by_alnum.get(&q_alnum) {
+                for &tag_idx in exact_ids {
+                    if results.len() >= cap {
+                        break;
+                    }
+                    let tag = &idx.list[tag_idx];
+                    if matches_cat(tag) && seen_indices.insert(tag_idx) {
+                        results.push(tag);
+                    }
+                }
+            }
+            if results.len() < cap {
+                let mut alnum_prefix: Vec<(usize, &TagEntry)> = Vec::new();
+                let mut alnum_contains: Vec<(usize, &TagEntry)> = Vec::new();
+                let needed = cap - results.len();
+                for (tag_idx, tag) in idx.list.iter().enumerate() {
+                    if seen_indices.contains(&tag_idx) || !matches_cat(tag) || tag.alnum.is_empty()
+                    {
+                        continue;
+                    }
+                    if tag.alnum.starts_with(&q_alnum) {
+                        alnum_prefix.push((tag_idx, tag));
+                        if alnum_prefix.len() >= needed {
+                            break;
+                        }
+                    } else if alnum_contains.len() < needed && tag.alnum.contains(&q_alnum) {
+                        alnum_contains.push((tag_idx, tag));
+                    }
+                }
+                for (tag_idx, tag) in alnum_prefix.into_iter().chain(alnum_contains) {
+                    if results.len() >= cap {
+                        break;
+                    }
+                    if seen_indices.insert(tag_idx) {
+                        results.push(tag);
+                    }
+                }
+            }
+        }
+    }
 
     if results.len() < cap && !q.is_empty() {
         let seen: HashSet<&str> = results.iter().map(|t| t.name).collect();
@@ -282,11 +353,13 @@ pub fn validate_tags(tags: &[String]) -> Vec<TagValidation> {
     let idx = index();
     tags.iter()
         .map(|raw| {
-            let norm = raw
-                .trim()
-                .to_ascii_lowercase()
-                .replace([' ', '-'], "_");
-            if let Some(&pos) = idx.by_name.get(norm.as_str()) {
+            let space_norm = raw.trim().to_ascii_lowercase().replace(' ', "_");
+            let norm = space_norm.replace('-', "_");
+            if let Some(&pos) = idx
+                .by_name
+                .get(space_norm.as_str())
+                .or_else(|| idx.by_name.get(norm.as_str()))
+            {
                 let found = &idx.list[pos];
                 TagValidation {
                     tag: raw.clone(),
@@ -297,16 +370,39 @@ pub fn validate_tags(tags: &[String]) -> Vec<TagValidation> {
                 }
             } else {
                 let mut suggestions: Vec<String> = Vec::new();
-                let seen = HashSet::new();
-                for hit in fuzzy_token_hits(idx, &norm, None, &seen, 5) {
-                    suggestions.push(hit.name.to_string());
-                }
-                for hit in search_tags(&norm, None, 5) {
-                    if suggestions.len() >= 5 {
-                        break;
+                let q_alnum = alnum_key(raw);
+                if !q_alnum.is_empty() {
+                    if let Some(exact_ids) = idx.by_alnum.get(&q_alnum) {
+                        for &pos in exact_ids {
+                            if suggestions.len() >= 5 {
+                                break;
+                            }
+                            let cand = idx.list[pos].name.to_string();
+                            if !suggestions.contains(&cand) {
+                                suggestions.push(cand);
+                            }
+                        }
                     }
-                    if !suggestions.contains(&hit.name) {
-                        suggestions.push(hit.name);
+                }
+                if suggestions.len() < 5 {
+                    let seen = HashSet::new();
+                    for hit in fuzzy_token_hits(idx, &norm, None, &seen, 5) {
+                        if suggestions.len() >= 5 {
+                            break;
+                        }
+                        if !suggestions.iter().any(|s| s == hit.name) {
+                            suggestions.push(hit.name.to_string());
+                        }
+                    }
+                }
+                if suggestions.len() < 5 {
+                    for hit in search_tags(raw, None, 5) {
+                        if suggestions.len() >= 5 {
+                            break;
+                        }
+                        if !suggestions.contains(&hit.name) {
+                            suggestions.push(hit.name);
+                        }
                     }
                 }
                 TagValidation {
@@ -339,5 +435,53 @@ mod tests {
         assert!(checked[0].suggestions.contains(&"long_hair".to_string()));
         assert_eq!(checked[1].status, "unknown");
         assert!(checked[1].suggestions.contains(&"ponytail".to_string()));
+    }
+
+    #[test]
+    fn matches_stripped_punctuation_anima_style_and_hyphenated_tags() {
+        let riyo_hits = search_tags("riyo_lyomsnpmp_style", None, 5);
+        assert!(!riyo_hits.is_empty());
+        assert_eq!(riyo_hits[0].name, "riyo_(lyomsnpmp)_(style)");
+
+        let alphes_hits = search_tags("alphes_style", None, 5);
+        assert!(!alphes_hits.is_empty());
+        assert_eq!(alphes_hits[0].name, "alphes_(style)");
+
+        let hyphen_hits = search_tags("see_through", None, 5);
+        assert!(!hyphen_hits.is_empty());
+        assert_eq!(hyphen_hits[0].name, "see-through");
+
+        let ar_hits = search_tags("ar_15", None, 5);
+        assert!(!ar_hits.is_empty());
+        assert_eq!(ar_hits[0].name, "ar-15");
+
+        let checked = validate_tags(&[
+            "riyo_lyomsnpmp_style".to_string(),
+            "alphes_style".to_string(),
+            "see_through".to_string(),
+            "two_tone_hair".to_string(),
+            "see-through".to_string(),
+        ]);
+        assert_eq!(checked[0].status, "unknown");
+        assert_eq!(
+            checked[0].suggestions.first().map(String::as_str),
+            Some("riyo_(lyomsnpmp)_(style)")
+        );
+        assert_eq!(checked[1].status, "unknown");
+        assert_eq!(
+            checked[1].suggestions.first().map(String::as_str),
+            Some("alphes_(style)")
+        );
+        assert_eq!(checked[2].status, "unknown");
+        assert_eq!(
+            checked[2].suggestions.first().map(String::as_str),
+            Some("see-through")
+        );
+        assert_eq!(checked[3].status, "unknown");
+        assert_eq!(
+            checked[3].suggestions.first().map(String::as_str),
+            Some("two-tone_hair")
+        );
+        assert_eq!(checked[4].status, "valid");
     }
 }

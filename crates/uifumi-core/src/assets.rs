@@ -3,7 +3,7 @@ use crate::{
     refactor::{rewrite_asset_refs_in_workspace, AssetRefReplacement, AssetRenameReport},
     workspace::{
         load_workspace, read_raw_sidecar, sanitize_slug, save_workspace, scan_assets, write_atomic,
-        write_raw_sidecar, AssetEntry, LorebookItem, RisumAssetRecord,
+        write_raw_sidecar, ArtifactKind, AssetEntry, LorebookItem, RegexItem, RisumAssetRecord,
     },
     Result, UifumiError,
 };
@@ -428,6 +428,26 @@ fn upsert_wizard_block(existing: &str, block: &str) -> String {
     }
 }
 
+fn ensure_wizard_markers(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let has_start = trimmed.contains(ASSET_OUTPUT_START);
+    let has_end = trimmed.contains(ASSET_OUTPUT_END);
+    match (has_start, has_end) {
+        (true, true) => {
+            let s = trimmed.find(ASSET_OUTPUT_START).unwrap_or(0);
+            let after = s + ASSET_OUTPUT_START.len();
+            if trimmed[after..].contains(ASSET_OUTPUT_END) {
+                trimmed.to_string()
+            } else {
+                format!("{ASSET_OUTPUT_START}\n{trimmed}\n{ASSET_OUTPUT_END}")
+            }
+        }
+        (true, false) => format!("{trimmed}\n{ASSET_OUTPUT_END}"),
+        (false, true) => format!("{ASSET_OUTPUT_START}\n{trimmed}"),
+        (false, false) => format!("{ASSET_OUTPUT_START}\n{trimmed}\n{ASSET_OUTPUT_END}"),
+    }
+}
+
 pub fn apply_asset_wizard(
     workspace_dir: &Path,
     target: &str,
@@ -435,7 +455,7 @@ pub fn apply_asset_wizard(
 ) -> Result<String> {
     let mut doc = load_workspace(workspace_dir)?;
     let block = match custom_block {
-        Some(b) if !b.trim().is_empty() => b.to_string(),
+        Some(b) if !b.trim().is_empty() => ensure_wizard_markers(b),
         _ => analyze_asset_wizard(workspace_dir)?.generated_block,
     };
     if block.trim().is_empty() {
@@ -449,16 +469,18 @@ pub fn apply_asset_wizard(
             doc.global_note = upsert_wizard_block(&doc.global_note, &block);
         }
         "lorebook" => {
-            if let Some(entry) = doc
-                .lorebook
-                .iter_mut()
-                .find(|l| l.comment == "에셋 출력 규칙" || l.content.contains(ASSET_OUTPUT_START))
-            {
+            if let Some(entry) = doc.lorebook.iter_mut().find(|l| {
+                l.content.contains(ASSET_OUTPUT_START)
+                    || l.comment == "에셋 출력 규칙"
+                    || l.comment.contains("이미지 출력 규칙")
+                    || l.comment.contains("Image Output Rules")
+            }) {
                 entry.content = upsert_wizard_block(&entry.content, &block);
             } else {
                 doc.lorebook.push(LorebookItem {
                     id: "asset_output_rules".into(),
-                    comment: "에셋 출력 규칙".into(),
+                    comment: "🖼️ 이미지 출력 규칙 (Image Output Rules)".into(),
+                    keys: "image, asset, illustration, 이미지, 에셋, 출력 규칙".into(),
                     always_active: true,
                     insert_order: 90,
                     mode: "normal".into(),
@@ -474,6 +496,26 @@ pub fn apply_asset_wizard(
                 "지원하지 않는 삽입 대상입니다: {target} (global_note 또는 lorebook)"
             )))
         }
+    }
+
+    if matches!(doc.kind, ArtifactKind::Charx | ArtifactKind::Risum)
+        && !doc.regex_scripts.iter().any(|r| {
+            r.regex_type.eq_ignore_ascii_case("editdisplay")
+                && r.in_pattern.to_ascii_lowercase().contains("img")
+                && r.in_pattern.to_ascii_lowercase().contains("src")
+        })
+    {
+        doc.regex_scripts.push(RegexItem {
+            id: "rx_asset_display".into(),
+            comment: "🖼️ 인라인 에셋 표시 (Inline Asset Display)".into(),
+            regex_type: "editdisplay".into(),
+            flag: "gi".into(),
+            able_flag: true,
+            in_pattern: "<img\\s+src=[\"']?((?!https?:|data:|blob:|/)[^\"'>\\s]+)[\"']?\\s*/?>"
+                .into(),
+            out_pattern: "{{image::$1}}".into(),
+            ..Default::default()
+        });
     }
 
     save_workspace(workspace_dir, &doc)?;
@@ -916,7 +958,89 @@ pub fn delete_workspace_asset(workspace_dir: &Path, rel_path: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{init_workspace, ArtifactKind};
+    use crate::{
+        diagnose::diagnose_workspace,
+        simulate::{simulate_workspace, SimulateRequest},
+        workspace::init_workspace,
+    };
+
+    #[test]
+    fn apply_wizard_wires_handoff_lorebook_and_display_regex_idempotently_with_custom_block() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "WizardBot").unwrap();
+        let other = dir.join("assets").join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("alice_casual_smile.webp"), b"x").unwrap();
+        fs::write(other.join("alice_formal_angry.webp"), b"x").unwrap();
+
+        let auto_block = apply_asset_wizard(dir, "lorebook", None).unwrap();
+        assert!(auto_block.starts_with(ASSET_OUTPUT_START));
+        assert!(auto_block.ends_with(ASSET_OUTPUT_END));
+
+        let doc1 = load_workspace(dir).unwrap();
+        assert_eq!(doc1.lorebook.len(), 1);
+        assert_eq!(
+            doc1.lorebook[0].comment,
+            "🖼️ 이미지 출력 규칙 (Image Output Rules)"
+        );
+        assert_eq!(
+            doc1.lorebook[0].keys,
+            "image, asset, illustration, 이미지, 에셋, 출력 규칙"
+        );
+        assert!(doc1.lorebook[0].always_active);
+        assert_eq!(doc1.regex_scripts.len(), 1);
+        assert_eq!(doc1.regex_scripts[0].id, "rx_asset_display");
+        assert_eq!(
+            doc1.regex_scripts[0].comment,
+            "🖼️ 인라인 에셋 표시 (Inline Asset Display)"
+        );
+        assert_eq!(doc1.regex_scripts[0].regex_type, "editdisplay");
+        assert_eq!(doc1.regex_scripts[0].flag, "gi");
+        assert!(doc1.regex_scripts[0].able_flag);
+        assert_eq!(doc1.regex_scripts[0].out_pattern, "{{image::$1}}");
+
+        let custom_v1 = apply_asset_wizard(
+            dir,
+            "lorebook",
+            Some("[Image Output Rules]\n- Custom v1: `<img src=\"alice_casual_smile\">`"),
+        )
+        .unwrap();
+        assert!(custom_v1.starts_with(ASSET_OUTPUT_START));
+        assert!(custom_v1.ends_with(ASSET_OUTPUT_END));
+
+        let custom_v2 = apply_asset_wizard(
+            dir,
+            "lorebook",
+            Some("[Image Output Rules]\n- Custom v2: `<img src=\"alice_formal_angry\">`"),
+        )
+        .unwrap();
+        let doc2 = load_workspace(dir).unwrap();
+        assert_eq!(doc2.lorebook.len(), 1);
+        assert_eq!(doc2.regex_scripts.len(), 1);
+        assert_eq!(doc2.lorebook[0].content, custom_v2);
+        assert!(!doc2.lorebook[0].content.contains("Custom v1"));
+
+        let diag = diagnose_workspace(dir).unwrap();
+        assert_eq!(diag.error_count, 0);
+
+        let sim = simulate_workspace(
+            dir,
+            &SimulateRequest {
+                mode: "editdisplay".into(),
+                input_text: Some(
+                    "Local <img src=\"alice_casual_smile\"> vs remote <img src=\"https://example.com/a.png\">"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sim.after_regex,
+            "Local {{image::alice_casual_smile}} vs remote <img src=\"https://example.com/a.png\">"
+        );
+    }
 
     #[test]
     fn asset_wizard_supports_risum_root_assets_and_guards_reversed_markers() {

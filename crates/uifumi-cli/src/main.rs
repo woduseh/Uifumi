@@ -1,5 +1,6 @@
 mod mcp;
 mod serve;
+mod uimori_env;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -650,11 +651,10 @@ fn main() -> ExitCode {
             watch,
             force_rehash,
         } => {
-            let token = std::env::var(&token_env)
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let base_url = uimori_env::resolve_uimori_url(Some(&url));
+            let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
             let req = UimoriPushRequest {
-                base_url: url,
+                base_url,
                 access_token: token,
                 create_chat: !no_chat,
                 force_rehash,
@@ -668,10 +668,9 @@ fn main() -> ExitCode {
             }
         }
         Commands::ListUimori { url, token_env } => {
-            let token = std::env::var(&token_env)
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            list_uimori_library(&url, token.as_deref())
+            let base_url = uimori_env::resolve_uimori_url(Some(&url));
+            let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
+            list_uimori_library(&base_url, token.as_deref())
                 .map_err(|e| e.to_string())
                 .and_then(|items| print_json!(&items))
         }
@@ -682,12 +681,11 @@ fn main() -> ExitCode {
             url,
             token_env,
         } => {
-            let token = std::env::var(&token_env)
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let base_url = uimori_env::resolve_uimori_url(Some(&url));
+            let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
             pull_from_uimori(
                 &UimoriPullRequest {
-                    base_url: url,
+                    base_url,
                     access_token: token,
                     resource_kind: kind.as_str().into(),
                     target_id: id,
