@@ -1,7 +1,6 @@
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    env,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
 };
@@ -78,8 +77,8 @@ fn tool_definitions() -> Value {
                         "description": "init 시 생성할 아티팩트 종류 (기본 charx)"
                     },
                     "name": { "type": "string", "description": "init 시 작품 표시 이름 (기본 '새 작품')" },
-                    "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL 또는 http://127.0.0.1:4310)" },
-                    "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수 조회)" },
+                    "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
+                    "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수·레지스트리 조회)" },
                     "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                     "resource_kind": {
                         "type": "string",
@@ -120,8 +119,8 @@ fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "배치 uimori_push 대상 공방 폴더 경로 목록"
                     },
-                    "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL 또는 http://127.0.0.1:4310)" },
-                    "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수 조회)" },
+                    "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
+                    "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수·레지스트리 조회)" },
                     "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                     "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
                     "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" }
@@ -238,7 +237,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "risu_assets",
-            "description": "공방 에셋의 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제와 이미지 출력 규칙 분석·반영을 수행합니다. action: list | optimize_webp | analyze_wizard | apply_wizard(target?) | import(source_paths, subdir?, convert_webp?) | rename(rel_path+new_name 또는 renames) | delete(rel_path 또는 rel_paths)",
+            "description": "공방 에셋의 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제와 이미지 출력 규칙 분석·반영을 수행합니다. action: list | optimize_webp | analyze_wizard | apply_wizard(target?, custom_block?) | import(source_paths, subdir?, convert_webp?) | rename(rel_path+new_name 또는 renames) | delete(rel_path 또는 rel_paths)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -252,6 +251,10 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["global_note", "lorebook"],
                         "description": "apply_wizard 삽입 대상 (기본 global_note)"
+                    },
+                    "custom_block": {
+                        "type": "string",
+                        "description": "apply_wizard 시 자동 분석 블록 대신 삽입할 커스텀 마크다운 블록(선택 — `<!-- uifumi:asset-output:start -->` 마커가 없으면 자동 감쌈)"
                     },
                     "source_paths": {
                         "type": "array",
@@ -361,35 +364,12 @@ fn parse_string_vec(val: Option<&Value>) -> Vec<String> {
 }
 
 fn resolve_uimori_auth(args: &Value) -> (String, Option<String>) {
-    let base_url = args
-        .get("base_url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| env::var("UIMORI_URL").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "http://127.0.0.1:4310".into());
-
-    let explicit_token = args
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-
-    let token_env_name = args
-        .get("token_env")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("UIMORI_ACCESS_TOKEN");
-
-    let access_token = explicit_token.or_else(|| {
-        env::var(token_env_name)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
-
+    let base_url =
+        crate::uimori_env::resolve_uimori_url(args.get("base_url").and_then(|v| v.as_str()));
+    let access_token = crate::uimori_env::resolve_uimori_token(
+        args.get("access_token").and_then(|v| v.as_str()),
+        args.get("token_env").and_then(|v| v.as_str()),
+    );
     (base_url, access_token)
 }
 
@@ -989,7 +969,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                         .get("target")
                         .and_then(|v| v.as_str())
                         .unwrap_or("global_note");
-                    let block = apply_asset_wizard(ws, target, None).map_err(|e| e.to_string())?;
+                    let custom_block = args.get("custom_block").and_then(|v| v.as_str());
+                    let block = apply_asset_wizard(ws, target, custom_block)
+                        .map_err(|e| e.to_string())?;
                     Ok(json!({ "applied": true, "target": target, "block": block }))
                 }
                 "import" => {
@@ -1333,6 +1315,21 @@ mod tests {
         .unwrap();
         assert_eq!(batch_rt["ok"], true);
         assert_eq!(batch_rt["passed"], 2);
+
+        let wiz_out = call_tool(
+            "risu_assets",
+            &json!({
+                "workspace_dir": ws_a.to_string_lossy(),
+                "action": "apply_wizard",
+                "target": "lorebook",
+                "custom_block": "[Image Output Rules]\n- Use `<img src=\"hero_smile\">`"
+            }),
+        )
+        .unwrap();
+        assert_eq!(wiz_out["applied"], true);
+        let wiz_block = wiz_out["block"].as_str().unwrap();
+        assert!(wiz_block.starts_with("<!-- uifumi:asset-output:start -->"));
+        assert!(wiz_block.ends_with("<!-- uifumi:asset-output:end -->"));
 
         let _ = fs::remove_dir_all(&root);
 
