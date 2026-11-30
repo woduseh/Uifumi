@@ -608,14 +608,21 @@ pub fn build_risup_doc_value(doc: &WorkspaceDocument, raw: &RawSidecar) -> Value
             obj.remove("templateDefaultVariables");
         }
 
-        let prompt_arr = Value::Array(doc.prompts.iter().map(prompt_block_to_value).collect());
-        if raw.risup_prompt_template_stringified {
-            obj.insert(
-                "promptTemplate".into(),
-                Value::String(serde_json::to_string(&prompt_arr).unwrap_or_else(|_| "[]".into())),
-            );
+        if !doc.prompts.is_empty() || raw.present_keys.contains("risup.promptTemplate") {
+            let prompt_arr =
+                Value::Array(doc.prompts.iter().map(prompt_block_to_value).collect());
+            if raw.risup_prompt_template_stringified {
+                obj.insert(
+                    "promptTemplate".into(),
+                    Value::String(
+                        serde_json::to_string(&prompt_arr).unwrap_or_else(|_| "[]".into()),
+                    ),
+                );
+            } else {
+                obj.insert("promptTemplate".into(), prompt_arr);
+            }
         } else {
-            obj.insert("promptTemplate".into(), prompt_arr);
+            obj.remove("promptTemplate");
         }
 
         if !doc.regex_scripts.is_empty() || raw.present_keys.contains("risup.regex") {

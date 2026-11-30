@@ -1,0 +1,104 @@
+import { describe, expect, it } from 'vitest';
+import { mergeExternalWorkspace } from '../merge-doc';
+import type { LorebookItem, WorkspaceDocument } from '../types';
+
+function makeDoc(overrides: Partial<WorkspaceDocument> = {}): WorkspaceDocument {
+  return {
+    workspace_dir: 'C:/work/bot',
+    kind: 'charx',
+    manifest: { name: 'Bot', tags: [] },
+    description: 'base desc',
+    first_message: 'base hello',
+    global_note: '',
+    creator_notes: '',
+    example_message: '',
+    variables: 'hp=100\n',
+    toggles: '',
+    background_html: '',
+    greetings: [],
+    lorebook: [],
+    lua_triggers: [],
+    regex_scripts: [],
+    trigger_scripts: [],
+    prompts: [],
+    assets: [],
+    ...overrides,
+  };
+}
+
+function makeLore(id: string, content: string): LorebookItem {
+  return {
+    id,
+    file_path: `lorebook/${id}.md`,
+    comment: id,
+    keys: id,
+    secondary_keys: '',
+    insert_order: 100,
+    always_active: false,
+    selective: false,
+    use_regex: false,
+    mode: 'normal',
+    position: 'before_char',
+    depth: 0,
+    probability: 100,
+    content,
+  };
+}
+
+describe('mergeExternalWorkspace', () => {
+  it('takes disk edits for untouched fields while keeping local unsaved edits', () => {
+    const base = makeDoc({ lorebook: [makeLore('a', 'base A'), makeLore('b', 'base B')] });
+    const current = makeDoc({
+      first_message: 'gui edited hello',
+      lorebook: [makeLore('a', 'gui A'), makeLore('b', 'base B')],
+    });
+    const disk = makeDoc({
+      description: 'agent updated desc',
+      lorebook: [makeLore('a', 'base A'), makeLore('b', 'agent B'), makeLore('c', 'agent new C')],
+    });
+
+    const res = mergeExternalWorkspace(base, current, disk);
+    expect(res.conflicts).toEqual([]);
+    expect(res.merged.first_message).toBe('gui edited hello');
+    expect(res.merged.description).toBe('agent updated desc');
+    expect(res.merged.lorebook.map((l) => [l.id, l.content])).toEqual([
+      ['a', 'gui A'],
+      ['b', 'agent B'],
+      ['c', 'agent new C'],
+    ]);
+    expect(res.updatedLabels).toContain('설명');
+    expect(res.updatedLabels).toContain('로어북');
+  });
+
+  it('reports conflicts when both GUI and disk edit the same field differently', () => {
+    const base = makeDoc({ lorebook: [makeLore('a', 'base A')] });
+    const current = makeDoc({
+      first_message: 'gui hello',
+      lorebook: [makeLore('a', 'gui A')],
+    });
+    const disk = makeDoc({
+      first_message: 'agent hello',
+      lorebook: [makeLore('a', 'agent A')],
+    });
+
+    const res = mergeExternalWorkspace(base, current, disk);
+    expect(res.merged.first_message).toBe('gui hello');
+    expect(res.merged.lorebook[0].content).toBe('gui A');
+    expect(res.conflicts).toContain('첫 메시지');
+    expect(res.conflicts).toContain('로어북 (a)');
+  });
+
+  it('removes untouched items deleted on disk and falls back to disk when base is null', () => {
+    const base = makeDoc({ lorebook: [makeLore('a', 'A'), makeLore('b', 'B')] });
+    const current = makeDoc({ lorebook: [makeLore('a', 'edited A'), makeLore('b', 'B')] });
+    const disk = makeDoc({ lorebook: [makeLore('a', 'A')] });
+
+    const res = mergeExternalWorkspace(base, current, disk);
+    expect(res.merged.lorebook.map((l) => l.id)).toEqual(['a']);
+    expect(res.merged.lorebook[0].content).toBe('edited A');
+
+    const noBase = mergeExternalWorkspace(null, current, disk);
+    expect(noBase.merged).toBe(disk);
+    expect(noBase.updatedLabels).toEqual(['전체']);
+  });
+});

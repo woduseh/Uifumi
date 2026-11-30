@@ -1,0 +1,1096 @@
+mod client;
+mod deeplink;
+mod sync_content;
+mod sync_preset;
+
+pub use deeplink::{find_linked_workspace, parse_uifumi_uri, UimoriDeepLink};
+pub use sync_content::{compute_workspace_asset_hashes, compute_workspace_asset_hashes_with_cache};
+
+use crate::{
+    workspace::{
+        load_workspace, pack_to_bytes, read_raw_sidecar, unpack_bytes_to_dir, write_atomic,
+        ArtifactKind,
+    },
+    Result, UifumiError,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use client::{ensure_ok_status, parse_json_or_err, validate_path_segment, UimoriClient};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, fs, path::Path};
+use sync_content::sync_content_in_place;
+use sync_preset::sync_preset_in_place;
+use uuid::Uuid;
+
+const MAX_UIMORI_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UimoriPushRequest {
+    pub base_url: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub access_token: Option<String>,
+    #[serde(default = "default_create_chat")]
+    pub create_chat: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub force_rehash: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssetStatEntry {
+    pub size: u64,
+    pub mtime_sec: u64,
+    pub mtime_nsec: u32,
+    pub sha256: String,
+}
+
+fn default_create_chat() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UimoriPushResult {
+    pub artifact_kind: ArtifactKind,
+    pub title: String,
+    pub target_id: String,
+    pub created: bool,
+    pub synced_in_place: bool,
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
+    pub revision: Option<i64>,
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub chat_id: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub byte_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UimoriLinkState {
+    pub base_url: String,
+    pub resource_kind: String,
+    pub target_id: String,
+    pub title: String,
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
+    pub last_revision: Option<i64>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "Record<string, string>"))]
+    pub asset_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(test, ts(skip))]
+    pub asset_stats: BTreeMap<String, AssetStatEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UimoriLibraryItem {
+    pub resource_kind: String,
+    pub artifact_kind: ArtifactKind,
+    pub id: String,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub revision: i64,
+    pub title: String,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UimoriPullRequest {
+    pub base_url: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub access_token: Option<String>,
+    pub resource_kind: String,
+    pub target_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UimoriPullResult {
+    pub workspace_dir: String,
+    pub artifact_kind: ArtifactKind,
+    pub title: String,
+    pub target_id: String,
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
+    pub revision: Option<i64>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub byte_size: u64,
+}
+
+
+pub fn get_uimori_link(workspace_dir: &Path) -> Option<UimoriLinkState> {
+    let p = workspace_dir.join(".uifumi").join("uimori-link.json");
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn save_uimori_link(workspace_dir: &Path, state: &UimoriLinkState) -> Result<()> {
+    let p = workspace_dir.join(".uifumi").join("uimori-link.json");
+    let bytes = serde_json::to_vec_pretty(state)?;
+    write_atomic(&p, &bytes)
+}
+
+
+pub fn list_uimori_library(
+    base_url: &str,
+    access_token: Option<&str>,
+) -> Result<Vec<UimoriLibraryItem>> {
+    let mut client = UimoriClient::new(base_url)?;
+    client.ensure_authenticated(access_token)?;
+
+    let resp = client.get_bytes("/api/library?view=summary")?;
+    let json = parse_json_or_err(&resp, "서재 목록 조회")?;
+    let mut items = Vec::new();
+
+    if let Some(contents) = json.get("contents").and_then(|v| v.as_array()) {
+        for c in contents {
+            let has_pkg = c
+                .get("hasPackage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !has_pkg {
+                continue;
+            }
+            let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let ckind = c.get("kind").and_then(|v| v.as_str()).unwrap_or("bot");
+            let artifact_kind = if ckind == "module" {
+                ArtifactKind::Risum
+            } else {
+                ArtifactKind::Charx
+            };
+            let title = c
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("이름 없음")
+                .to_string();
+            let revision = c.get("revision").and_then(|v| v.as_i64()).unwrap_or(1);
+            items.push(UimoriLibraryItem {
+                resource_kind: "content".into(),
+                artifact_kind,
+                id,
+                revision,
+                title,
+                subtitle: ckind.to_string(),
+            });
+        }
+    }
+
+    if let Some(presets) = json.get("promptPresets").and_then(|v| v.as_array()) {
+        for p in presets {
+            let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let title = p
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("이름 없음")
+                .to_string();
+            let revision = p.get("revision").and_then(|v| v.as_i64()).unwrap_or(1);
+            let role = p.get("role").and_then(|v| v.as_str()).unwrap_or("main");
+            items.push(UimoriLibraryItem {
+                resource_kind: "prompt-preset".into(),
+                artifact_kind: ArtifactKind::Risup,
+                id,
+                revision,
+                title,
+                subtitle: format!("preset · {role}"),
+            });
+        }
+    }
+
+    Ok(items)
+}
+
+fn detect_export_ext(resource_kind: &str, headers: &BTreeMap<String, String>, bytes: &[u8]) -> &'static str {
+    if resource_kind == "prompt-preset" {
+        return "risup";
+    }
+    if let Some(cd) = headers.get("content-disposition") {
+        let lower = cd.to_ascii_lowercase();
+        if lower.contains(".risum") {
+            return "risum";
+        }
+        if lower.contains(".charx") {
+            return "charx";
+        }
+        if lower.contains(".risup") {
+            return "risup";
+        }
+    }
+    if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        "charx"
+    } else if bytes.first() == Some(&0x6F) {
+        "risum"
+    } else {
+        "charx"
+    }
+}
+
+pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<UimoriPullResult> {
+    validate_path_segment(&req.target_id, "Uimori 대상")?;
+    let mut client = UimoriClient::new(&req.base_url)?;
+    client.ensure_authenticated(req.access_token.as_deref())?;
+
+    let is_preset = req.resource_kind == "prompt-preset";
+    let path = if is_preset {
+        format!("/api/prompt-presets/{}/risu-export", req.target_id)
+    } else {
+        format!("/api/content/{}/risu-export", req.target_id)
+    };
+
+    let resp = client.get_bytes(&path)?;
+    ensure_ok_status(&resp, "내보내기")?;
+
+    let revision = resp
+        .headers
+        .get("x-uimori-revision")
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let ext = detect_export_ext(&req.resource_kind, &resp.headers, &resp.body);
+    let byte_size = resp.body.len() as u64;
+
+    let summary = unpack_bytes_to_dir(ext, &req.target_id, &resp.body, target_dir)?;
+    let (asset_hashes, asset_stats) = compute_workspace_asset_hashes_with_cache(target_dir, None, true);
+
+    save_uimori_link(
+        target_dir,
+        &UimoriLinkState {
+            base_url: client.base.clone(),
+            resource_kind: if is_preset {
+                "prompt-preset".into()
+            } else {
+                "content".into()
+            },
+            target_id: req.target_id.clone(),
+            title: summary.name.clone(),
+            last_revision: revision,
+            asset_hashes,
+            asset_stats,
+        },
+    )?;
+
+    Ok(UimoriPullResult {
+        workspace_dir: target_dir.to_string_lossy().to_string(),
+        artifact_kind: summary.kind,
+        title: summary.name,
+        target_id: req.target_id.clone(),
+        revision,
+        byte_size,
+    })
+}
+
+
+fn try_in_place_sync(
+    client: &mut UimoriClient,
+    workspace_dir: &Path,
+    link: &UimoriLinkState,
+    current_hashes: &BTreeMap<String, String>,
+    current_stats: &BTreeMap<String, AssetStatEntry>,
+) -> Result<Option<UimoriPushResult>> {
+    validate_path_segment(&link.target_id, "Uimori 링크")?;
+    let doc = load_workspace(workspace_dir)?;
+    let raw = read_raw_sidecar(workspace_dir);
+
+    match doc.kind {
+        ArtifactKind::Risup => sync_preset_in_place(
+            client,
+            workspace_dir,
+            &doc,
+            &raw,
+            link,
+            current_hashes,
+            current_stats,
+        ),
+        ArtifactKind::Charx | ArtifactKind::Risum => sync_content_in_place(
+            client,
+            workspace_dir,
+            &doc,
+            &raw,
+            link,
+            current_hashes,
+            current_stats,
+        ),
+    }
+}
+
+pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<UimoriPushResult> {
+    let mut client = UimoriClient::new(&req.base_url)?;
+    client.ensure_authenticated(req.access_token.as_deref())?;
+
+    let existing_link = get_uimori_link(workspace_dir);
+    let prev_stats = existing_link.as_ref().map(|l| &l.asset_stats);
+    let (asset_hashes, asset_stats) =
+        compute_workspace_asset_hashes_with_cache(workspace_dir, prev_stats, req.force_rehash);
+    let same_server_link = existing_link
+        .as_ref()
+        .filter(|l| l.base_url.trim_end_matches('/') == client.base);
+
+    if let Some(link) = same_server_link {
+        if let Some(in_place) = try_in_place_sync(
+            &mut client,
+            workspace_dir,
+            link,
+            &asset_hashes,
+            &asset_stats,
+        )? {
+            return Ok(in_place);
+        }
+    }
+
+    let (file_name, kind, bytes) = pack_to_bytes(workspace_dir)?;
+    let byte_size = bytes.len() as u64;
+
+    match kind {
+        ArtifactKind::Charx | ArtifactKind::Risum => {
+            let upload_resp =
+                client.post_bytes("/api/uploads", "application/octet-stream", &bytes)?;
+            let upload_json = parse_json_or_err(&upload_resp, "파일 업로드")?;
+            let upload_id = upload_json
+                .get("uploadId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    UifumiError::Format("Uimori 업로드 응답에 uploadId가 없습니다.".into())
+                })?;
+
+            let uimori_kind = if kind == ArtifactKind::Charx {
+                "bot"
+            } else {
+                "module"
+            };
+            let source_obj = json!({ "name": file_name, "uploadId": upload_id });
+
+            let prep_resp = client.post_json(
+                "/api/risu-imports/prepare",
+                &json!({ "source": source_obj, "kind": uimori_kind }),
+            )?;
+            let prep_json = parse_json_or_err(&prep_resp, "임포트 준비")?;
+            let digest = prep_json
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    UifumiError::Format("Uimori prepare 응답에 digest가 없습니다.".into())
+                })?;
+            let title = prep_json
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&file_name)
+                .to_string();
+
+            let create_chat = req.create_chat && kind == ArtifactKind::Charx && same_server_link.is_none();
+            let mut apply_payload = json!({
+                "idempotencyKey": Uuid::new_v4().to_string(),
+                "digest": digest,
+                "kind": uimori_kind,
+                "source": { "name": file_name, "uploadId": upload_id },
+                "createChat": create_chat,
+                "allowPartial": true,
+            });
+            if let Some(pid) = prep_json.get("preparedId").and_then(|v| v.as_str()) {
+                apply_payload
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("preparedId".into(), Value::String(pid.to_string()));
+            }
+
+            let apply_resp = client.post_json("/api/risu-imports/apply", &apply_payload)?;
+            let apply_json = parse_json_or_err(&apply_resp, "임포트 반영")?;
+            let target_id = apply_json
+                .pointer("/receipt/items/0/id")
+                .or_else(|| apply_json.pointer("/receipt/id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let created = apply_json
+                .pointer("/receipt/created")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let chat_id = apply_json
+                .pointer("/chat/id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            if !target_id.is_empty() {
+                let _ = save_uimori_link(
+                    workspace_dir,
+                    &UimoriLinkState {
+                        base_url: client.base.clone(),
+                        resource_kind: "content".into(),
+                        target_id: target_id.clone(),
+                        title: title.clone(),
+                        last_revision: Some(1),
+                        asset_hashes,
+                        asset_stats,
+                    },
+                );
+            }
+
+            Ok(UimoriPushResult {
+                artifact_kind: kind,
+                title,
+                target_id,
+                created,
+                synced_in_place: false,
+                revision: Some(1),
+                chat_id,
+                byte_size,
+            })
+        }
+        ArtifactKind::Risup => {
+            let source_obj = json!({
+                "name": file_name,
+                "base64": B64.encode(&bytes),
+            });
+            let prep_resp = client.post_json(
+                "/api/risu-preset-imports/prepare",
+                &json!({ "source": source_obj }),
+            )?;
+            let prep_json = parse_json_or_err(&prep_resp, "프리셋 준비")?;
+            let digest = prep_json
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    UifumiError::Format("Uimori 프리셋 prepare 응답에 digest가 없습니다.".into())
+                })?;
+            let title = prep_json
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&file_name)
+                .to_string();
+
+            let apply_resp = client.post_json(
+                "/api/risu-preset-imports/apply",
+                &json!({
+                    "idempotencyKey": Uuid::new_v4().to_string(),
+                    "digest": digest,
+                    "allowPartial": true,
+                    "source": source_obj,
+                }),
+            )?;
+            let apply_json = parse_json_or_err(&apply_resp, "프리셋 반영")?;
+            let target_id = apply_json
+                .pointer("/preset/id")
+                .or_else(|| apply_json.pointer("/receipt/id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let created = apply_json
+                .pointer("/receipt/created")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let rev = apply_json
+                .pointer("/preset/revision")
+                .and_then(|v| v.as_i64())
+                .or(Some(1));
+
+            if !target_id.is_empty() {
+                let _ = save_uimori_link(
+                    workspace_dir,
+                    &UimoriLinkState {
+                        base_url: client.base.clone(),
+                        resource_kind: "prompt-preset".into(),
+                        target_id: target_id.clone(),
+                        title: title.clone(),
+                        last_revision: rev,
+                        asset_hashes,
+                        asset_stats,
+                    },
+                );
+            }
+
+            Ok(UimoriPushResult {
+                artifact_kind: kind,
+                title,
+                target_id,
+                created,
+                synced_in_place: false,
+                revision: rev,
+                chat_id: None,
+                byte_size,
+            })
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::sync_preset::reconcile_risup_values;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use std::time::Duration;
+    use crate::workspace::{init_workspace, save_workspace};
+    use std::thread;
+
+    #[test]
+    fn pushes_charx_links_and_syncs_in_place_on_second_save() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "MockBot").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+        let expected_origin = base_url.clone();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..9 {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock uimori push server timed out");
+                let url = req.url().to_string();
+                let origin_ok = req
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("Origin") && h.value.as_str() == expected_origin);
+                assert!(origin_ok, "Origin header missing on {url}");
+
+                let mut body_bytes = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body_bytes);
+
+                let resp = match (req.method().as_str(), url.as_str()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":true,"authenticated":false}"#,
+                    ),
+                    ("POST", "/api/session") => {
+                        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                        assert_eq!(parsed["token"], "secret-test-token");
+                        tiny_http::Response::from_string(
+                            r#"{"required":true,"authenticated":true}"#,
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Set-Cookie"[..],
+                                &b"uimori_session=abc123; Path=/; HttpOnly"[..],
+                            )
+                            .unwrap(),
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Set-Cookie"[..],
+                                &b"uimori_csrf=xyz789; Path=/"[..],
+                            )
+                            .unwrap(),
+                        )
+                    }
+                    ("POST", "/api/uploads") => {
+                        let has_cookies = req.headers().iter().any(|h| {
+                            h.field.equiv("Cookie")
+                                && h.value.as_str().contains("uimori_session=abc123")
+                                && h.value.as_str().contains("uimori_csrf=xyz789")
+                        });
+                        assert!(has_cookies, "Merged session cookies missing on upload");
+                        tiny_http::Response::from_string(
+                            r#"{"uploadId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":100,"sha256":"abc"}"#,
+                        )
+                    }
+                    ("POST", "/api/risu-imports/prepare") => tiny_http::Response::from_string(
+                        r#"{"preparedId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","digest":"deadbeef","title":"MockBot"}"#,
+                    ),
+                    ("POST", "/api/risu-imports/apply") => tiny_http::Response::from_string(
+                        r#"{"receipt":{"id":"rcpt_1","created":true,"items":[{"key":"bot","id":"bot_123"}]},"chat":{"id":"chat_456"}}"#,
+                    ),
+                    ("GET", "/api/resources/content/bot_123") => tiny_http::Response::from_string(
+                        r#"{"id":"bot_123","revision":1,"kind":"bot","title":"MockBot","description":"","text":"","loading":"discoverable","relatedIds":[],"package":{"version":2,"nativeRisu":{"version":1,"card":{"name":"MockBot","assets":[]},"module":{"assets":[]},"assets":[],"sourceHash":"old"}}}"#,
+                    ),
+                    ("POST", "/api/resources/save") => {
+                        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                        assert_eq!(parsed["kind"], "content");
+                        assert_eq!(parsed["id"], "bot_123");
+                        assert_eq!(parsed["expectedRevision"], 1);
+                        assert_eq!(
+                            parsed["model"]["package"]["nativeRisu"]["card"]["first_mes"],
+                            "Updated line!"
+                        );
+                        tiny_http::Response::from_string(
+                            r#"{"saved":{"id":"bot_123","revision":2},"created":false}"#,
+                        )
+                    }
+                    other => panic!("Unexpected request: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let first = push_to_uimori(
+            dir,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: Some("secret-test-token".into()),
+                create_chat: true,
+                force_rehash: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(first.target_id, "bot_123");
+        assert!(!first.synced_in_place);
+        assert!(get_uimori_link(dir).is_some());
+
+        let mut doc = load_workspace(dir).unwrap();
+        doc.first_message = "Updated line!".into();
+        save_workspace(dir, &doc).unwrap();
+
+        let second = push_to_uimori(
+            dir,
+            &UimoriPushRequest {
+                base_url,
+                access_token: Some("secret-test-token".into()),
+                create_chat: true,
+                force_rehash: false,
+            },
+        )
+        .unwrap();
+        handle.join().unwrap();
+
+        assert!(second.synced_in_place);
+        assert_eq!(second.target_id, "bot_123");
+        assert_eq!(second.revision, Some(2));
+    }
+
+    #[test]
+    fn lists_and_pulls_charx_from_mock_uimori_library() {
+        let src_stage = tempfile::tempdir().unwrap();
+        let dst_stage = tempfile::tempdir().unwrap();
+        let src_dir = src_stage.path();
+        let dst_dir = dst_stage.path();
+        init_workspace(src_dir, ArtifactKind::Charx, "LibraryBot").unwrap();
+        let (_, _, charx_bytes) = pack_to_bytes(src_dir).unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock uimori library server timed out");
+                let url = req.url().to_string();
+                let resp = match url.as_str() {
+                    "/api/session" => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    "/api/library?view=summary" => tiny_http::Response::from_string(
+                        r#"{"contents":[{"id":"bot_9","revision":3,"kind":"bot","title":"LibraryBot","hasPackage":true}],"promptPresets":[{"id":"pr_1","revision":2,"title":"Pheme","role":"main"}]}"#,
+                    ),
+                    "/api/content/bot_9/risu-export" => tiny_http::Response::from_data(charx_bytes.clone())
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"X-Uimori-Revision"[..], &b"3"[..])
+                                .unwrap(),
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Content-Disposition"[..],
+                                &b"attachment; filename=\"uimori.charx\""[..],
+                            )
+                            .unwrap(),
+                        ),
+                    other => panic!("Unexpected request: {other}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let list = list_uimori_library(&base_url, None).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "bot_9");
+        assert_eq!(list[1].id, "pr_1");
+
+        let pulled = pull_from_uimori(
+            &UimoriPullRequest {
+                base_url,
+                access_token: None,
+                resource_kind: "content".into(),
+                target_id: "bot_9".into(),
+            },
+            dst_dir,
+        )
+        .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(pulled.title, "LibraryBot");
+        assert_eq!(pulled.revision, Some(3));
+        let link = get_uimori_link(dst_dir).expect("uimori link must be recorded");
+        assert_eq!(link.target_id, "bot_9");
+        assert_eq!(link.last_revision, Some(3));
+    }
+
+    #[test]
+    fn https_request_uses_native_tls_without_panicking() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+
+        let err = list_uimori_library(&format!("https://{addr}"), None).unwrap_err();
+        handle.join().unwrap();
+
+        match err {
+            UifumiError::Format(msg) => {
+                assert!(
+                    msg.contains("Uimori 서버에 연결하지 못했습니다"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected Format error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn incremental_asset_sync_uploads_only_changed_blobs_in_place() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "AssetBot").unwrap();
+
+        let png_a: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1];
+        let png_b: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 2];
+        let png_a_v2: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 3];
+        fs::create_dir_all(dir.join("assets").join("icon")).unwrap();
+        fs::create_dir_all(dir.join("assets").join("other")).unwrap();
+        let icon_path = dir.join("assets").join("icon").join("main.png");
+        let extra_path = dir.join("assets").join("other").join("smile.png");
+        fs::write(&icon_path, &png_a).unwrap();
+
+        let initial_hashes = compute_workspace_asset_hashes(dir);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        save_uimori_link(
+            dir,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "content".into(),
+                target_id: "bot_assets_1".into(),
+                title: "AssetBot".into(),
+                last_revision: Some(1),
+                asset_hashes: initial_hashes,
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        fs::write(&extra_path, &png_b).unwrap();
+
+        let hash_a = "1".repeat(64);
+        let hash_b = "2".repeat(64);
+        let hash_a_v2 = "3".repeat(64);
+        let hash_a_c = hash_a.clone();
+        let hash_b_c = hash_b.clone();
+        let hash_a_v2_c = hash_a_v2.clone();
+
+        let handle = thread::spawn(move || {
+            let mut blob_uploads = 0usize;
+            let mut rev = 1i64;
+            let mut stored_pkg = json!({
+                "version": 2,
+                "id": "bot_assets_1",
+                "revision": 1,
+                "title": "AssetBot",
+                "description": "",
+                "images": [{
+                    "id": "image-0",
+                    "title": "main",
+                    "description": "원본 설명",
+                    "blobHash": hash_a_c,
+                    "mime": "image/webp",
+                    "allowedUse": "both"
+                }],
+                "portraitImageId": "image-0",
+                "lore": [],
+                "nativeRisu": {
+                    "version": 1,
+                    "card": {
+                        "name": "AssetBot",
+                        "assets": [{
+                            "type": "icon",
+                            "uri": "embeded://assets/icon/main.png",
+                            "name": "main",
+                            "ext": "png"
+                        }]
+                    },
+                    "module": { "assets": [] },
+                    "assets": [{
+                        "name": "main",
+                        "uri": "embeded://assets/icon/main.png",
+                        "imageId": "image-0"
+                    }],
+                    "sourceHash": "0".repeat(64)
+                }
+            });
+
+            for _ in 0..8 {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock asset sync server timed out");
+                let url = req.url().to_string();
+                let mut body = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body);
+
+                let resp = match (req.method().as_str(), url.as_str()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    ("GET", "/api/resources/content/bot_assets_1") => {
+                        let doc = json!({
+                            "id": "bot_assets_1",
+                            "revision": rev,
+                            "kind": "bot",
+                            "title": "AssetBot",
+                            "description": "",
+                            "text": "",
+                            "loading": "discoverable",
+                            "relatedIds": [],
+                            "package": stored_pkg,
+                        });
+                        tiny_http::Response::from_string(doc.to_string())
+                    }
+                    ("POST", "/api/package-image-blobs") => {
+                        blob_uploads += 1;
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        let decoded = B64
+                            .decode(parsed["base64"].as_str().unwrap())
+                            .unwrap();
+                        let h = if decoded.last() == Some(&2) {
+                            hash_b_c.clone()
+                        } else {
+                            hash_a_v2_c.clone()
+                        };
+                        tiny_http::Response::from_string(
+                            json!({
+                                "hash": h,
+                                "mime": "image/webp",
+                                "url": format!("/api/package-image-blobs/{h}")
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/api/resources/save") => {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(parsed["id"], "bot_assets_1");
+                        assert_eq!(parsed["expectedRevision"], rev);
+                        stored_pkg = parsed["model"]["package"].clone();
+                        rev += 1;
+                        tiny_http::Response::from_string(
+                            json!({ "saved": { "id": "bot_assets_1", "revision": rev }, "created": false })
+                                .to_string(),
+                        )
+                    }
+                    other => panic!("Unexpected request during incremental sync: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+            (blob_uploads, stored_pkg)
+        });
+
+        let add_res = push_to_uimori(
+            dir,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+            },
+        )
+        .unwrap();
+        assert!(add_res.synced_in_place);
+        assert_eq!(add_res.target_id, "bot_assets_1");
+        assert_eq!(add_res.revision, Some(2));
+
+        fs::write(&icon_path, &png_a_v2).unwrap();
+        fs::remove_file(&extra_path).unwrap();
+
+        let mod_del_res = push_to_uimori(
+            dir,
+            &UimoriPushRequest {
+                base_url,
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+            },
+        )
+        .unwrap();
+        let (blob_uploads, final_pkg) = handle.join().unwrap();
+
+        assert!(mod_del_res.synced_in_place);
+        assert_eq!(mod_del_res.target_id, "bot_assets_1");
+        assert_eq!(mod_del_res.revision, Some(3));
+        assert_eq!(blob_uploads, 2);
+        assert_eq!(final_pkg["portraitImageId"], "image-0");
+        let final_imgs = final_pkg["images"].as_array().unwrap();
+        assert_eq!(final_imgs.len(), 1);
+        assert_eq!(final_imgs[0]["id"], "image-0");
+        assert_eq!(final_imgs[0]["blobHash"], hash_a_v2);
+        assert_eq!(final_imgs[0]["description"], "원본 설명");
+    }
+
+    #[test]
+    fn parses_uifumi_deep_link_and_finds_linked_workspace() {
+        let parsed = parse_uifumi_uri(
+            "uifumi://open?url=https%3A%2F%2Fuimori.example.ts.net%2F&kind=content&id=bot_42&title=%EA%B3%A0%EC%84%9C%EA%B4%80&token=ignored",
+        )
+        .unwrap();
+        assert_eq!(parsed.base_url, "https://uimori.example.ts.net");
+        assert_eq!(parsed.resource_kind, "content");
+        assert_eq!(parsed.target_id, "bot_42");
+        assert_eq!(parsed.title.as_deref(), Some("고서관"));
+
+        assert!(parse_uifumi_uri("http://open?url=http://127.0.0.1:4310&kind=content&id=a").is_none());
+        assert!(parse_uifumi_uri("uifumi://open?url=http://127.0.0.1:4310&kind=evil&id=a").is_none());
+        assert!(parse_uifumi_uri("uifumi://open?url=http://127.0.0.1:4310&kind=content&id=../bad").is_none());
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("my-bot");
+        init_workspace(&ws, ArtifactKind::Charx, "고서관").unwrap();
+        save_uimori_link(
+            &ws,
+            &UimoriLinkState {
+                base_url: "https://uimori.example.ts.net".into(),
+                resource_kind: "content".into(),
+                target_id: "bot_42".into(),
+                title: "고서관".into(),
+                last_revision: Some(5),
+                asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let found = find_linked_workspace(
+            &[root.path().to_path_buf()],
+            "https://uimori.example.ts.net/",
+            "content",
+            "bot_42",
+        );
+        assert_eq!(found.as_deref(), Some(ws.as_path()));
+    }
+
+    #[test]
+    fn risup_in_place_sync_reconciles_values_and_surfaces_http_400_without_duplicating() {
+        let reconciled = reconcile_risup_values(
+            "=Group=group\nmode=모드=select=RP,소설\ncot=추론=check\nnote=메모=text\n=End=groupEnd\n",
+            &json!({
+                "removed_old_key": "1",
+                "mode": "9",
+                "cot": true,
+                "note": "hello"
+            }),
+        );
+        assert_eq!(
+            reconciled,
+            json!({
+                "mode": "0",
+                "cot": "1",
+                "note": "hello"
+            })
+        );
+
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Risup, "MockPreset").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        save_uimori_link(
+            dir,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "prompt-preset".into(),
+                target_id: "preset_existing".into(),
+                title: "MockPreset".into(),
+                last_revision: Some(1),
+                asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock preset server timed out");
+                let resp = match (req.method().as_str(), req.url()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    ("GET", "/api/resources/prompt-preset/preset_existing") => {
+                        tiny_http::Response::from_string(
+                            r#"{"id":"preset_existing","revision":1,"role":"main","program":{"version":1,"nativeRisuPreset":{"version":1,"preset":{}}},"values":{"stale_key":"1"}}"#,
+                        )
+                    }
+                    ("POST", "/api/resources/save") => tiny_http::Response::from_string(
+                        r#"{"message":"validation failed"}"#,
+                    )
+                    .with_status_code(400),
+                    other => panic!("Unexpected fallback request (should not duplicate!): {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let err = push_to_uimori(
+            dir,
+            &UimoriPushRequest {
+                base_url,
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+            },
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(err.to_string().contains("400"));
+        assert_eq!(get_uimori_link(dir).unwrap().target_id, "preset_existing");
+    }
+
+    #[test]
+    fn asset_stat_cache_reuses_old_entries_and_honors_force_rehash() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "CacheBot").unwrap();
+        let other = dir.join("assets").join("other");
+        fs::create_dir_all(&other).unwrap();
+        let img_path = other.join("sample.png");
+        fs::write(&img_path, b"payload-v1").unwrap();
+
+        std::thread::sleep(Duration::from_millis(80));
+        let (hashes1, stats1) = compute_workspace_asset_hashes_with_cache(dir, None, false);
+        let rel = "assets/other/sample.png";
+        let real_hash = hashes1.get(rel).unwrap().clone();
+        assert_eq!(stats1.get(rel).unwrap().sha256, real_hash);
+
+        let mut poisoned_stats = stats1.clone();
+        poisoned_stats.get_mut(rel).unwrap().sha256 = "cached_sentinel".into();
+
+        let (hashes_cached, _) =
+            compute_workspace_asset_hashes_with_cache(dir, Some(&poisoned_stats), false);
+        assert_eq!(
+            hashes_cached.get(rel).map(String::as_str),
+            Some("cached_sentinel"),
+            "unchanged aged file must reuse stat cache without re-reading"
+        );
+
+        let (hashes_forced, _) =
+            compute_workspace_asset_hashes_with_cache(dir, Some(&poisoned_stats), true);
+        assert_eq!(
+            hashes_forced.get(rel).map(String::as_str),
+            Some(real_hash.as_str()),
+            "force_rehash must bypass stat cache"
+        );
+    }
+}

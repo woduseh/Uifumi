@@ -28,4 +28,5 @@ mlua.workspace = true
 
 [dev-dependencies]
 tiny_http.workspace = true
+proptest.workspace = true
 ts-rs = { version = "12", features = ["serde-json-impl"] }

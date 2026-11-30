@@ -2,15 +2,11 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{
-        mpsc::{self, RecvTimeoutError},
-        Arc, Mutex,
-    },
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -19,112 +15,16 @@ use uifumi_core::{
     assets::get_or_create_thumbnail,
     session::StudioSession,
     uimori::{parse_uifumi_uri, UimoriDeepLink},
+    watcher::{
+        canonical_or_raw, normalize_rel, run_debouncer_loop, SelfWriteGuard, SelfWriteTracker,
+        DEFAULT_DEBOUNCE_MAX_WAIT, DEFAULT_DEBOUNCE_WINDOW,
+    },
 };
 use uuid::Uuid;
-
-const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
-const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(1500);
-const SELF_WRITE_SETTLE: Duration = Duration::from_millis(50);
-const SELF_WRITE_PATH_TTL: Duration = Duration::from_millis(800);
 
 struct ActiveWatcher {
     root_canon: PathBuf,
     _watcher: RecommendedWatcher,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum FlushDecision {
-    Defer(Duration),
-    Ready(Vec<String>),
-}
-
-#[derive(Default)]
-struct SelfWriteTracker {
-    active_ops: usize,
-    settle_until: Option<Instant>,
-    recent_paths: HashMap<String, Instant>,
-}
-
-impl SelfWriteTracker {
-    fn normalize_key(rel: &str) -> String {
-        let norm = rel.replace('\\', "/");
-        if cfg!(windows) {
-            norm.to_ascii_lowercase()
-        } else {
-            norm
-        }
-    }
-
-    fn begin_op(&mut self) {
-        self.active_ops += 1;
-    }
-
-    fn record_recent(&mut self, paths: Vec<String>, now: Instant) {
-        let path_until = now + SELF_WRITE_PATH_TTL;
-        for rel in paths {
-            self.recent_paths
-                .insert(Self::normalize_key(&rel), path_until);
-        }
-    }
-
-    fn finish_op(&mut self, paths: Vec<String>, now: Instant) {
-        self.active_ops = self.active_ops.saturating_sub(1);
-        self.record_recent(paths, now);
-        if self.active_ops == 0 {
-            self.settle_until = Some(now + SELF_WRITE_SETTLE);
-        }
-    }
-
-    fn evaluate_pending<I>(&mut self, now: Instant, pending: I) -> FlushDecision
-    where
-        I: IntoIterator<Item = String>,
-    {
-        self.recent_paths.retain(|_, until| *until > now);
-        if self.active_ops > 0 {
-            return FlushDecision::Defer(SELF_WRITE_SETTLE);
-        }
-        if let Some(until) = self.settle_until {
-            if until > now {
-                return FlushDecision::Defer(until.saturating_duration_since(now));
-            }
-            self.settle_until = None;
-        }
-        let external = pending
-            .into_iter()
-            .filter(|rel| !self.recent_paths.contains_key(&Self::normalize_key(rel)))
-            .collect();
-        FlushDecision::Ready(external)
-    }
-}
-
-struct SelfWriteGuard {
-    tracker: Arc<Mutex<SelfWriteTracker>>,
-    written: Vec<String>,
-}
-
-impl SelfWriteGuard {
-    fn acquire(tracker: Arc<Mutex<SelfWriteTracker>>) -> Self {
-        if let Ok(mut guard) = tracker.lock() {
-            guard.begin_op();
-        }
-        Self {
-            tracker,
-            written: Vec::new(),
-        }
-    }
-
-    fn record_paths(&mut self, paths: Vec<String>) {
-        self.written.extend(paths);
-    }
-}
-
-impl Drop for SelfWriteGuard {
-    fn drop(&mut self) {
-        let paths = std::mem::take(&mut self.written);
-        if let Ok(mut guard) = self.tracker.lock() {
-            guard.finish_op(paths, Instant::now());
-        }
-    }
 }
 
 struct WatcherState {
@@ -151,52 +51,6 @@ impl Default for WatcherState {
     }
 }
 
-fn canonical_or_raw(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn normalize_path_for_prefix(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let stripped = if let Some(unc) = raw.strip_prefix("//?/UNC/") {
-        format!("//{unc}")
-    } else if let Some(rest) = raw.strip_prefix("//?/") {
-        rest.to_string()
-    } else {
-        raw
-    };
-    stripped.trim_end_matches('/').to_string()
-}
-
-fn normalize_rel(root_canon: &Path, path: &Path) -> Option<String> {
-    let root_norm = normalize_path_for_prefix(root_canon);
-    let path_norm = normalize_path_for_prefix(path);
-
-    let matches_prefix = if cfg!(windows) {
-        path_norm.len() > root_norm.len()
-            && path_norm.as_bytes()[root_norm.len()] == b'/'
-            && path_norm[..root_norm.len()].eq_ignore_ascii_case(&root_norm)
-    } else {
-        path_norm.len() > root_norm.len()
-            && path_norm.as_bytes()[root_norm.len()] == b'/'
-            && path_norm.starts_with(&root_norm)
-    };
-
-    if !matches_prefix {
-        return None;
-    }
-
-    let rel = &path_norm[root_norm.len() + 1..];
-    if rel.is_empty()
-        || rel == ".uifumi"
-        || rel.starts_with(".uifumi/")
-        || rel.contains("/.uifumi/")
-        || rel.ends_with(".tmp")
-    {
-        return None;
-    }
-    Some(rel.to_string())
-}
-
 fn is_mutating_command(cmd: &str, params: &Value) -> bool {
     match cmd {
         "save_workspace"
@@ -216,81 +70,6 @@ fn is_mutating_command(cmd: &str, params: &Value) -> bool {
             Some("list" | "analyze_wizard")
         ),
         _ => false,
-    }
-}
-
-fn run_debouncer_loop<F>(
-    rx: mpsc::Receiver<Vec<String>>,
-    self_writes: Arc<Mutex<SelfWriteTracker>>,
-    debounce_window: Duration,
-    debounce_max_wait: Duration,
-    mut emit: F,
-) where
-    F: FnMut(Vec<String>),
-{
-    let mut pending: BTreeSet<String> = BTreeSet::new();
-    let mut deadline: Option<Instant> = None;
-    let mut first_queued: Option<Instant> = None;
-    let mut deferred_until: Option<Instant> = None;
-
-    loop {
-        if pending.is_empty() {
-            match rx.recv() {
-                Ok(paths) => {
-                    let now = Instant::now();
-                    pending.extend(paths);
-                    if !pending.is_empty() {
-                        first_queued = Some(now);
-                        deadline = Some(now + debounce_window);
-                        deferred_until = None;
-                    }
-                }
-                Err(_) => break,
-            }
-            continue;
-        }
-
-        let now = Instant::now();
-        let wait = if let Some(defer) = deferred_until {
-            defer.saturating_duration_since(now)
-        } else {
-            let max_deadline = first_queued
-                .map(|t| t + debounce_max_wait)
-                .unwrap_or(now);
-            let next_flush = deadline.unwrap_or(now).min(max_deadline);
-            next_flush.saturating_duration_since(now)
-        };
-
-        match rx.recv_timeout(wait) {
-            Ok(paths) => {
-                pending.extend(paths);
-                deadline = Some(Instant::now() + debounce_window);
-                deferred_until = None;
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let decision = match self_writes.lock() {
-                    Ok(mut tracker) => {
-                        tracker.evaluate_pending(Instant::now(), pending.iter().cloned())
-                    }
-                    Err(_) => FlushDecision::Ready(pending.iter().cloned().collect()),
-                };
-                match decision {
-                    FlushDecision::Defer(delay) => {
-                        deferred_until = Some(Instant::now() + delay);
-                    }
-                    FlushDecision::Ready(changed) => {
-                        pending.clear();
-                        deadline = None;
-                        first_queued = None;
-                        deferred_until = None;
-                        if !changed.is_empty() {
-                            emit(changed);
-                        }
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
     }
 }
 
@@ -321,8 +100,8 @@ fn ensure_watching(app: &AppHandle, state: &WatcherState, workspace_dir: &str) {
         run_debouncer_loop(
             rx,
             self_writes,
-            DEBOUNCE_WINDOW,
-            DEBOUNCE_MAX_WAIT,
+            DEFAULT_DEBOUNCE_WINDOW,
+            DEFAULT_DEBOUNCE_MAX_WAIT,
             move |changed| {
                 let _ = app_handle.emit(
                     "workspace:external-change",
@@ -786,111 +565,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_rel_handles_verbatim_prefix_and_internal_filters() {
-        let root = Path::new(r"\\?\C:\Work\MyBot");
-        assert_eq!(
-            normalize_rel(root, Path::new(r"C:\Work\MyBot\lorebook\Alpha.md")).as_deref(),
-            Some("lorebook/Alpha.md")
-        );
-        assert_eq!(
-            normalize_rel(root, Path::new(r"\\?\c:\work\mybot\scripts\lua\main.lua")).as_deref(),
-            if cfg!(windows) {
-                Some("scripts/lua/main.lua")
-            } else {
-                None
-            }
-        );
-        assert_eq!(
-            normalize_rel(root, Path::new(r"C:\Work\MyBot\.uifumi\raw.json")),
-            None
-        );
-        assert_eq!(
-            normalize_rel(root, Path::new(r"C:\Work\MyBot\lorebook\draft.md.tmp")),
-            None
-        );
-        assert_eq!(
-            normalize_rel(root, Path::new(r"C:\Work\MyBot2\lorebook\Alpha.md")),
-            None
-        );
-    }
+    fn thumb_protocol_path_decoding_handles_percent_encoding_and_is_mutating_patch() {
+        let decoded = decode_thumb_protocol_path("/C%3A%2FWork%2FMy%20Bot%2Fassets%2Fother%2Fhi.png");
+        let as_str = decoded.to_string_lossy().replace('\\', "/");
+        assert!(as_str.ends_with("Work/My Bot/assets/other/hi.png"));
 
-    #[test]
-    fn self_write_tracker_defers_during_op_and_filters_only_self_written_paths() {
-        let mut tracker = SelfWriteTracker::default();
-        let t0 = Instant::now();
-
-        tracker.begin_op();
-        assert_eq!(
-            tracker.evaluate_pending(
-                t0,
-                vec!["lorebook/GuiFile.md".into(), "lorebook/AgentFile.md".into()],
-            ),
-            FlushDecision::Defer(SELF_WRITE_SETTLE)
-        );
-
-        tracker.finish_op(vec!["lorebook/GuiFile.md".into()], t0);
-        assert!(matches!(
-            tracker.evaluate_pending(
-                t0 + Duration::from_millis(10),
-                vec!["lorebook/GuiFile.md".into(), "lorebook/AgentFile.md".into()],
-            ),
-            FlushDecision::Defer(_)
-        ));
-
-        let after_settle = t0 + SELF_WRITE_SETTLE + Duration::from_millis(5);
-        assert_eq!(
-            tracker.evaluate_pending(
-                after_settle,
-                vec!["lorebook/GuiFile.md".into(), "lorebook/AgentFile.md".into()],
-            ),
-            FlushDecision::Ready(vec!["lorebook/AgentFile.md".into()])
-        );
-
-        let after_ttl = t0 + SELF_WRITE_PATH_TTL + Duration::from_millis(20);
-        assert_eq!(
-            tracker.evaluate_pending(after_ttl, vec!["lorebook/GuiFile.md".into()]),
-            FlushDecision::Ready(vec!["lorebook/GuiFile.md".into()])
-        );
-    }
-
-    #[test]
-    fn debouncer_preserves_external_edit_arriving_during_in_flight_gui_save() {
-        let tracker = Arc::new(Mutex::new(SelfWriteTracker::default()));
-        let (tx, rx) = mpsc::channel::<Vec<String>>();
-        let (emitted_tx, emitted_rx) = mpsc::channel::<Vec<String>>();
-
-        let tracker_for_loop = Arc::clone(&tracker);
-        let handle = thread::spawn(move || {
-            run_debouncer_loop(
-                rx,
-                tracker_for_loop,
-                Duration::from_millis(20),
-                Duration::from_millis(500),
-                move |paths| {
-                    let _ = emitted_tx.send(paths);
-                },
-            );
-        });
-
-        tracker.lock().unwrap().begin_op();
-        tx.send(vec!["lorebook/GuiFile.md".into()]).unwrap();
-        tx.send(vec!["lorebook/AgentFile.md".into()]).unwrap();
-
-        assert!(emitted_rx
-            .recv_timeout(Duration::from_millis(60))
-            .is_err());
-
-        tracker
-            .lock()
-            .unwrap()
-            .finish_op(vec!["lorebook/GuiFile.md".into()], Instant::now());
-
-        let emitted = emitted_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("external edit during in-flight save must not be dropped");
-        assert_eq!(emitted, vec!["lorebook/AgentFile.md".to_string()]);
-
-        drop(tx);
-        handle.join().unwrap();
+        assert!(!is_mutating_command("patch_workspace", &json!({ "save": false })));
+        assert!(is_mutating_command("patch_workspace", &json!({ "save": true })));
     }
 }

@@ -35,6 +35,7 @@ tiny_http = "0.12"
 notify = "7.0"
 ureq = { version = "3.5", default-features = false, features = ["native-tls", "gzip"] }
 mlua = { version = "0.12", features = ["lua54", "vendored", "serde"] }
+proptest = "1.6"
 
 [profile.release]
 lto = "thin"

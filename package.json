@@ -7,6 +7,7 @@
     "dev:web": "vite --host 127.0.0.1 --port 5175",
     "build:web": "tsc --noEmit && vite build",
     "check": "biome check web && tsc --noEmit",
+    "test": "vitest run",
     "format": "biome check --write web",
     "install:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -InstallOnly",
     "release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1"
@@ -31,7 +32,9 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
+    "jsdom": "^31.0.1",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2"
   }
 }

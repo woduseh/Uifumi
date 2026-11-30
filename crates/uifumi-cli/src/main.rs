@@ -24,6 +24,7 @@ use uifumi_core::{
     uimori::{
         list_uimori_library, pull_from_uimori, push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
+    watcher::{canonical_or_raw, normalize_rel},
     workspace::{init_workspace, pack_from_dir, unpack_to_dir, ArtifactKind},
 };
 
@@ -328,16 +329,7 @@ fn collect_doctor_targets(raw_targets: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn is_watch_ignored_path(root: &Path, path: &Path) -> bool {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let norm = rel.to_string_lossy().replace('\\', "/");
-    norm.is_empty()
-        || norm == ".uifumi"
-        || norm.starts_with(".uifumi/")
-        || norm.contains("/.uifumi/")
-        || norm == ".git"
-        || norm.starts_with(".git/")
-        || norm.contains("/.git/")
-        || norm.ends_with(".tmp")
+    normalize_rel(root, path).is_none()
 }
 
 fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<(), String> {
@@ -346,7 +338,7 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
         println!("{line}");
     }
 
-    let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let root = canonical_or_raw(workspace_dir);
     let (tx, rx) = mpsc::channel::<()>();
     let root_cb = root.clone();
     let mut watcher = RecommendedWatcher::new(
