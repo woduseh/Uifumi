@@ -98,6 +98,7 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
     let trigger_scripts = load_triggers_file(workspace_dir)?;
     let prompts = load_prompts_dir(workspace_dir)?;
     let assets = scan_assets(workspace_dir)?;
+    let illustration_profiles = load_illustration_profiles_file(workspace_dir)?;
 
     Ok(WorkspaceDocument {
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
@@ -118,6 +119,7 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
         trigger_scripts,
         prompts,
         assets,
+        illustration_profiles,
     })
 }
 
@@ -209,6 +211,9 @@ pub fn reload_workspace_paths(
             }
             "scripts/triggers.json" => {
                 next.trigger_scripts = load_triggers_file(workspace_dir)?;
+            }
+            "illustration-profiles.json" => {
+                next.illustration_profiles = load_illustration_profiles_file(workspace_dir)?;
             }
             p if p.starts_with("assets/") || p == "assets" => {
                 reload_assets = true;
@@ -755,6 +760,25 @@ fn load_triggers_file(workspace_dir: &Path) -> Result<Vec<Value>> {
         Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw)
             .map_err(|e| with_file_context(e.into(), "scripts/triggers.json")),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn load_illustration_profiles_file(workspace_dir: &Path) -> Result<Option<Vec<Value>>> {
+    let path = workspace_dir.join("illustration-profiles.json");
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let trimmed = raw.trim_start_matches('\u{feff}');
+            let parsed: Value = serde_json::from_str(trimmed)
+                .map_err(|e| with_file_context(e.into(), "illustration-profiles.json"))?;
+            match parsed {
+                Value::Array(arr) => Ok(Some(arr)),
+                _ => Err(UifumiError::Format(
+                    "illustration-profiles.json: 최상위 값은 JSON 배열(Array)이어야 합니다.".into(),
+                )),
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
 }

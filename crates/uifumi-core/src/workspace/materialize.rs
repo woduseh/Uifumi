@@ -168,6 +168,12 @@ pub fn materialize_workspace_with_doc(
         }
     }
 
+    if let Some(ref profiles) = normalized.illustration_profiles {
+        let mut json_text = serde_json::to_string_pretty(profiles)?;
+        json_text.push('\n');
+        files.insert("illustration-profiles.json".into(), json_text.into_bytes());
+    }
+
     Ok((files, normalized))
 }
 
@@ -208,6 +214,7 @@ fn collect_managed_disk_files(workspace_dir: &Path) -> BTreeMap<String, Vec<u8>>
         "toggles.txt",
         "styles/background.html",
         "scripts/triggers.json",
+        "illustration-profiles.json",
     ];
     for rel in root_files {
         let p = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));

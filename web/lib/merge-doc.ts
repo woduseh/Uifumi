@@ -133,6 +133,8 @@ export function mergeExternalWorkspace(
     updatedLabels.push('에셋');
   }
 
+  const mergedIllustrationProfiles = mergeScalar('illustration_profiles', '삽화 프로필');
+
   const merged: WorkspaceDocument = {
     workspace_dir: disk.workspace_dir,
     kind: disk.kind,
@@ -192,6 +194,9 @@ export function mergeExternalWorkspace(
       conflicts,
     ),
     assets: disk.assets,
+    ...(mergedIllustrationProfiles !== undefined
+      ? { illustration_profiles: mergedIllustrationProfiles }
+      : {}),
   };
 
   return { merged, updatedLabels, conflicts };
