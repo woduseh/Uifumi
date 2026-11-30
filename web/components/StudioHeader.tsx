@@ -14,19 +14,15 @@ import {
   Sun,
   Terminal,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { isTauriRuntime } from '../lib/api';
-import type {
-  DiagnosisReport,
-  SaveState,
-  ThemeMode,
-  UimoriLinkState,
-  WorkspaceDocument,
-} from '../lib/types';
+import type { ArtifactKind, SaveState, ThemeMode, UimoriLinkState } from '../lib/types';
 import { WindowControls } from './WindowControls';
 
 interface StudioHeaderProps {
-  doc: WorkspaceDocument | null;
+  hasDoc: boolean;
+  docName: string;
+  docKind: ArtifactKind | null;
   saveState: SaveState;
   theme: ThemeMode;
   previewOpen: boolean;
@@ -35,7 +31,8 @@ interface StudioHeaderProps {
   pushingUimori: boolean;
   uimoriLink: UimoriLinkState | null;
   liveLinkEnabled: boolean;
-  diagnosis: DiagnosisReport | null;
+  errorCount: number;
+  warningCount: number;
   onGoHome: () => void;
   onRename: (name: string) => void;
   onTogglePreview: () => void;
@@ -51,8 +48,10 @@ interface StudioHeaderProps {
   onOpenExternal: (target: 'explorer' | 'terminal' | 'antigravity') => void;
 }
 
-export function StudioHeader({
-  doc,
+export const StudioHeader = memo(function StudioHeader({
+  hasDoc,
+  docName,
+  docKind,
   saveState,
   theme,
   previewOpen,
@@ -61,7 +60,8 @@ export function StudioHeader({
   pushingUimori,
   uimoriLink,
   liveLinkEnabled,
-  diagnosis,
+  errorCount,
+  warningCount,
   onGoHome,
   onRename,
   onTogglePreview,
@@ -99,8 +99,7 @@ export function StudioHeader({
     };
   }, [menuOpen]);
 
-  const errorCount = diagnosis?.error_count ?? 0;
-  const issueCount = errorCount + (diagnosis?.warning_count ?? 0);
+  const issueCount = errorCount + warningCount;
   const tauri = isTauriRuntime();
 
   return (
@@ -128,28 +127,30 @@ export function StudioHeader({
           <span>Uifumi</span>
         </button>
 
-        {doc && (
+        {hasDoc && docKind && (
           <>
             <span className="header-divider" aria-hidden="true" />
-            <div className="doc-title-sizer" data-value={doc.manifest.name || '제목 없음'}>
+            <div className="doc-title-sizer" data-value={docName || '제목 없음'}>
               <input
                 aria-label="작품 이름"
                 size={1}
                 className="doc-title-input"
-                value={doc.manifest.name}
+                value={docName}
                 placeholder="제목 없음"
                 onChange={(e) => onRename(e.target.value)}
               />
             </div>
             <div className="doc-meta-inline">
-              <span className="doc-kind-text">{doc.kind.toUpperCase()}</span>
+              <span className="doc-kind-text">{docKind.toUpperCase()}</span>
               <span className="save-state-text">
                 <span className={`status-dot ${saveState}`} aria-hidden="true" />
-                {saveState === 'saving'
-                  ? '저장 중'
-                  : saveState === 'dirty'
-                    ? '변경 있음'
-                    : '저장됨'}
+                {saveState === 'conflict'
+                  ? '충돌 있음'
+                  : saveState === 'saving'
+                    ? '저장 중'
+                    : saveState === 'dirty'
+                      ? '변경 있음'
+                      : '저장됨'}
               </span>
             </div>
           </>
@@ -159,7 +160,7 @@ export function StudioHeader({
       <div className="header-drag-spacer" data-tauri-drag-region={tauri ? '' : undefined} />
 
       <div className="header-right" data-tauri-drag-region={tauri ? '' : undefined}>
-        {doc && (
+        {hasDoc && (
           <>
             <div className="header-cluster">
               <button
@@ -244,7 +245,7 @@ export function StudioHeader({
           </>
         )}
 
-        {!doc && (
+        {!hasDoc && (
           <div className="header-cluster">
             <button
               type="button"
@@ -268,7 +269,7 @@ export function StudioHeader({
         )}
 
         <div className="header-cluster">
-          {doc && (
+          {hasDoc && (
             <div className="menu-anchor" ref={menuRef}>
               <button
                 type="button"
@@ -375,4 +376,4 @@ export function StudioHeader({
       </div>
     </header>
   );
-}
+});

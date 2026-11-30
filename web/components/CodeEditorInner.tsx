@@ -110,6 +110,7 @@ function EditorSurface({
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const initialValueRef = useRef(value);
+  const lastEmittedRef = useRef<string | null>(value);
   const initialDiagsRef = useRef(diagnostics);
   const placeholderRef = useRef(placeholderText);
   const onChangeRef = useRef(onChange);
@@ -135,7 +136,9 @@ function EditorSurface({
           update.docChanged &&
           !update.transactions.every((tr) => tr.annotation(externalSyncAnnotation))
         ) {
-          onChangeRef.current(update.state.doc.toString());
+          const nextText = update.state.doc.toString();
+          lastEmittedRef.current = nextText;
+          onChangeRef.current(nextText);
         }
       }),
     ];
@@ -177,12 +180,16 @@ function EditorSurface({
   useEffect(() => {
     const view = viewOutRef.current;
     if (!view) return;
+    if (lastEmittedRef.current === value) return;
     const current = view.state.doc.toString();
     if (current !== value) {
+      lastEmittedRef.current = value;
       view.dispatch({
         changes: { from: 0, to: current.length, insert: value },
         annotations: [Transaction.addToHistory.of(false), externalSyncAnnotation.of(true)],
       });
+    } else {
+      lastEmittedRef.current = value;
     }
   }, [value, viewOutRef]);
 

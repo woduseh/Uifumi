@@ -45,11 +45,23 @@ export interface AssetWizardAnalysis {
   generated_block: string;
 }
 
+export interface DanbooruParams {
+  query: string;
+  category?: string | null;
+  limit?: number;
+}
+
 export interface DanbooruTag {
   id: number;
   name: string;
   category: string;
   count: number;
+}
+
+export interface DiagnoseParams {
+  document?: WorkspaceDocument;
+  workspaceDir?: string;
+  patches?: Array<WorkspacePatch>;
 }
 
 export interface DiagnosisReport {
@@ -78,6 +90,11 @@ export interface DiffFileEntry {
   unified_diff?: string;
 }
 
+export interface DiffParams {
+  leftPath: string;
+  rightPath: string;
+}
+
 export interface DiffReport {
   left_label: string;
   right_label: string;
@@ -92,11 +109,32 @@ export interface DiffReport {
 
 export type DiffStatus = 'added' | 'removed' | 'modified';
 
+export interface DoctorParams {
+  targetPath: string;
+}
+
+export interface FindLinkedWorkspaceParams {
+  searchRoots: Array<string>;
+  baseUrl: string;
+  resourceKind: string;
+  targetId: string;
+}
+
 export interface GreetingItem {
   id: string;
   file_path: string;
   title: string;
   content: string;
+}
+
+export interface InitParams {
+  workspaceDir: string;
+  kind: string;
+  name: string;
+}
+
+export interface InspectPathParams {
+  path: string;
 }
 
 export interface LorebookItem {
@@ -133,6 +171,30 @@ export interface LuaTriggerItem {
   content: string;
 }
 
+export interface ManageAssetsParams {
+  workspaceDir: string;
+  action: string;
+  target?: string;
+  customBlock?: string;
+  sourcePaths?: Array<string>;
+  convertWebp?: boolean;
+  lossless?: boolean;
+  subdir?: string;
+  items?: Array<UploadedAssetBytes>;
+  relPath?: string;
+  newName?: string;
+}
+
+export interface OpenInOsParams {
+  workspaceDir: string;
+  target: string;
+}
+
+export interface PackParams {
+  workspaceDir: string;
+  outputPath: string;
+}
+
 export interface PackReport {
   output_path: string;
   kind: ArtifactKind;
@@ -140,6 +202,21 @@ export interface PackReport {
   lorebook_count: number;
   regex_count: number;
   asset_count: number;
+}
+
+export interface PatchWorkspaceParams {
+  workspaceDir: string;
+  patches: Array<WorkspacePatch>;
+  save?: boolean;
+  forcePaths?: Array<string>;
+}
+
+export interface PatchWorkspaceResponse {
+  ok: boolean;
+  written: Array<string>;
+  deleted: Array<string>;
+  conflicts: Array<SaveConflict>;
+  resolved_paths: Array<ResolvedFilePath>;
 }
 
 export interface PromptBlockItem {
@@ -170,6 +247,34 @@ export interface RegexItem {
   extra?: Record<string, unknown>;
 }
 
+export interface ReloadPathsParams {
+  workspaceDir: string;
+  changedPaths: Array<string>;
+  acceptDiskPaths?: Array<string>;
+}
+
+export interface RenameVarParams {
+  workspaceDir: string;
+  oldName: string;
+  newName: string;
+}
+
+export interface ResolvedFilePath {
+  kind: string;
+  id: string;
+  file_path: string;
+}
+
+export type RootTextField =
+  | 'description'
+  | 'first_message'
+  | 'global_note'
+  | 'creator_notes'
+  | 'example_message'
+  | 'variables'
+  | 'toggles'
+  | 'background_html';
+
 export interface RoundtripDrift {
   pointer: string;
   expected: string;
@@ -185,7 +290,61 @@ export interface RoundtripReport {
   asset_mismatches: Array<string>;
 }
 
+export type RpcRequest =
+  | { cmd: 'open_archive_unpack'; params: UnpackParams }
+  | { cmd: 'init_new_workspace'; params: InitParams }
+  | { cmd: 'load_workspace'; params: WorkspaceDirParams }
+  | { cmd: 'reload_workspace_paths'; params: ReloadPathsParams }
+  | { cmd: 'patch_workspace'; params: PatchWorkspaceParams }
+  | { cmd: 'save_workspace'; params: SaveParams }
+  | { cmd: 'pack_workspace'; params: PackParams }
+  | { cmd: 'push_to_uimori'; params: UimoriPushParams }
+  | { cmd: 'list_uimori_library'; params: UimoriListParams }
+  | { cmd: 'pull_from_uimori'; params: UimoriPullParams }
+  | { cmd: 'get_uimori_link'; params: WorkspaceDirParams }
+  | { cmd: 'find_linked_workspace'; params: FindLinkedWorkspaceParams }
+  | { cmd: 'doctor_target'; params: DoctorParams }
+  | { cmd: 'rename_variable'; params: RenameVarParams }
+  | { cmd: 'simulate_single_regex'; params: SimSingleRegexParams }
+  | { cmd: 'diff_targets'; params: DiffParams }
+  | { cmd: 'diagnose_workspace'; params: DiagnoseParams }
+  | { cmd: 'simulate_workspace'; params: SimulateParams }
+  | { cmd: 'manage_assets'; params: ManageAssetsParams }
+  | { cmd: 'search_danbooru'; params: DanbooruParams }
+  | { cmd: 'inspect_dropped_path'; params: InspectPathParams }
+  | { cmd: 'open_in_os'; params: OpenInOsParams };
+
+export interface SaveConflict {
+  path: string;
+  baseline: string;
+  ours: string;
+  disk: string;
+  disk_deleted: boolean;
+  ours_deleted: boolean;
+}
+
+export interface SaveParams {
+  workspaceDir: string;
+  document?: WorkspaceDocument;
+  forcePaths?: Array<string>;
+}
+
 export type Severity = 'error' | 'warning' | 'info';
+
+export interface SimSingleRegexParams {
+  rule: RegexItem;
+  sampleText: string;
+  userName?: string;
+  document?: WorkspaceDocument;
+  workspaceDir?: string;
+}
+
+export interface SimulateParams {
+  request: Partial<SimulateRequest> & Pick<SimulateRequest, 'message' | 'mode'>;
+  document?: WorkspaceDocument;
+  workspaceDir?: string;
+  patches?: Array<WorkspacePatch>;
+}
 
 export interface SimulateRequest {
   message: string;
@@ -265,6 +424,16 @@ export interface UimoriLinkState {
   asset_hashes: Record<string, string>;
 }
 
+export interface UimoriListParams {
+  baseUrl: string;
+  accessToken?: string | null;
+}
+
+export interface UimoriPullParams {
+  targetDir: string;
+  request: UimoriPullRequest;
+}
+
 export interface UimoriPullRequest {
   base_url: string;
   access_token?: string | null;
@@ -279,6 +448,11 @@ export interface UimoriPullResult {
   target_id: string;
   revision?: number | null;
   byte_size: number;
+}
+
+export interface UimoriPushParams {
+  workspaceDir: string;
+  request: UimoriPushRequest;
 }
 
 export interface UimoriPushRequest {
@@ -297,6 +471,11 @@ export interface UimoriPushResult {
   revision?: number | null;
   chat_id?: string | null;
   byte_size: number;
+}
+
+export interface UnpackParams {
+  sourcePath: string;
+  targetDir: string;
 }
 
 export interface UploadedAssetBytes {
@@ -325,6 +504,10 @@ export interface WebpOptimizeReport {
   details: Array<string>;
   updated_files: Array<string>;
   renamed_paths: Array<[string, string]>;
+}
+
+export interface WorkspaceDirParams {
+  workspaceDir: string;
 }
 
 export interface WorkspaceDocument {
@@ -367,6 +550,21 @@ export interface WorkspaceManifest {
   ai_model?: string;
   formatting_order?: unknown[];
 }
+
+export type WorkspacePatch =
+  | { op: 'set_manifest'; manifest: WorkspaceManifest }
+  | { op: 'set_root_field'; field: RootTextField; value: string }
+  | { op: 'set_greetings'; greetings: Array<GreetingItem> }
+  | { op: 'upsert_greeting'; index: number; item: GreetingItem }
+  | { op: 'set_lorebook'; lorebook: Array<LorebookItem> }
+  | { op: 'upsert_lorebook_item'; index: number; item: LorebookItem }
+  | { op: 'set_lua_triggers'; lua_triggers: Array<LuaTriggerItem> }
+  | { op: 'upsert_lua_trigger'; index: number; item: LuaTriggerItem }
+  | { op: 'set_regex_scripts'; regex_scripts: Array<RegexItem> }
+  | { op: 'upsert_regex_script'; index: number; item: RegexItem }
+  | { op: 'set_trigger_scripts'; trigger_scripts: unknown[] }
+  | { op: 'set_prompts'; prompts: Array<PromptBlockItem> }
+  | { op: 'upsert_prompt_block'; index: number; item: PromptBlockItem };
 
 export interface WorkspaceSummary {
   workspace_dir: string;

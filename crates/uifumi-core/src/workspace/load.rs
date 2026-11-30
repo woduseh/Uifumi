@@ -121,6 +121,301 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
     })
 }
 
+pub fn reload_workspace_paths(
+    workspace_dir: &Path,
+    current: &WorkspaceDocument,
+    changed_paths: &[String],
+) -> Result<WorkspaceDocument> {
+    if changed_paths.is_empty() {
+        return load_workspace(workspace_dir);
+    }
+
+    let mut next = current.clone();
+    let is_legacy_v1 = next
+        .manifest
+        .format_version
+        .is_some_and(|v| v < WORKSPACE_FORMAT_VERSION);
+
+    let mut reload_greetings_all = false;
+    let mut reload_lorebook_all = false;
+    let mut reload_lua_all = false;
+    let mut reload_regex_all = false;
+    let mut reload_prompts_all = false;
+    let mut reload_assets = false;
+
+    let mut single_greetings: Vec<String> = Vec::new();
+    let mut single_lorebook: Vec<String> = Vec::new();
+    let mut single_lua: Vec<String> = Vec::new();
+    let mut single_regex: Vec<String> = Vec::new();
+    let mut single_prompts: Vec<String> = Vec::new();
+
+    for raw in changed_paths {
+        let rel = normalize_zip_path(raw);
+        let rel = rel.trim_start_matches("./");
+        if rel.is_empty() || rel.starts_with(".uifumi/") || rel == ".uifumi" {
+            continue;
+        }
+        match rel {
+            "uifumi.yaml" => {
+                let manifest_path = workspace_dir.join("uifumi.yaml");
+                if !manifest_path.is_file() {
+                    return load_workspace(workspace_dir);
+                }
+                let manifest_raw = fs::read_to_string(&manifest_path)?;
+                let manifest: WorkspaceManifest = if manifest_raw.trim().is_empty() {
+                    WorkspaceManifest::default()
+                } else {
+                    deserialize_yaml_safe::<ManifestFile>(&manifest_raw)
+                        .map_err(|e| with_file_context(e, "uifumi.yaml"))?
+                        .into()
+                };
+                if manifest.kind.is_some_and(|k| k != next.kind)
+                    || manifest.format_version != next.manifest.format_version
+                {
+                    return load_workspace(workspace_dir);
+                }
+                next.manifest = manifest;
+            }
+            "description.md" if next.kind != ArtifactKind::Risup => {
+                next.description = read_text_opt(&workspace_dir.join("description.md"))?;
+            }
+            "main-prompt.md" if next.kind == ArtifactKind::Risup => {
+                next.description = read_text_opt(&workspace_dir.join("main-prompt.md"))?;
+            }
+            "first-message.md" if next.kind != ArtifactKind::Risup => {
+                next.first_message = read_text_opt(&workspace_dir.join("first-message.md"))?;
+            }
+            "jailbreak.md" if next.kind == ArtifactKind::Risup => {
+                next.first_message = read_text_opt(&workspace_dir.join("jailbreak.md"))?;
+            }
+            "global-note.md" => {
+                next.global_note = read_text_opt(&workspace_dir.join("global-note.md"))?;
+            }
+            "creator-notes.md" if next.kind != ArtifactKind::Risup => {
+                next.creator_notes = read_text_opt(&workspace_dir.join("creator-notes.md"))?;
+            }
+            "example-message.md" if next.kind != ArtifactKind::Risup => {
+                next.example_message = read_text_opt(&workspace_dir.join("example-message.md"))?;
+            }
+            "variables.txt" => {
+                next.variables = read_text_opt(&workspace_dir.join("variables.txt"))?;
+            }
+            "toggles.txt" => {
+                next.toggles = read_text_opt(&workspace_dir.join("toggles.txt"))?;
+            }
+            "styles/background.html" => {
+                next.background_html =
+                    read_text_opt(&workspace_dir.join("styles").join("background.html"))?;
+            }
+            "scripts/triggers.json" => {
+                next.trigger_scripts = load_triggers_file(workspace_dir)?;
+            }
+            p if p.starts_with("assets/") || p == "assets" => {
+                reload_assets = true;
+            }
+            p if p.starts_with("greetings/") => {
+                if p.ends_with("/_order.yaml") || p.ends_with("/_index.yaml") || !p.ends_with(".md")
+                {
+                    reload_greetings_all = true;
+                } else {
+                    single_greetings.push(p.to_string());
+                }
+            }
+            p if p.starts_with("lorebook/") => {
+                if p.ends_with("/_order.yaml") || p.ends_with("/_index.yaml") || !p.ends_with(".md")
+                {
+                    reload_lorebook_all = true;
+                } else {
+                    single_lorebook.push(p.to_string());
+                }
+            }
+            p if p.starts_with("scripts/lua/") => {
+                if p.ends_with("/_order.yaml")
+                    || p.ends_with("/_index.yaml")
+                    || !p.ends_with(".lua")
+                {
+                    reload_lua_all = true;
+                } else {
+                    single_lua.push(p.to_string());
+                }
+            }
+            p if p.starts_with("scripts/regex/") => {
+                if p.ends_with("/_order.yaml")
+                    || p.ends_with("/_index.yaml")
+                    || !(p.ends_with(".yaml") || p.ends_with(".yml"))
+                {
+                    reload_regex_all = true;
+                } else {
+                    single_regex.push(p.to_string());
+                }
+            }
+            p if p.starts_with("prompts/") => {
+                if p.ends_with("/_order.yaml") || p.ends_with("/_index.yaml") || !p.ends_with(".md")
+                {
+                    reload_prompts_all = true;
+                } else {
+                    single_prompts.push(p.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !reload_greetings_all {
+        for rel in &single_greetings {
+            let full = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(item) = next.greetings.iter_mut().find(|g| g.file_path == *rel) {
+                if full.is_file() {
+                    item.content = read_text_opt(&full)?;
+                } else {
+                    reload_greetings_all = true;
+                    break;
+                }
+            } else {
+                reload_greetings_all = true;
+                break;
+            }
+        }
+    }
+    if reload_greetings_all {
+        next.greetings = load_greetings_dir(workspace_dir, is_legacy_v1)?;
+    }
+
+    if !reload_lorebook_all {
+        let mut folder_by_dir: HashMap<String, String> = HashMap::new();
+        for item in &next.lorebook {
+            if item.mode == "folder" {
+                if let Some(sub) = item.file_path.strip_prefix("lorebook/") {
+                    folder_by_dir.insert(sub.to_string(), item.keys.clone());
+                }
+            }
+        }
+        for rel in &single_lorebook {
+            let full = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(slot) = next
+                .lorebook
+                .iter_mut()
+                .find(|l| l.mode != "folder" && l.file_path == *rel)
+            {
+                if full.is_file() {
+                    let text = fs::read_to_string(&full)?;
+                    let (fm, body, has_fm): (LoreFrontmatter, String, bool) =
+                        parse_frontmatter_with_flag(&text)
+                            .map_err(|e| with_file_context(e, rel))?;
+                    let sub_rel = rel.strip_prefix("lorebook/").unwrap_or(rel);
+                    let inferred_folder = sub_rel
+                        .split_once('/')
+                        .and_then(|(d, _)| folder_by_dir.get(d).cloned());
+                    let stem = Path::new(sub_rel)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("entry")
+                        .to_string();
+                    *slot = fm.into_item(rel.clone(), stem, inferred_folder, has_fm, body);
+                } else {
+                    reload_lorebook_all = true;
+                    break;
+                }
+            } else {
+                reload_lorebook_all = true;
+                break;
+            }
+        }
+    }
+    if reload_lorebook_all {
+        next.lorebook = load_lorebook_dir(workspace_dir)?;
+    }
+
+    if !reload_lua_all {
+        for rel in &single_lua {
+            let full = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(item) = next.lua_triggers.iter_mut().find(|l| l.file_path == *rel) {
+                if full.is_file() {
+                    item.content = read_text_opt(&full)?;
+                } else {
+                    reload_lua_all = true;
+                    break;
+                }
+            } else {
+                reload_lua_all = true;
+                break;
+            }
+        }
+    }
+    if reload_lua_all {
+        next.lua_triggers = load_lua_dir(workspace_dir)?;
+    }
+
+    if !reload_regex_all {
+        for rel in &single_regex {
+            let full = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some((idx, slot)) = next
+                .regex_scripts
+                .iter_mut()
+                .enumerate()
+                .find(|(_, r)| r.file_path == *rel)
+            {
+                if full.is_file() {
+                    let raw = fs::read_to_string(&full)?;
+                    let file: RegexFile = if raw.trim().is_empty() {
+                        RegexFile {
+                            regex_type: crate::workspace::model::default_regex_type(),
+                            ..Default::default()
+                        }
+                    } else {
+                        deserialize_yaml_safe(&raw).map_err(|e| with_file_context(e, rel))?
+                    };
+                    *slot = file.into_item(rel.clone(), idx);
+                } else {
+                    reload_regex_all = true;
+                    break;
+                }
+            } else {
+                reload_regex_all = true;
+                break;
+            }
+        }
+    }
+    if reload_regex_all {
+        next.regex_scripts = load_regex_dir(workspace_dir)?;
+    }
+
+    if !reload_prompts_all {
+        for rel in &single_prompts {
+            let full = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some((idx, slot)) = next
+                .prompts
+                .iter_mut()
+                .enumerate()
+                .find(|(_, p)| p.file_path == *rel)
+            {
+                if full.is_file() {
+                    let raw = fs::read_to_string(&full)?;
+                    let (fm, body, _): (PromptFrontmatter, String, bool) =
+                        parse_frontmatter_with_flag(&raw)
+                            .map_err(|e| with_file_context(e, rel))?;
+                    *slot = fm.into_item(rel.clone(), idx, body);
+                } else {
+                    reload_prompts_all = true;
+                    break;
+                }
+            } else {
+                reload_prompts_all = true;
+                break;
+            }
+        }
+    }
+    if reload_prompts_all {
+        next.prompts = load_prompts_dir(workspace_dir)?;
+    }
+
+    if reload_assets {
+        next.assets = scan_assets(workspace_dir)?;
+    }
+
+    Ok(next)
+}
+
 fn load_greetings_dir(workspace_dir: &Path, is_legacy_v1: bool) -> Result<Vec<GreetingItem>> {
     let dir = workspace_dir.join("greetings");
     if !dir.exists() {

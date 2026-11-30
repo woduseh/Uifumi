@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   diagnoseWorkspace,
+  getSyncedSessionDoc,
   initWorkspace,
   isTauriRuntime,
   loadWorkspace,
   packWorkspace,
-  saveWorkspace,
+  patchWorkspace,
+  recordSyncedSessionDoc,
+  reloadWorkspacePaths,
   subscribeExternalChanges,
   unpackArchive,
 } from '../lib/api';
+import { applyResolvedPaths, computeWorkspacePatches } from '../lib/doc-diff';
 import { mergeExternalWorkspace } from '../lib/merge-doc';
 import type {
   ArtifactKind,
   DiagnosisReport,
   RecentWorkspace,
+  SaveConflict,
   SaveState,
   WorkspaceDocument,
 } from '../lib/types';
@@ -43,44 +48,6 @@ function joinOutputPath(workspaceDir: string, filename: string): string {
   return `${trimmed}${sep}${filename}`;
 }
 
-function patchResolvedPaths(
-  curr: WorkspaceDocument,
-  resolved: WorkspaceDocument,
-): WorkspaceDocument {
-  if (curr.workspace_dir !== resolved.workspace_dir) return curr;
-  const patchPaths = <T extends { id?: string; file_path: string }>(curArr: T[], resArr: T[]) => {
-    const byId = new Map<string, string>();
-    for (const item of resArr) {
-      if (item.id && item.file_path) byId.set(item.id, item.file_path);
-    }
-    let changed = false;
-    const next = curArr.map((item) => {
-      const resolvedPath = item.id ? byId.get(item.id) : undefined;
-      if (resolvedPath && item.file_path !== resolvedPath) {
-        changed = true;
-        return { ...item, file_path: resolvedPath };
-      }
-      return item;
-    });
-    return changed ? next : curArr;
-  };
-  const greetings = patchPaths(curr.greetings, resolved.greetings);
-  const lorebook = patchPaths(curr.lorebook, resolved.lorebook);
-  const lua_triggers = patchPaths(curr.lua_triggers, resolved.lua_triggers);
-  const regex_scripts = patchPaths(curr.regex_scripts, resolved.regex_scripts);
-  const prompts = patchPaths(curr.prompts, resolved.prompts);
-  if (
-    greetings === curr.greetings &&
-    lorebook === curr.lorebook &&
-    lua_triggers === curr.lua_triggers &&
-    regex_scripts === curr.regex_scripts &&
-    prompts === curr.prompts
-  ) {
-    return curr;
-  }
-  return { ...curr, greetings, lorebook, lua_triggers, regex_scripts, prompts };
-}
-
 interface UseWorkspaceSessionOptions {
   showToast: (text: string) => void;
   showNotice: (text: string, isError?: boolean) => void;
@@ -101,6 +68,7 @@ export function useWorkspaceSession({
   const [doc, setDoc] = useState<WorkspaceDocument | null>(null);
   const [diagnosis, setDiagnosis] = useState<DiagnosisReport | null>(null);
   const [saveState, setSaveState] = useState<SaveState>('saved');
+  const [conflicts, setConflicts] = useState<SaveConflict[]>([]);
   const [busy, setBusy] = useState(false);
   const [recent, setRecent] = useState<RecentWorkspace[]>(readRecent);
   const [packPath, setPackPath] = useState('');
@@ -108,6 +76,7 @@ export function useWorkspaceSession({
   const saveTimerRef = useRef<number | null>(null);
   const docRef = useRef<WorkspaceDocument | null>(null);
   const baseDocRef = useRef<WorkspaceDocument | null>(null);
+  const conflictsRef = useRef<SaveConflict[]>([]);
   const docRevRef = useRef(0);
   const savedRevRef = useRef(0);
   const sessionGenRef = useRef(0);
@@ -120,6 +89,7 @@ export function useWorkspaceSession({
   onWorkspaceOpenedRef.current = onWorkspaceOpened;
   onWorkspaceClosedRef.current = onWorkspaceClosed;
   onAfterSaveRef.current = onAfterSave;
+  conflictsRef.current = conflicts;
 
   useEffect(() => {
     return () => {
@@ -146,7 +116,7 @@ export function useWorkspaceSession({
   );
 
   const flushSave = useCallback(
-    (force = false): Promise<boolean> => {
+    (force = false, forcePaths?: string[]): Promise<boolean> => {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -161,11 +131,14 @@ export function useWorkspaceSession({
         const toSave = docRef.current;
         if (!toSave || toSave.workspace_dir !== queuedDir) return false;
         const targetRev = docRevRef.current;
-        if (!force && targetRev === savedRevRef.current) return true;
+        const hasForcePaths = Boolean(forcePaths && forcePaths.length > 0);
+        if (!force && !hasForcePaths && targetRev === savedRevRef.current) return true;
 
         setSaveState('saving');
         try {
-          const res = await saveWorkspace(toSave.workspace_dir, toSave);
+          const synced = getSyncedSessionDoc(toSave.workspace_dir);
+          const patches = computeWorkspacePatches(synced, toSave);
+          const res = await patchWorkspace(toSave.workspace_dir, patches, true, forcePaths);
           if (
             sessionGenRef.current !== queuedGen ||
             docRef.current?.workspace_dir !== toSave.workspace_dir
@@ -173,21 +146,32 @@ export function useWorkspaceSession({
             return false;
           }
 
-          const savedDoc = res.document ?? toSave;
-          baseDocRef.current = savedDoc;
-          savedRevRef.current = targetRev;
-
-          if (res.document) {
-            const resolved = res.document;
+          let savedDoc = toSave;
+          if (res.resolved_paths.length > 0) {
+            savedDoc = applyResolvedPaths(toSave, res.resolved_paths);
             const latest = docRef.current;
             if (latest) {
-              const patched = patchResolvedPaths(latest, resolved);
+              const patched = applyResolvedPaths(latest, res.resolved_paths);
               if (patched !== latest) {
                 docRef.current = patched;
                 setDoc(patched);
               }
             }
           }
+          recordSyncedSessionDoc(savedDoc);
+
+          if (res.conflicts.length > 0) {
+            setConflicts(res.conflicts);
+            setSaveState('conflict');
+            showToast(
+              `외부 편집 충돌 ${res.conflicts.length}건이 감지되어 덮어쓰기를 중단했습니다.`,
+            );
+            return false;
+          }
+
+          setConflicts([]);
+          baseDocRef.current = savedDoc;
+          savedRevRef.current = targetRev;
 
           if (docRevRef.current === targetRev) {
             setSaveState('saved');
@@ -205,7 +189,7 @@ export function useWorkspaceSession({
           return true;
         } catch (err) {
           if (sessionGenRef.current === queuedGen) {
-            setSaveState('dirty');
+            setSaveState(conflictsRef.current.length > 0 ? 'conflict' : 'dirty');
             showNotice(err instanceof Error ? err.message : String(err), true);
           }
           return false;
@@ -216,7 +200,7 @@ export function useWorkspaceSession({
       saveChainRef.current = nextPromise;
       return nextPromise;
     },
-    [refreshDiagnosis, showNotice],
+    [refreshDiagnosis, showNotice, showToast],
   );
 
   useEffect(() => {
@@ -231,7 +215,8 @@ export function useWorkspaceSession({
       if (
         document.visibilityState === 'hidden' &&
         docRef.current &&
-        docRevRef.current !== savedRevRef.current
+        docRevRef.current !== savedRevRef.current &&
+        conflictsRef.current.length === 0
       ) {
         void flushSave(false);
       }
@@ -322,6 +307,7 @@ export function useWorkspaceSession({
         docRef.current = loaded;
         docRevRef.current += 1;
         savedRevRef.current = docRevRef.current;
+        setConflicts([]);
         setDoc(loaded);
         setSaveState('saved');
         setPackPath(
@@ -355,9 +341,12 @@ export function useWorkspaceSession({
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    const prevDir = docRef.current?.workspace_dir;
+    recordSyncedSessionDoc(null, prevDir);
     docRef.current = null;
     baseDocRef.current = null;
     savedRevRef.current = docRevRef.current;
+    setConflicts([]);
     setDoc(null);
     setDiagnosis(null);
     setSaveState('saved');
@@ -368,6 +357,7 @@ export function useWorkspaceSession({
     (diskDoc: WorkspaceDocument, toastOnExternal = false) => {
       const gen = sessionGenRef.current;
       const current = docRef.current;
+      recordSyncedSessionDoc(diskDoc);
       if (!current || current.workspace_dir !== diskDoc.workspace_dir) {
         baseDocRef.current = diskDoc;
         docRef.current = diskDoc;
@@ -398,14 +388,20 @@ export function useWorkspaceSession({
     [refreshDiagnosis, showToast],
   );
 
-  const reloadWorkspaceFromDisk = useCallback(async () => {
-    const gen = sessionGenRef.current;
-    const current = docRef.current;
-    if (!current) return;
-    const fresh = await loadWorkspace(current.workspace_dir);
-    if (sessionGenRef.current !== gen) return;
-    applyBackendDocument(fresh, false);
-  }, [applyBackendDocument]);
+  const reloadWorkspaceFromDisk = useCallback(
+    async (changedPaths?: string[]) => {
+      const gen = sessionGenRef.current;
+      const current = docRef.current;
+      if (!current) return;
+      const fresh =
+        changedPaths && changedPaths.length > 0
+          ? await reloadWorkspacePaths(current.workspace_dir, changedPaths)
+          : await loadWorkspace(current.workspace_dir);
+      if (sessionGenRef.current !== gen) return;
+      applyBackendDocument(fresh, false);
+    },
+    [applyBackendDocument],
+  );
 
   const syncBackendDocument = useCallback(
     async (nextDoc?: WorkspaceDocument) => {
@@ -418,14 +414,66 @@ export function useWorkspaceSession({
     [applyBackendDocument, reloadWorkspaceFromDisk],
   );
 
+  const resolveKeepOurs = useCallback(
+    async (paths: string[]) => {
+      if (!docRef.current || paths.length === 0) return;
+      setBusy(true);
+      try {
+        const ok = await flushSave(true, paths);
+        if (ok) {
+          showToast(`선택한 충돌 ${paths.length}건을 내 편집으로 저장했습니다.`);
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [flushSave, showToast],
+  );
+
+  const resolveAcceptDisk = useCallback(
+    async (paths: string[]) => {
+      const current = docRef.current;
+      if (!current || paths.length === 0) return;
+      const gen = sessionGenRef.current;
+      setBusy(true);
+      try {
+        const fresh = await reloadWorkspacePaths(current.workspace_dir, paths, paths);
+        if (sessionGenRef.current !== gen) return;
+        const accepted = new Set(paths);
+        const remaining = conflictsRef.current.filter((c) => !accepted.has(c.path));
+        baseDocRef.current = fresh;
+        docRef.current = fresh;
+        recordSyncedSessionDoc(fresh);
+        if (remaining.length === 0) {
+          docRevRef.current += 1;
+          savedRevRef.current = docRevRef.current;
+          setSaveState('saved');
+        }
+        setConflicts(remaining);
+        setDoc(fresh);
+        void refreshDiagnosis(fresh.workspace_dir, fresh, gen);
+        showToast(`선택한 충돌 ${paths.length}건에 디스크 버전을 채택했습니다.`);
+      } catch (err) {
+        showNotice(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshDiagnosis, showNotice, showToast],
+  );
+
   useEffect(() => {
     let active = true;
     let cleanup = () => {};
-    subscribeExternalChanges((changedDir) => {
+    subscribeExternalChanges((changedDir, changedPaths) => {
       if (!active || !docRef.current) return;
       if (docRef.current.workspace_dir !== changedDir) return;
       const gen = sessionGenRef.current;
-      void loadWorkspace(changedDir)
+      const req =
+        changedPaths && changedPaths.length > 0
+          ? reloadWorkspacePaths(changedDir, changedPaths)
+          : loadWorkspace(changedDir);
+      void req
         .then((diskDoc) => {
           if (!active || sessionGenRef.current !== gen || !docRef.current) return;
           applyBackendDocument(diskDoc, true);
@@ -449,12 +497,14 @@ export function useWorkspaceSession({
       docRef.current = next;
       docRevRef.current += 1;
       setDoc(next);
-      setSaveState('dirty');
+      setSaveState(conflictsRef.current.length > 0 ? 'conflict' : 'dirty');
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null;
-        void flushSave(false);
-      }, 650);
+      if (conflictsRef.current.length === 0) {
+        saveTimerRef.current = window.setTimeout(() => {
+          saveTimerRef.current = null;
+          void flushSave(false);
+        }, 650);
+      }
     },
     [flushSave],
   );
@@ -525,6 +575,7 @@ export function useWorkspaceSession({
     docRef,
     diagnosis,
     saveState,
+    conflicts,
     busy,
     setBusy,
     recent,
@@ -536,6 +587,8 @@ export function useWorkspaceSession({
     applyBackendDocument,
     reloadWorkspaceFromDisk,
     syncBackendDocument,
+    resolveKeepOurs,
+    resolveAcceptDisk,
     removeRecent,
     mutateDoc,
     flushSave,

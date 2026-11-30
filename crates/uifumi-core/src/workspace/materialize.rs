@@ -5,7 +5,7 @@ use crate::{
         model::{
             ArtifactKind, GreetingItem, GreetingOrderFile, GreetingOrderRecord,
             IncrementalSaveReport, LoreFolderRecord, LoreOrderFile, LorebookItem, LuaOrderFile,
-            LuaOrderRecord, LuaTriggerItem, PromptBlockItem, RawSidecar, RegexItem,
+            LuaOrderRecord, LuaTriggerItem, PromptBlockItem, RawSidecar, RegexItem, SaveConflict,
             SimpleOrderFile, WorkspaceDocument, WORKSPACE_FORMAT_VERSION,
         },
         slug::{assign_stable_dirname, assign_stable_filename, sanitize_slug, write_atomic},
@@ -281,10 +281,32 @@ fn prune_empty_dirs_under(dir: &Path, keep_dirs: &HashSet<PathBuf>) {
     }
 }
 
+fn normalize_disk_bytes_for_cas(bytes: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => normalize_lf(s).into_bytes(),
+        Err(_) => bytes.to_vec(),
+    }
+}
+
+fn bytes_to_lossy_text(bytes: Option<&[u8]>) -> String {
+    bytes
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default()
+}
+
 pub fn save_workspace_incremental(
     workspace_dir: &Path,
     baseline: Option<&BTreeMap<String, Vec<u8>>>,
     doc: &WorkspaceDocument,
+) -> Result<IncrementalSaveReport> {
+    save_workspace_incremental_with_options(workspace_dir, baseline, doc, &HashSet::new())
+}
+
+pub fn save_workspace_incremental_with_options(
+    workspace_dir: &Path,
+    baseline: Option<&BTreeMap<String, Vec<u8>>>,
+    doc: &WorkspaceDocument,
+    force_paths: &HashSet<String>,
 ) -> Result<IncrementalSaveReport> {
     fs::create_dir_all(workspace_dir)?;
     let (next_map, normalized_doc) = materialize_workspace_with_doc(doc)?;
@@ -301,23 +323,83 @@ pub fn save_workspace_incremental(
 
     let mut written = Vec::new();
     let mut deleted = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut result_snapshot = next_map.clone();
 
     if let Some(prev_map) = baseline {
         for (rel, bytes) in &next_map {
-            if prev_map.get(rel) != Some(bytes) {
-                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                write_atomic(&target, bytes)?;
-                written.push(rel.clone());
+            let base_opt = prev_map.get(rel);
+            if base_opt == Some(bytes) {
+                continue;
             }
-        }
-        for rel in prev_map.keys() {
-            if !next_map.contains_key(rel) {
-                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if target.exists() {
-                    let _ = fs::remove_file(&target);
+            let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let forced = force_paths.contains(rel);
+            if !forced {
+                let disk_norm = fs::read(&target)
+                    .ok()
+                    .map(|b| normalize_disk_bytes_for_cas(&b));
+                if disk_norm.as_ref() == Some(bytes) {
+                    continue;
                 }
-                deleted.push(rel.clone());
+                let disk_matches_base = match (&disk_norm, base_opt) {
+                    (Some(d), Some(b)) => d == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !disk_matches_base {
+                    conflicts.push(SaveConflict {
+                        path: rel.clone(),
+                        baseline: bytes_to_lossy_text(base_opt.map(Vec::as_slice)),
+                        ours: bytes_to_lossy_text(Some(bytes.as_slice())),
+                        disk: bytes_to_lossy_text(disk_norm.as_deref()),
+                        disk_deleted: disk_norm.is_none(),
+                        ours_deleted: false,
+                    });
+                    if let Some(base_bytes) = base_opt {
+                        result_snapshot.insert(rel.clone(), base_bytes.clone());
+                    } else {
+                        result_snapshot.remove(rel);
+                    }
+                    continue;
+                }
             }
+            write_atomic(&target, bytes)?;
+            written.push(rel.clone());
+        }
+        for (rel, base_bytes) in prev_map {
+            if next_map.contains_key(rel) {
+                continue;
+            }
+            let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let forced = force_paths.contains(rel);
+            if !forced {
+                let disk_norm = fs::read(&target)
+                    .ok()
+                    .map(|b| normalize_disk_bytes_for_cas(&b));
+                match disk_norm {
+                    None => {
+                        deleted.push(rel.clone());
+                        continue;
+                    }
+                    Some(ref d) if d != base_bytes => {
+                        conflicts.push(SaveConflict {
+                            path: rel.clone(),
+                            baseline: bytes_to_lossy_text(Some(base_bytes.as_slice())),
+                            ours: String::new(),
+                            disk: bytes_to_lossy_text(Some(d.as_slice())),
+                            disk_deleted: false,
+                            ours_deleted: true,
+                        });
+                        result_snapshot.insert(rel.clone(), base_bytes.clone());
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if target.exists() {
+                let _ = fs::remove_file(&target);
+            }
+            deleted.push(rel.clone());
         }
     } else {
         let disk_map = collect_managed_disk_files(workspace_dir);
@@ -355,8 +437,9 @@ pub fn save_workspace_incremental(
     Ok(IncrementalSaveReport {
         written,
         deleted,
+        conflicts,
         document: normalized_doc,
-        snapshot: next_map,
+        snapshot: result_snapshot,
     })
 }
 

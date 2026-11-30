@@ -1,4 +1,5 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { computeWorkspacePatches } from './doc-diff';
 import type {
   ArtifactKind,
   AssetImportReport,
@@ -8,8 +9,11 @@ import type {
   DiagnosisReport,
   DiffReport,
   PackReport,
+  PatchWorkspaceResponse,
   RegexItem,
   RoundtripReport,
+  RpcRequest,
+  SaveConflict,
   SimulateRequest,
   SimulateResult,
   UimoriDeepLink,
@@ -23,6 +27,7 @@ import type {
   VarRenameReport,
   WebpOptimizeReport,
   WorkspaceDocument,
+  WorkspacePatch,
 } from './types';
 
 declare global {
@@ -31,11 +36,28 @@ declare global {
   }
 }
 
+export type RpcCommand = RpcRequest['cmd'];
+export type RpcParams<C extends RpcCommand> = Extract<RpcRequest, { cmd: C }>['params'];
+
+const syncedSessionDocs = new Map<string, WorkspaceDocument>();
+
+export function recordSyncedSessionDoc(doc: WorkspaceDocument | null, workspaceDir?: string) {
+  if (!doc) {
+    if (workspaceDir) syncedSessionDocs.delete(workspaceDir);
+    return;
+  }
+  syncedSessionDocs.set(doc.workspace_dir, doc);
+}
+
+export function getSyncedSessionDoc(workspaceDir: string): WorkspaceDocument | null {
+  return syncedSessionDocs.get(workspaceDir) ?? null;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
 }
 
-async function callBackend<T>(command: string, args: Record<string, unknown>): Promise<T> {
+async function callRawBackend<T>(command: string, args: unknown): Promise<T> {
   if (isTauriRuntime()) {
     return invoke<T>('rpc_dispatch', { cmd: command, params: args });
   }
@@ -70,56 +92,110 @@ async function callBackend<T>(command: string, args: Record<string, unknown>): P
   return parsed as T;
 }
 
+function callRpc<C extends RpcCommand, R>(command: C, params: RpcParams<C>): Promise<R> {
+  return callRawBackend<R>(command, params);
+}
+
 export function unpackArchive(sourcePath: string, targetDir: string) {
-  return callBackend<{
-    workspace_dir: string;
-    name: string;
-    kind: ArtifactKind;
-    roundtrip?: RoundtripReport;
-  }>('open_archive_unpack', { sourcePath, targetDir });
+  return callRpc<
+    'open_archive_unpack',
+    {
+      workspace_dir: string;
+      name: string;
+      kind: ArtifactKind;
+      roundtrip?: RoundtripReport;
+    }
+  >('open_archive_unpack', { sourcePath, targetDir });
 }
 
-export function initWorkspace(workspaceDir: string, kind: ArtifactKind, name: string) {
-  return callBackend<WorkspaceDocument>('init_new_workspace', { workspaceDir, kind, name });
-}
-
-export function loadWorkspace(workspaceDir: string) {
-  return callBackend<WorkspaceDocument>('load_workspace', { workspaceDir });
-}
-
-export function saveWorkspace(workspaceDir: string, document: WorkspaceDocument) {
-  return callBackend<{
-    ok: boolean;
-    written?: string[];
-    deleted?: string[];
-    document?: WorkspaceDocument;
-  }>('save_workspace', {
+export async function initWorkspace(workspaceDir: string, kind: ArtifactKind, name: string) {
+  const doc = await callRpc<'init_new_workspace', WorkspaceDocument>('init_new_workspace', {
     workspaceDir,
-    document,
+    kind,
+    name,
+  });
+  recordSyncedSessionDoc(doc);
+  return doc;
+}
+
+export async function loadWorkspace(workspaceDir: string) {
+  const doc = await callRpc<'load_workspace', WorkspaceDocument>('load_workspace', {
+    workspaceDir,
+  });
+  recordSyncedSessionDoc(doc);
+  return doc;
+}
+
+export async function reloadWorkspacePaths(
+  workspaceDir: string,
+  changedPaths: string[],
+  acceptDiskPaths?: string[],
+) {
+  const doc = await callRpc<'reload_workspace_paths', WorkspaceDocument>('reload_workspace_paths', {
+    workspaceDir,
+    changedPaths,
+    ...(acceptDiskPaths && acceptDiskPaths.length > 0 ? { acceptDiskPaths } : {}),
+  });
+  recordSyncedSessionDoc(doc);
+  return doc;
+}
+
+export function patchWorkspace(
+  workspaceDir: string,
+  patches: WorkspacePatch[],
+  save = true,
+  forcePaths?: string[],
+) {
+  return callRpc<'patch_workspace', PatchWorkspaceResponse>('patch_workspace', {
+    workspaceDir,
+    patches,
+    save,
+    ...(forcePaths && forcePaths.length > 0 ? { forcePaths } : {}),
+  });
+}
+
+export function saveWorkspace(
+  workspaceDir: string,
+  document?: WorkspaceDocument,
+  forcePaths?: string[],
+) {
+  return callRpc<
+    'save_workspace',
+    {
+      ok: boolean;
+      written?: string[];
+      deleted?: string[];
+      conflicts?: SaveConflict[];
+      document?: WorkspaceDocument;
+    }
+  >('save_workspace', {
+    workspaceDir,
+    ...(document ? { document } : {}),
+    ...(forcePaths && forcePaths.length > 0 ? { forcePaths } : {}),
   });
 }
 
 export function packWorkspace(workspaceDir: string, outputPath: string) {
-  return callBackend<PackReport>('pack_workspace', { workspaceDir, outputPath });
+  return callRpc<'pack_workspace', PackReport>('pack_workspace', { workspaceDir, outputPath });
 }
 
 export function pushToUimori(workspaceDir: string, request: UimoriPushRequest) {
-  return callBackend<UimoriPushResult>('push_to_uimori', { workspaceDir, request });
+  return callRpc<'push_to_uimori', UimoriPushResult>('push_to_uimori', { workspaceDir, request });
 }
 
 export function listUimoriLibrary(baseUrl: string, accessToken?: string) {
-  return callBackend<UimoriLibraryItem[]>('list_uimori_library', {
+  return callRpc<'list_uimori_library', UimoriLibraryItem[]>('list_uimori_library', {
     baseUrl,
     accessToken: accessToken || null,
   });
 }
 
 export function pullFromUimori(request: UimoriPullRequest, targetDir: string) {
-  return callBackend<UimoriPullResult>('pull_from_uimori', { request, targetDir });
+  return callRpc<'pull_from_uimori', UimoriPullResult>('pull_from_uimori', { request, targetDir });
 }
 
 export function getUimoriLink(workspaceDir: string) {
-  return callBackend<UimoriLinkState | null>('get_uimori_link', { workspaceDir });
+  return callRpc<'get_uimori_link', UimoriLinkState | null>('get_uimori_link', { workspaceDir });
 }
 
 export function findLinkedWorkspace(
@@ -128,7 +204,7 @@ export function findLinkedWorkspace(
   resourceKind: string,
   targetId: string,
 ) {
-  return callBackend<string | null>('find_linked_workspace', {
+  return callRpc<'find_linked_workspace', string | null>('find_linked_workspace', {
     searchRoots,
     baseUrl,
     resourceKind,
@@ -137,21 +213,41 @@ export function findLinkedWorkspace(
 }
 
 export function doctorTarget(targetPath: string) {
-  return callBackend<RoundtripReport>('doctor_target', { targetPath });
+  return callRpc<'doctor_target', RoundtripReport>('doctor_target', { targetPath });
 }
 
 export function renameVariable(workspaceDir: string, oldName: string, newName: string) {
-  return callBackend<VarRenameReport>('rename_variable', { workspaceDir, oldName, newName });
+  return callRpc<'rename_variable', VarRenameReport>('rename_variable', {
+    workspaceDir,
+    oldName,
+    newName,
+  });
 }
 
-export function simulateSingleRegex(
+export async function simulateSingleRegex(
   workspaceDir: string,
   rule: RegexItem,
   sampleText: string,
   userName = 'User',
   document?: WorkspaceDocument,
 ) {
-  return callBackend<{ output: string }>('simulate_single_regex', {
+  if (document) {
+    const synced = syncedSessionDocs.get(workspaceDir);
+    if (synced && synced.workspace_dir === document.workspace_dir) {
+      const patches = computeWorkspacePatches(synced, document);
+      if (patches.length > 0) {
+        await patchWorkspace(workspaceDir, patches, false);
+        syncedSessionDocs.set(workspaceDir, document);
+      }
+      return callRpc<'simulate_single_regex', { output: string }>('simulate_single_regex', {
+        workspaceDir,
+        rule,
+        sampleText,
+        userName,
+      });
+    }
+  }
+  return callRpc<'simulate_single_regex', { output: string }>('simulate_single_regex', {
     workspaceDir,
     rule,
     sampleText,
@@ -161,23 +257,52 @@ export function simulateSingleRegex(
 }
 
 export function diffTargets(leftPath: string, rightPath: string) {
-  return callBackend<DiffReport>('diff_targets', { leftPath, rightPath });
+  return callRpc<'diff_targets', DiffReport>('diff_targets', { leftPath, rightPath });
 }
 
-export function diagnoseWorkspace(workspaceDir: string, document?: WorkspaceDocument) {
-  return callBackend<DiagnosisReport>('diagnose_workspace', {
+export async function diagnoseWorkspace(workspaceDir: string, document?: WorkspaceDocument) {
+  if (document) {
+    const synced = syncedSessionDocs.get(workspaceDir);
+    if (synced && synced.workspace_dir === document.workspace_dir) {
+      const patches = computeWorkspacePatches(synced, document);
+      const report = await callRpc<'diagnose_workspace', DiagnosisReport>('diagnose_workspace', {
+        workspaceDir,
+        ...(patches.length > 0 ? { patches } : {}),
+      });
+      if (patches.length > 0) {
+        syncedSessionDocs.set(workspaceDir, document);
+      }
+      return report;
+    }
+  }
+  return callRpc<'diagnose_workspace', DiagnosisReport>('diagnose_workspace', {
     workspaceDir,
     ...(document ? { document } : {}),
   });
 }
 
-export function simulateWorkspace(
+export async function simulateWorkspace(
   workspaceDir: string,
   request: Pick<SimulateRequest, 'message' | 'mode'> &
     Partial<Omit<SimulateRequest, 'message' | 'mode'>>,
   document?: WorkspaceDocument,
 ) {
-  return callBackend<SimulateResult>('simulate_workspace', {
+  if (document) {
+    const synced = syncedSessionDocs.get(workspaceDir);
+    if (synced && synced.workspace_dir === document.workspace_dir) {
+      const patches = computeWorkspacePatches(synced, document);
+      const res = await callRpc<'simulate_workspace', SimulateResult>('simulate_workspace', {
+        workspaceDir,
+        request,
+        ...(patches.length > 0 ? { patches } : {}),
+      });
+      if (patches.length > 0) {
+        syncedSessionDocs.set(workspaceDir, document);
+      }
+      return res;
+    }
+  }
+  return callRpc<'simulate_workspace', SimulateResult>('simulate_workspace', {
     workspaceDir,
     request,
     ...(document ? { document } : {}),
@@ -185,7 +310,7 @@ export function simulateWorkspace(
 }
 
 export function optimizeAssetsWebp(workspaceDir: string, lossless = false) {
-  return callBackend<WebpOptimizeReport>('manage_assets', {
+  return callRpc<'manage_assets', WebpOptimizeReport>('manage_assets', {
     workspaceDir,
     action: 'optimize_webp',
     lossless,
@@ -193,7 +318,7 @@ export function optimizeAssetsWebp(workspaceDir: string, lossless = false) {
 }
 
 export function analyzeAssetWizard(workspaceDir: string) {
-  return callBackend<AssetWizardAnalysis>('manage_assets', {
+  return callRpc<'manage_assets', AssetWizardAnalysis>('manage_assets', {
     workspaceDir,
     action: 'analyze_wizard',
   });
@@ -204,12 +329,15 @@ export function applyAssetWizard(
   target: 'global_note' | 'lorebook',
   customBlock?: string,
 ) {
-  return callBackend<{ block: string; document?: WorkspaceDocument }>('manage_assets', {
-    workspaceDir,
-    action: 'apply_wizard',
-    target,
-    customBlock,
-  });
+  return callRpc<'manage_assets', { block: string; document?: WorkspaceDocument }>(
+    'manage_assets',
+    {
+      workspaceDir,
+      action: 'apply_wizard',
+      target,
+      customBlock,
+    },
+  );
 }
 
 export function importAssetFiles(
@@ -219,7 +347,7 @@ export function importAssetFiles(
   subdir = 'other',
   lossless = false,
 ) {
-  return callBackend<AssetImportReport>('manage_assets', {
+  return callRpc<'manage_assets', AssetImportReport>('manage_assets', {
     workspaceDir,
     action: 'import_files',
     sourcePaths,
@@ -236,7 +364,7 @@ export function importAssetBytes(
   subdir = 'other',
   lossless = false,
 ) {
-  return callBackend<AssetImportReport>('manage_assets', {
+  return callRpc<'manage_assets', AssetImportReport>('manage_assets', {
     workspaceDir,
     action: 'import_bytes',
     items,
@@ -247,7 +375,7 @@ export function importAssetBytes(
 }
 
 export function renameAsset(workspaceDir: string, relPath: string, newName: string) {
-  return callBackend<AssetRenameReport>('manage_assets', {
+  return callRpc<'manage_assets', AssetRenameReport>('manage_assets', {
     workspaceDir,
     action: 'rename',
     relPath,
@@ -256,7 +384,7 @@ export function renameAsset(workspaceDir: string, relPath: string, newName: stri
 }
 
 export function deleteAsset(workspaceDir: string, relPath: string) {
-  return callBackend<{ ok: boolean; document?: WorkspaceDocument }>('manage_assets', {
+  return callRpc<'manage_assets', { ok: boolean; document?: WorkspaceDocument }>('manage_assets', {
     workspaceDir,
     action: 'delete',
     relPath,
@@ -264,24 +392,30 @@ export function deleteAsset(workspaceDir: string, relPath: string) {
 }
 
 export function searchDanbooru(query: string, limit = 8) {
-  return callBackend<DanbooruTagHit[]>('search_danbooru', { query, limit });
+  return callRpc<'search_danbooru', DanbooruTagHit[]>('search_danbooru', { query, limit });
 }
 
 export function openInOs(workspaceDir: string, target: 'explorer' | 'terminal' | 'antigravity') {
-  return callBackend<{ ok: boolean }>('open_in_os', { workspaceDir, target });
+  return callRpc<'open_in_os', { ok: boolean }>('open_in_os', { workspaceDir, target });
 }
 
 export function getAppInfo() {
-  return callBackend<{ version: string; cli_path: string; home_dir: string }>('get_app_info', {});
+  return callRawBackend<{ version: string; cli_path: string; home_dir: string }>(
+    'get_app_info',
+    {},
+  );
 }
 
 export function inspectDroppedPath(path: string) {
-  return callBackend<{
-    kind: 'workspace' | 'archive' | 'image' | 'folder' | 'unknown';
-    also_image?: boolean;
-    path: string;
-    suggested_target_dir?: string;
-  }>('inspect_dropped_path', { path });
+  return callRpc<
+    'inspect_dropped_path',
+    {
+      kind: 'workspace' | 'archive' | 'image' | 'folder' | 'unknown';
+      also_image?: boolean;
+      path: string;
+      suggested_target_dir?: string;
+    }
+  >('inspect_dropped_path', { path });
 }
 
 export async function subscribeDragDrop(

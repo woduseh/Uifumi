@@ -8,15 +8,16 @@ mod slug;
 mod triggers;
 mod unpack;
 
-pub use load::{load_workspace, scan_assets};
+pub use load::{load_workspace, reload_workspace_paths, scan_assets};
 pub use materialize::{
     materialize_workspace_files, materialize_workspace_with_doc, read_raw_sidecar, save_workspace,
-    save_workspace_incremental, write_raw_sidecar,
+    save_workspace_incremental, save_workspace_incremental_with_options, write_raw_sidecar,
 };
 pub use model::{
     ArtifactKind, AssetEntry, GreetingItem, IncrementalSaveReport, LorebookItem, LuaTriggerItem,
-    PackReport, PromptBlockItem, RawSidecar, RegexItem, RisumAssetRecord, WorkspaceDocument,
-    WorkspaceManifest, WorkspaceSummary, RESIDUAL_FORMAT_VERSION, WORKSPACE_FORMAT_VERSION,
+    PackReport, PromptBlockItem, RawSidecar, RegexItem, RisumAssetRecord, RootTextField,
+    SaveConflict, WorkspaceDocument, WorkspaceManifest, WorkspacePatch, WorkspaceSummary,
+    RESIDUAL_FORMAT_VERSION, WORKSPACE_FORMAT_VERSION,
 };
 pub use pack::{
     build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, pack_from_dir,

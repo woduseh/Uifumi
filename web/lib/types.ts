@@ -24,10 +24,15 @@ export type {
   LorebookItem,
   LuaTriggerItem,
   PackReport,
+  PatchWorkspaceResponse,
   PromptBlockItem,
   RegexItem,
+  ResolvedFilePath,
+  RootTextField,
   RoundtripDrift,
   RoundtripReport,
+  RpcRequest,
+  SaveConflict,
   Severity,
   SimulateRequest,
   SimulateResult,
@@ -45,6 +50,7 @@ export type {
   VarLocation,
   WorkspaceDocument,
   WorkspaceManifest,
+  WorkspacePatch,
   WorkspaceSummary,
 } from './generated-types';
 
@@ -68,7 +74,7 @@ export interface WebpOptimizeReport extends GeneratedWebpOptimizeReport {
 }
 
 export type ThemeMode = 'light' | 'dark';
-export type SaveState = 'saved' | 'saving' | 'dirty';
+export type SaveState = 'saved' | 'saving' | 'dirty' | 'conflict';
 export type PreviewMode = 'closed' | 'fullscreen' | 'dock';
 export type InspectorTab = 'preview' | 'diagnostics';
 export type LuaEvent = 'start' | 'output' | 'input' | 'display' | 'manual' | 'request';

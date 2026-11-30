@@ -210,6 +210,7 @@ fn is_mutating_command(cmd: &str, params: &Value) -> bool {
         | "delete_asset"
         | "optimize_webp"
         | "apply_asset_wizard" => true,
+        "patch_workspace" => params.get("save").and_then(|v| v.as_bool()).unwrap_or(false),
         "manage_assets" => !matches!(
             params.get("action").and_then(|v| v.as_str()),
             Some("list" | "analyze_wizard")

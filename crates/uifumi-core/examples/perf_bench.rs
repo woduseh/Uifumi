@@ -11,7 +11,7 @@ use uifumi_core::{
     codec_charx::{build_charx_bytes, CharxArchive, CharxAsset},
     codec_risum::build_risum,
     danbooru::{search_tags, validate_tags},
-    diagnose::diagnose_document,
+    diagnose::{diagnose_document, diagnose_document_incremental, IncrementalDiagnosisCache},
     doctor::unpack_and_verify_fast,
     simulate::{simulate_document, SimulateRequest},
     uimori::compute_workspace_asset_hashes_with_cache,
@@ -264,6 +264,22 @@ fn main() {
     println!(
         "diagnose_document (300 lore, 50 regex, 5 lua, avg 10x): {:>8.2} ms",
         t.elapsed().as_secs_f64() * 1000.0 / 10.0
+    );
+
+    let mut diag_cache = IncrementalDiagnosisCache::default();
+    let _ = diagnose_document_incremental(&doc, &mut diag_cache);
+    let mut edited_doc = doc.clone();
+    let t = Instant::now();
+    for i in 0..50 {
+        if let Some(first_lore) = edited_doc.lorebook.iter_mut().find(|l| l.mode != "folder") {
+            first_lore.content = format!("{{{{#when::var::flag_0}}}}수정 {i}: {{{{getvar::hp}}}}{{{{/}}}}");
+        }
+        let rep = diagnose_document_incremental(&edited_doc, &mut diag_cache);
+        assert!(rep.ok);
+    }
+    println!(
+        "diagnose_incremental_1file (300 lore, 50 regex, 5 lua, avg 50x): {:>8.2} ms",
+        t.elapsed().as_secs_f64() * 1000.0 / 50.0
     );
 
     let sim_req = SimulateRequest {

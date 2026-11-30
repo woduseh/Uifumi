@@ -909,10 +909,152 @@ pub struct RisumAssetRecord {
     pub ext: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SaveConflict {
+    pub path: String,
+    pub baseline: String,
+    pub ours: String,
+    pub disk: String,
+    #[serde(default)]
+    pub disk_deleted: bool,
+    #[serde(default)]
+    pub ours_deleted: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RootTextField {
+    Description,
+    FirstMessage,
+    GlobalNote,
+    CreatorNotes,
+    ExampleMessage,
+    Variables,
+    Toggles,
+    BackgroundHtml,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkspacePatch {
+    SetManifest {
+        manifest: WorkspaceManifest,
+    },
+    SetRootField {
+        field: RootTextField,
+        value: String,
+    },
+    SetGreetings {
+        greetings: Vec<GreetingItem>,
+    },
+    UpsertGreeting {
+        index: usize,
+        item: GreetingItem,
+    },
+    SetLorebook {
+        lorebook: Vec<LorebookItem>,
+    },
+    UpsertLorebookItem {
+        index: usize,
+        item: LorebookItem,
+    },
+    SetLuaTriggers {
+        lua_triggers: Vec<LuaTriggerItem>,
+    },
+    UpsertLuaTrigger {
+        index: usize,
+        item: LuaTriggerItem,
+    },
+    SetRegexScripts {
+        regex_scripts: Vec<RegexItem>,
+    },
+    UpsertRegexScript {
+        index: usize,
+        item: RegexItem,
+    },
+    SetTriggerScripts {
+        #[cfg_attr(test, ts(type = "unknown[]"))]
+        trigger_scripts: Vec<Value>,
+    },
+    SetPrompts {
+        prompts: Vec<PromptBlockItem>,
+    },
+    UpsertPromptBlock {
+        index: usize,
+        item: PromptBlockItem,
+    },
+}
+
+impl WorkspacePatch {
+    pub fn apply(self, doc: &mut WorkspaceDocument) {
+        match self {
+            WorkspacePatch::SetManifest { manifest } => doc.manifest = manifest,
+            WorkspacePatch::SetRootField { field, value } => match field {
+                RootTextField::Description => doc.description = value,
+                RootTextField::FirstMessage => doc.first_message = value,
+                RootTextField::GlobalNote => doc.global_note = value,
+                RootTextField::CreatorNotes => doc.creator_notes = value,
+                RootTextField::ExampleMessage => doc.example_message = value,
+                RootTextField::Variables => doc.variables = value,
+                RootTextField::Toggles => doc.toggles = value,
+                RootTextField::BackgroundHtml => doc.background_html = value,
+            },
+            WorkspacePatch::SetGreetings { greetings } => doc.greetings = greetings,
+            WorkspacePatch::UpsertGreeting { index, item } => {
+                if index < doc.greetings.len() {
+                    doc.greetings[index] = item;
+                } else {
+                    doc.greetings.push(item);
+                }
+            }
+            WorkspacePatch::SetLorebook { lorebook } => doc.lorebook = lorebook,
+            WorkspacePatch::UpsertLorebookItem { index, item } => {
+                if index < doc.lorebook.len() {
+                    doc.lorebook[index] = item;
+                } else {
+                    doc.lorebook.push(item);
+                }
+            }
+            WorkspacePatch::SetLuaTriggers { lua_triggers } => doc.lua_triggers = lua_triggers,
+            WorkspacePatch::UpsertLuaTrigger { index, item } => {
+                if index < doc.lua_triggers.len() {
+                    doc.lua_triggers[index] = item;
+                } else {
+                    doc.lua_triggers.push(item);
+                }
+            }
+            WorkspacePatch::SetRegexScripts { regex_scripts } => doc.regex_scripts = regex_scripts,
+            WorkspacePatch::UpsertRegexScript { index, item } => {
+                if index < doc.regex_scripts.len() {
+                    doc.regex_scripts[index] = item;
+                } else {
+                    doc.regex_scripts.push(item);
+                }
+            }
+            WorkspacePatch::SetTriggerScripts { trigger_scripts } => {
+                doc.trigger_scripts = trigger_scripts
+            }
+            WorkspacePatch::SetPrompts { prompts } => doc.prompts = prompts,
+            WorkspacePatch::UpsertPromptBlock { index, item } => {
+                if index < doc.prompts.len() {
+                    doc.prompts[index] = item;
+                } else {
+                    doc.prompts.push(item);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncrementalSaveReport {
     pub written: Vec<String>,
     pub deleted: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<SaveConflict>,
     pub document: WorkspaceDocument,
     #[serde(skip)]
     pub snapshot: BTreeMap<String, Vec<u8>>,

@@ -9,7 +9,7 @@ use crate::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -294,44 +294,99 @@ struct DiagnoseAccum {
     defined_temp_vars: HashSet<String>,
     var_refs: BTreeMap<String, Vec<VarLocation>>,
     findings: Vec<DiagnosticFinding>,
+    seen_text_keys: HashSet<String>,
 }
 
-fn check_text_block(
-    file: String,
-    text: &str,
-    mode: TextCheckMode,
-    asset_keys: &HashSet<String>,
-    acc: &mut DiagnoseAccum,
-) {
-    if text.is_empty() {
-        return;
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    hash
+}
+
+fn text_unit_hash(text: &str, mode: TextCheckMode) -> u64 {
+    let mode_tag = match mode {
+        TextCheckMode::Markdown => 1u64,
+        TextCheckMode::Html => 2u64,
+        TextCheckMode::RegexOut => 3u64,
+    };
+    fnv1a_64(text.as_bytes()) ^ (mode_tag.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+#[derive(Clone)]
+struct CachedTextUnit {
+    hash: u64,
+    cbs_findings: Vec<DiagnosticFinding>,
+    defined_chat_vars: Vec<String>,
+    defined_temp_vars: Vec<String>,
+    var_refs: Vec<(String, VarLocation)>,
+    asset_refs: Vec<(usize, String, String)>,
+}
+
+#[derive(Clone)]
+struct CachedLuaUnit {
+    hash: u64,
+    findings: Vec<DiagnosticFinding>,
+    defined_chat_vars: Vec<String>,
+    dynamic_writes: Vec<LuaVarWritePattern>,
+    var_refs: Vec<(String, VarLocation)>,
+}
+
+#[derive(Default, Clone)]
+pub struct IncrementalDiagnosisCache {
+    text_units: HashMap<String, CachedTextUnit>,
+    lua_units: HashMap<String, CachedLuaUnit>,
+}
+
+fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextUnit {
+    let hash = text_unit_hash(text, mode);
+    if text.is_empty() {
+        return CachedTextUnit {
+            hash,
+            cbs_findings: Vec::new(),
+            defined_chat_vars: Vec::new(),
+            defined_temp_vars: Vec::new(),
+            var_refs: Vec::new(),
+            asset_refs: Vec::new(),
+        };
+    }
+
     let analysis = analyze_cbs(text);
+    let mut cbs_findings = Vec::with_capacity(analysis.issues.len());
     for issue in analysis.issues {
-        acc.findings.push(DiagnosticFinding {
+        cbs_findings.push(DiagnosticFinding {
             section: "cbs".into(),
             code: issue.code,
             severity: issue.severity,
-            file: file.clone(),
+            file: file.to_string(),
             line: issue.line,
             column: issue.column,
             message: issue.message,
         });
     }
+
+    let mut defined_chat_vars = Vec::new();
+    let mut defined_temp_vars = Vec::new();
+    let mut var_refs = Vec::with_capacity(analysis.usages.len());
     for usage in analysis.usages {
         if usage.access == "write" || usage.access == "update" {
             if usage.scope == "temp" {
-                acc.defined_temp_vars.insert(usage.name.clone());
+                defined_temp_vars.push(usage.name.clone());
             } else {
-                acc.defined_chat_vars.insert(usage.name.clone());
+                defined_chat_vars.push(usage.name.clone());
             }
         }
-        acc.var_refs.entry(usage.name).or_default().push(VarLocation {
-            file: file.clone(),
-            line: usage.line,
-            scope: usage.scope,
-            access: usage.access,
-        });
+        var_refs.push((
+            usage.name,
+            VarLocation {
+                file: file.to_string(),
+                line: usage.line,
+                scope: usage.scope,
+                access: usage.access,
+            },
+        ));
     }
 
     let masked_owned;
@@ -342,6 +397,7 @@ fn check_text_block(
         text
     };
 
+    let mut asset_refs = Vec::new();
     for (idx, line) in asset_scan_text.lines().enumerate() {
         for cap in asset_ref_re().captures_iter(line) {
             let raw = cap
@@ -357,28 +413,171 @@ fn check_text_block(
                 || raw.starts_with("//")
                 || raw.starts_with('#')
                 || raw.contains("{{")
+                || is_placeholder_or_dynamic_asset_ref(raw, mode)
             {
                 continue;
             }
             let norm = normalize_asset_ref(raw);
-            if !asset_keys.contains(&norm) && !is_placeholder_or_dynamic_asset_ref(raw, mode) {
-                acc.findings.push(DiagnosticFinding {
-                    section: "assets".into(),
-                    code: "assets.missing-reference".into(),
-                    severity: Severity::Warning,
-                    file: file.clone(),
-                    line: idx + 1,
-                    column: 1,
-                    message: format!(
-                        "에셋 참조 '{raw}'에 해당하는 파일이 assets/ 폴더에 없습니다."
-                    ),
+            asset_refs.push((idx + 1, raw.to_string(), norm));
+        }
+    }
+
+    CachedTextUnit {
+        hash,
+        cbs_findings,
+        defined_chat_vars,
+        defined_temp_vars,
+        var_refs,
+        asset_refs,
+    }
+}
+
+fn analyze_lua_unit(file: &str, code: &str) -> CachedLuaUnit {
+    let hash = fnv1a_64(code.as_bytes());
+    if code.trim().is_empty() {
+        return CachedLuaUnit {
+            hash,
+            findings: Vec::new(),
+            defined_chat_vars: Vec::new(),
+            dynamic_writes: Vec::new(),
+            var_refs: Vec::new(),
+        };
+    }
+
+    let mut findings = Vec::new();
+    let mut defined_chat_vars = Vec::new();
+    let mut dynamic_writes = Vec::new();
+    let mut var_refs = Vec::new();
+
+    match analyze_lua_detailed(code) {
+        Ok(report) => {
+            for pat in report.dynamic_writes {
+                if !dynamic_writes.contains(&pat) {
+                    dynamic_writes.push(pat);
+                }
+            }
+            for hit in report.hits {
+                if hit.access == "write" {
+                    defined_chat_vars.push(hit.effective_var.clone());
+                }
+                var_refs.push((
+                    hit.effective_var,
+                    VarLocation {
+                        file: file.to_string(),
+                        line: hit.line,
+                        scope: hit.scope.into(),
+                        access: hit.access.into(),
+                    },
+                ));
+            }
+        }
+        Err(errors) => {
+            for err in errors {
+                findings.push(DiagnosticFinding {
+                    section: "lua".into(),
+                    code: "lua.syntax-error".into(),
+                    severity: Severity::Error,
+                    file: file.to_string(),
+                    line: err.line,
+                    column: err.column,
+                    message: format!("Lua 문법 오류: {}", err.message),
                 });
             }
         }
     }
+
+    CachedLuaUnit {
+        hash,
+        findings,
+        defined_chat_vars,
+        dynamic_writes,
+        var_refs,
+    }
+}
+
+fn merge_text_unit(
+    file: &str,
+    unit: &CachedTextUnit,
+    asset_keys: &HashSet<String>,
+    acc: &mut DiagnoseAccum,
+) {
+    acc.findings.extend(unit.cbs_findings.iter().cloned());
+    for v in &unit.defined_chat_vars {
+        acc.defined_chat_vars.insert(v.clone());
+    }
+    for v in &unit.defined_temp_vars {
+        acc.defined_temp_vars.insert(v.clone());
+    }
+    for (name, loc) in &unit.var_refs {
+        acc.var_refs
+            .entry(name.clone())
+            .or_default()
+            .push(loc.clone());
+    }
+    for (line, raw, norm) in &unit.asset_refs {
+        if !asset_keys.contains(norm) {
+            acc.findings.push(DiagnosticFinding {
+                section: "assets".into(),
+                code: "assets.missing-reference".into(),
+                severity: Severity::Warning,
+                file: file.to_string(),
+                line: *line,
+                column: 1,
+                message: format!(
+                    "에셋 참조 '{raw}'에 해당하는 파일이 assets/ 폴더에 없습니다."
+                ),
+            });
+        }
+    }
+}
+
+fn check_text_block_cached(
+    cache_key: String,
+    file: String,
+    text: &str,
+    mode: TextCheckMode,
+    asset_keys: &HashSet<String>,
+    cache: Option<&mut IncrementalDiagnosisCache>,
+    acc: &mut DiagnoseAccum,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(cache) = cache {
+        acc.seen_text_keys.insert(cache_key.clone());
+        let h = text_unit_hash(text, mode);
+        let needs_rebuild = cache
+            .text_units
+            .get(&cache_key)
+            .is_none_or(|entry| entry.hash != h);
+        if needs_rebuild {
+            let built = analyze_text_unit(&file, text, mode);
+            cache.text_units.insert(cache_key.clone(), built);
+        }
+        if let Some(unit) = cache.text_units.get(&cache_key) {
+            merge_text_unit(&file, unit, asset_keys, acc);
+        }
+    } else {
+        let unit = analyze_text_unit(&file, text, mode);
+        merge_text_unit(&file, &unit, asset_keys, acc);
+    }
 }
 
 pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
+    diagnose_document_inner(doc, None)
+}
+
+pub fn diagnose_document_incremental(
+    doc: &WorkspaceDocument,
+    cache: &mut IncrementalDiagnosisCache,
+) -> DiagnosisReport {
+    diagnose_document_inner(doc, Some(cache))
+}
+
+fn diagnose_document_inner(
+    doc: &WorkspaceDocument,
+    mut cache: Option<&mut IncrementalDiagnosisCache>,
+) -> DiagnosisReport {
     let mut defined_chat_vars: HashSet<String> = parse_default_vars(&doc.variables)
         .into_keys()
         .collect();
@@ -393,7 +592,9 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
         defined_temp_vars: HashSet::new(),
         var_refs: BTreeMap::new(),
         findings: Vec::new(),
+        seen_text_keys: HashSet::new(),
     };
+    let mut seen_lua_keys: HashSet<String> = HashSet::new();
 
     let mut asset_keys: HashSet<String> = HashSet::new();
     for a in &doc.assets {
@@ -411,70 +612,63 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
     }
 
     let (desc_label, first_label) = root_doc_labels(doc.kind);
-    check_text_block(
-        desc_label.into(),
-        &doc.description,
-        TextCheckMode::Markdown,
-        &asset_keys,
-        &mut acc,
-    );
-    check_text_block(
-        first_label.into(),
-        &doc.first_message,
-        TextCheckMode::Markdown,
-        &asset_keys,
-        &mut acc,
-    );
-    check_text_block(
-        "global-note.md".into(),
-        &doc.global_note,
-        TextCheckMode::Markdown,
-        &asset_keys,
-        &mut acc,
-    );
-    check_text_block(
-        "creator-notes.md".into(),
-        &doc.creator_notes,
-        TextCheckMode::Markdown,
-        &asset_keys,
-        &mut acc,
-    );
-    check_text_block(
-        "example-message.md".into(),
-        &doc.example_message,
-        TextCheckMode::Markdown,
-        &asset_keys,
-        &mut acc,
-    );
-    check_text_block(
-        "styles/background.html".into(),
-        &doc.background_html,
-        TextCheckMode::Html,
-        &asset_keys,
-        &mut acc,
-    );
+    let root_blocks = [
+        (desc_label, &doc.description, TextCheckMode::Markdown),
+        (first_label, &doc.first_message, TextCheckMode::Markdown),
+        ("global-note.md", &doc.global_note, TextCheckMode::Markdown),
+        (
+            "creator-notes.md",
+            &doc.creator_notes,
+            TextCheckMode::Markdown,
+        ),
+        (
+            "example-message.md",
+            &doc.example_message,
+            TextCheckMode::Markdown,
+        ),
+        (
+            "styles/background.html",
+            &doc.background_html,
+            TextCheckMode::Html,
+        ),
+    ];
+    for (label, text, mode) in root_blocks {
+        check_text_block_cached(
+            format!("root:{label}"),
+            label.into(),
+            text,
+            mode,
+            &asset_keys,
+            cache.as_deref_mut(),
+            &mut acc,
+        );
+    }
 
-    for g in &doc.greetings {
-        check_text_block(
+    for (idx, g) in doc.greetings.iter().enumerate() {
+        check_text_block_cached(
+            format!("greet:{idx}:{}", g.file_path),
             g.file_path.clone(),
             &g.content,
             TextCheckMode::Markdown,
             &asset_keys,
+            cache.as_deref_mut(),
             &mut acc,
         );
     }
-    for lore in &doc.lorebook {
+    for (idx, lore) in doc.lorebook.iter().enumerate() {
         if lore.mode != "folder" {
             let file = if lore.file_path.is_empty() {
                 format!("lorebook/{}", lore.comment)
             } else {
                 lore.file_path.clone()
             };
-            check_text_block(
+            check_text_block_cached(
+                format!("lore:{idx}:{file}"),
                 file.clone(),
                 &lore.content,
                 TextCheckMode::Markdown,
                 &asset_keys,
+                cache.as_deref_mut(),
                 &mut acc,
             );
             if lore.use_regex {
@@ -507,21 +701,31 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
             }
         }
     }
-    for p in &doc.prompts {
+    for (idx, p) in doc.prompts.iter().enumerate() {
         let file = if p.file_path.is_empty() {
             format!("prompts/{}", p.id)
         } else {
             p.file_path.clone()
         };
-        check_text_block(
+        check_text_block_cached(
+            format!("prompt:{idx}:{file}"),
             file.clone(),
             &p.text,
             TextCheckMode::Markdown,
             &asset_keys,
+            cache.as_deref_mut(),
             &mut acc,
         );
         if let Some(ref inner) = p.inner_format {
-            check_text_block(file, inner, TextCheckMode::Markdown, &asset_keys, &mut acc);
+            check_text_block_cached(
+                format!("prompt_inner:{idx}:{file}"),
+                file,
+                inner,
+                TextCheckMode::Markdown,
+                &asset_keys,
+                cache.as_deref_mut(),
+                &mut acc,
+            );
         }
     }
 
@@ -539,41 +743,38 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
             sec.file_path.clone()
         };
         if !sec.content.trim().is_empty() {
-            match analyze_lua_detailed(&sec.content) {
-                Ok(report) => {
-                    for pat in report.dynamic_writes {
-                        if !acc.dynamic_chat_writes.contains(&pat) {
-                            acc.dynamic_chat_writes.push(pat);
-                        }
-                    }
-                    for hit in report.hits {
-                        if hit.access == "write" {
-                            acc.defined_chat_vars.insert(hit.effective_var.clone());
-                        }
-                        acc.var_refs
-                            .entry(hit.effective_var)
-                            .or_default()
-                            .push(VarLocation {
-                                file: file.clone(),
-                                line: hit.line,
-                                scope: hit.scope.into(),
-                                access: hit.access.into(),
-                            });
-                    }
+            let cache_key = format!("lua:{idx}:{file}");
+            let unit_owned;
+            let unit_ref: &CachedLuaUnit = if let Some(c) = cache.as_deref_mut() {
+                seen_lua_keys.insert(cache_key.clone());
+                let h = fnv1a_64(sec.content.as_bytes());
+                let needs_rebuild = c
+                    .lua_units
+                    .get(&cache_key)
+                    .is_none_or(|entry| entry.hash != h);
+                if needs_rebuild {
+                    let built = analyze_lua_unit(&file, &sec.content);
+                    c.lua_units.insert(cache_key.clone(), built);
                 }
-                Err(errors) => {
-                    for err in errors {
-                        acc.findings.push(DiagnosticFinding {
-                            section: "lua".into(),
-                            code: "lua.syntax-error".into(),
-                            severity: Severity::Error,
-                            file: file.clone(),
-                            line: err.line,
-                            column: err.column,
-                            message: format!("Lua 문법 오류: {}", err.message),
-                        });
-                    }
+                c.lua_units.get(&cache_key).expect("cached lua unit")
+            } else {
+                unit_owned = analyze_lua_unit(&file, &sec.content);
+                &unit_owned
+            };
+            acc.findings.extend(unit_ref.findings.iter().cloned());
+            for v in &unit_ref.defined_chat_vars {
+                acc.defined_chat_vars.insert(v.clone());
+            }
+            for pat in &unit_ref.dynamic_writes {
+                if !acc.dynamic_chat_writes.contains(pat) {
+                    acc.dynamic_chat_writes.push(pat.clone());
                 }
+            }
+            for (name, loc) in &unit_ref.var_refs {
+                acc.var_refs
+                    .entry(name.clone())
+                    .or_default()
+                    .push(loc.clone());
             }
         }
     }
@@ -586,7 +787,7 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
         "edittrans",
         "disabled",
     ];
-    for rule in &doc.regex_scripts {
+    for (idx, rule) in doc.regex_scripts.iter().enumerate() {
         let file = if rule.file_path.is_empty() {
             format!("scripts/regex/{}", rule.comment)
         } else {
@@ -635,13 +836,20 @@ pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
                 });
             }
         }
-        check_text_block(
+        check_text_block_cached(
+            format!("regex_out:{idx}:{file}"),
             file,
             &rule.out_pattern,
             TextCheckMode::RegexOut,
             &asset_keys,
+            cache.as_deref_mut(),
             &mut acc,
         );
+    }
+
+    if let Some(c) = cache {
+        c.text_units.retain(|k, _| acc.seen_text_keys.contains(k));
+        c.lua_units.retain(|k, _| seen_lua_keys.contains(k));
     }
 
     for trig in &doc.trigger_scripts {

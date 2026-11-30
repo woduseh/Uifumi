@@ -8,8 +8,8 @@ import {
   Palette,
   Sliders,
 } from 'lucide-react';
-import type { ReactNode } from 'react';
-import type { StudioSection, WorkspaceDocument } from '../lib/types';
+import { type ReactNode, memo, useMemo } from 'react';
+import type { ArtifactKind, StudioSection } from '../lib/types';
 
 interface SectionDef {
   id: StudioSection;
@@ -18,46 +18,55 @@ interface SectionDef {
   icon: ReactNode;
 }
 
-export function sectionsForDocument(doc: WorkspaceDocument): SectionDef[] {
-  if (doc.kind === 'risup') {
+export interface SectionCounts {
+  greetings: number;
+  lorebook: number;
+  scripts: number;
+  regex: number;
+  assets: number;
+  prompts: number;
+}
+
+export function sectionsForKind(kind: ArtifactKind, counts: SectionCounts): SectionDef[] {
+  if (kind === 'risup') {
     return [
       { id: 'overview', label: '개요 및 파라미터', icon: <FileText size={16} /> },
       {
         id: 'prompts',
         label: '프롬프트 블록',
-        count: doc.prompts.length,
+        count: counts.prompts,
         icon: <Layers size={16} />,
       },
       { id: 'toggles', label: '토글 및 변수', icon: <Sliders size={16} /> },
       {
         id: 'scripts',
         label: '정규식',
-        count: doc.regex_scripts.length,
+        count: counts.regex,
         icon: <Code2 size={16} />,
       },
     ];
   }
 
-  if (doc.kind === 'risum') {
+  if (kind === 'risum') {
     return [
       { id: 'overview', label: '모듈 개요', icon: <FileText size={16} /> },
       {
         id: 'lorebook',
         label: '로어북',
-        count: doc.lorebook.filter((l) => l.mode !== 'folder').length,
+        count: counts.lorebook,
         icon: <BookOpen size={16} />,
       },
       {
         id: 'scripts',
         label: '스크립트',
-        count: doc.lua_triggers.length + doc.regex_scripts.length,
+        count: counts.scripts,
         icon: <Code2 size={16} />,
       },
       { id: 'styles', label: '배경 및 스타일', icon: <Palette size={16} /> },
       {
         id: 'assets',
         label: '에셋',
-        count: doc.assets.length,
+        count: counts.assets,
         icon: <ImageIcon size={16} />,
       },
     ];
@@ -68,39 +77,66 @@ export function sectionsForDocument(doc: WorkspaceDocument): SectionDef[] {
     {
       id: 'greetings',
       label: '인사말',
-      count: 1 + doc.greetings.length,
+      count: 1 + counts.greetings,
       icon: <MessageSquare size={16} />,
     },
     {
       id: 'lorebook',
       label: '로어북',
-      count: doc.lorebook.filter((l) => l.mode !== 'folder').length,
+      count: counts.lorebook,
       icon: <BookOpen size={16} />,
     },
     {
       id: 'scripts',
       label: '스크립트',
-      count: doc.lua_triggers.length + doc.regex_scripts.length,
+      count: counts.scripts,
       icon: <Code2 size={16} />,
     },
     { id: 'styles', label: '스타일', icon: <Palette size={16} /> },
     {
       id: 'assets',
       label: '에셋',
-      count: doc.assets.length,
+      count: counts.assets,
       icon: <ImageIcon size={16} />,
     },
   ];
 }
 
 interface SectionRailProps {
-  doc: WorkspaceDocument;
+  kind: ArtifactKind;
+  greetingsCount: number;
+  lorebookCount: number;
+  scriptsCount: number;
+  regexCount: number;
+  assetsCount: number;
+  promptsCount: number;
   active: StudioSection;
   onSelect: (sec: StudioSection) => void;
 }
 
-export function SectionRail({ doc, active, onSelect }: SectionRailProps) {
-  const items = sectionsForDocument(doc);
+export const SectionRail = memo(function SectionRail({
+  kind,
+  greetingsCount,
+  lorebookCount,
+  scriptsCount,
+  regexCount,
+  assetsCount,
+  promptsCount,
+  active,
+  onSelect,
+}: SectionRailProps) {
+  const items = useMemo(
+    () =>
+      sectionsForKind(kind, {
+        greetings: greetingsCount,
+        lorebook: lorebookCount,
+        scripts: scriptsCount,
+        regex: regexCount,
+        assets: assetsCount,
+        prompts: promptsCount,
+      }),
+    [kind, greetingsCount, lorebookCount, scriptsCount, regexCount, assetsCount, promptsCount],
+  );
   return (
     <>
       <nav className="mobile-section-bar" aria-label="편집 섹션 선택">
@@ -147,4 +183,4 @@ export function SectionRail({ doc, active, onSelect }: SectionRailProps) {
       </aside>
     </>
   );
-}
+});

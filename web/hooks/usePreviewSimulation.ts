@@ -37,7 +37,7 @@ export function usePreviewSimulation({
   }, [doc.greetings, doc.first_message, doc.description, safeIndex]);
 
   const workspaceDir = doc.workspace_dir;
-  const charName = doc.manifest.name;
+  const manifest = doc.manifest;
   const firstMessage = doc.first_message;
   const lorebook = doc.lorebook;
   const luaTriggers = doc.lua_triggers;
@@ -47,11 +47,26 @@ export function usePreviewSimulation({
   const docVariables = doc.variables;
   const docToggles = doc.toggles;
 
-  const simDoc = useMemo<WorkspaceDocument>(
-    () => ({
-      ...docRef.current,
+  const simDoc = useMemo<WorkspaceDocument>(() => {
+    const cur = docRef.current;
+    if (
+      cur.workspace_dir === workspaceDir &&
+      cur.manifest === manifest &&
+      cur.first_message === firstMessage &&
+      cur.lorebook === lorebook &&
+      cur.lua_triggers === luaTriggers &&
+      cur.trigger_scripts === triggerScripts &&
+      cur.prompts === prompts &&
+      cur.regex_scripts === regexScripts &&
+      cur.variables === docVariables &&
+      cur.toggles === docToggles
+    ) {
+      return cur;
+    }
+    return {
+      ...cur,
       workspace_dir: workspaceDir,
-      manifest: { ...docRef.current.manifest, name: charName },
+      manifest,
       first_message: firstMessage,
       lorebook,
       lua_triggers: luaTriggers,
@@ -60,20 +75,19 @@ export function usePreviewSimulation({
       regex_scripts: regexScripts,
       variables: docVariables,
       toggles: docToggles,
-    }),
-    [
-      workspaceDir,
-      charName,
-      firstMessage,
-      lorebook,
-      luaTriggers,
-      triggerScripts,
-      prompts,
-      regexScripts,
-      docVariables,
-      docToggles,
-    ],
-  );
+    };
+  }, [
+    workspaceDir,
+    manifest,
+    firstMessage,
+    lorebook,
+    luaTriggers,
+    triggerScripts,
+    prompts,
+    regexScripts,
+    docVariables,
+    docToggles,
+  ]);
 
   useEffect(() => {
     if (!enabled) {

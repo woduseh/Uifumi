@@ -31,18 +31,26 @@ export function RegexRulePane({
   const workspaceDir = doc.workspace_dir;
   const docVariables = doc.variables;
   const docToggles = doc.toggles;
-  const charName = doc.manifest.name;
+  const manifest = doc.manifest;
 
-  const simDoc = useMemo<WorkspaceDocument>(
-    () => ({
-      ...docRef.current,
+  const simDoc = useMemo<WorkspaceDocument>(() => {
+    const cur = docRef.current;
+    if (
+      cur.workspace_dir === workspaceDir &&
+      cur.manifest === manifest &&
+      cur.variables === docVariables &&
+      cur.toggles === docToggles
+    ) {
+      return cur;
+    }
+    return {
+      ...cur,
       workspace_dir: workspaceDir,
-      manifest: { ...docRef.current.manifest, name: charName },
+      manifest,
       variables: docVariables,
       toggles: docToggles,
-    }),
-    [workspaceDir, charName, docVariables, docToggles],
-  );
+    };
+  }, [workspaceDir, manifest, docVariables, docToggles]);
 
   useEffect(() => {
     if (!testInput) {

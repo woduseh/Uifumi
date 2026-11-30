@@ -6,7 +6,10 @@ use crate::{
     },
     codec_charx::has_png_card_chunk,
     danbooru::search_tags,
-    diagnose::{diagnose_document, diagnose_workspace},
+    diagnose::{
+        diagnose_document, diagnose_document_incremental, diagnose_workspace,
+        IncrementalDiagnosisCache,
+    },
     diff::diff_targets,
     doctor::{
         unpack_and_verify_fast, verify_archive_roundtrip, verify_workspace_roundtrip,
@@ -19,10 +22,11 @@ use crate::{
     },
     workspace::{
         init_workspace, load_workspace, materialize_workspace_files, pack_from_dir,
-        save_workspace_incremental, ArtifactKind, RegexItem, WorkspaceDocument,
+        reload_workspace_paths, save_workspace_incremental_with_options, ArtifactKind, RegexItem,
+        SaveConflict, WorkspaceDocument, WorkspacePatch,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -49,205 +53,354 @@ impl DispatchOutcome {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ResolvedFilePath {
+    pub kind: String,
+    pub id: String,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct PatchWorkspaceResponse {
+    pub ok: bool,
+    pub written: Vec<String>,
+    pub deleted: Vec<String>,
+    pub conflicts: Vec<SaveConflict>,
+    pub resolved_paths: Vec<ResolvedFilePath>,
+}
+
+struct WorkspaceSessionState {
+    document: WorkspaceDocument,
+    snapshot: BTreeMap<String, Vec<u8>>,
+    diag_cache: IncrementalDiagnosisCache,
+}
+
 #[derive(Default)]
 pub struct StudioSession {
-    snapshots: Mutex<HashMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
+    sessions: Mutex<HashMap<PathBuf, WorkspaceSessionState>>,
     opened_roots: Mutex<HashSet<PathBuf>>,
     workspace_locks: Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct UnpackParams {
-    #[serde(alias = "source_path")]
-    source_path: String,
-    #[serde(alias = "target_dir")]
-    target_dir: String,
+pub struct UnpackParams {
+    #[cfg_attr(not(test), serde(alias = "source_path"))]
+    pub source_path: String,
+    #[cfg_attr(not(test), serde(alias = "target_dir"))]
+    pub target_dir: String,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct InitParams {
-    #[serde(alias = "workspace_dir")]
-    workspace_dir: String,
-    kind: String,
-    name: String,
+pub struct InitParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
+    pub kind: String,
+    pub name: String,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct WorkspaceDirParams {
-    #[serde(alias = "workspace_dir")]
-    workspace_dir: String,
+pub struct WorkspaceDirParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct SaveParams {
-    #[serde(alias = "workspace_dir")]
-    workspace_dir: String,
-    document: WorkspaceDocument,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PackParams {
-    #[serde(alias = "workspace_dir")]
-    workspace_dir: String,
-    #[serde(alias = "output_path")]
-    output_path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UimoriPushParams {
-    #[serde(alias = "workspace_dir")]
-    workspace_dir: String,
+pub struct ReloadPathsParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
     #[serde(default)]
-    request: Value,
+    #[cfg_attr(not(test), serde(alias = "changed_paths"))]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "accept_disk_paths"))]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub accept_disk_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct UimoriListParams {
-    #[serde(alias = "base_url")]
-    base_url: String,
-    #[serde(default, alias = "access_token")]
-    access_token: Option<String>,
+pub struct PatchWorkspaceParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
+    #[serde(default)]
+    pub patches: Vec<WorkspacePatch>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub save: bool,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "force_paths"))]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub force_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct UimoriPullParams {
-    #[serde(alias = "target_dir")]
-    target_dir: String,
+pub struct SaveParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
     #[serde(default)]
-    request: Value,
+    #[cfg_attr(test, ts(optional))]
+    pub document: Option<WorkspaceDocument>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "force_paths"))]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub force_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct FindLinkedWorkspaceParams {
-    #[serde(default, alias = "search_roots")]
-    search_roots: Vec<String>,
-    #[serde(alias = "base_url")]
-    base_url: String,
-    #[serde(alias = "resource_kind")]
-    resource_kind: String,
-    #[serde(alias = "target_id")]
-    target_id: String,
+pub struct PackParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
+    #[cfg_attr(not(test), serde(alias = "output_path"))]
+    pub output_path: String,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct DoctorParams {
-    #[serde(alias = "target_path")]
-    target_path: String,
+pub struct UimoriPushParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "UimoriPushRequest"))]
+    pub request: Value,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct RenameVarParams {
-    #[serde(alias = "workspace_dir")]
-    workspace_dir: String,
-    #[serde(alias = "old_name")]
-    old_name: String,
-    #[serde(alias = "new_name")]
-    new_name: String,
+pub struct UimoriListParams {
+    #[cfg_attr(not(test), serde(alias = "base_url"))]
+    pub base_url: String,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "access_token"))]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub access_token: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct SimSingleRegexParams {
+pub struct UimoriPullParams {
+    #[cfg_attr(not(test), serde(alias = "target_dir"))]
+    pub target_dir: String,
     #[serde(default)]
-    rule: RegexItem,
-    #[serde(default, alias = "sample_text")]
-    sample_text: String,
-    #[serde(default = "default_user_name", alias = "user_name")]
-    user_name: String,
-    #[serde(default)]
-    document: Option<WorkspaceDocument>,
-    #[serde(default, alias = "workspace_dir")]
-    workspace_dir: Option<String>,
+    #[cfg_attr(test, ts(type = "UimoriPullRequest"))]
+    pub request: Value,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct DiffParams {
-    #[serde(alias = "left_path")]
-    left_path: String,
-    #[serde(alias = "right_path")]
-    right_path: String,
+pub struct FindLinkedWorkspaceParams {
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "search_roots"))]
+    pub search_roots: Vec<String>,
+    #[cfg_attr(not(test), serde(alias = "base_url"))]
+    pub base_url: String,
+    #[cfg_attr(not(test), serde(alias = "resource_kind"))]
+    pub resource_kind: String,
+    #[cfg_attr(not(test), serde(alias = "target_id"))]
+    pub target_id: String,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct DiagnoseParams {
-    #[serde(default)]
-    document: Option<WorkspaceDocument>,
-    #[serde(default, alias = "workspace_dir")]
-    workspace_dir: Option<String>,
+pub struct DoctorParams {
+    #[cfg_attr(not(test), serde(alias = "target_path"))]
+    pub target_path: String,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct SimulateParams {
-    #[serde(default)]
-    request: SimulateRequest,
-    #[serde(default)]
-    document: Option<WorkspaceDocument>,
-    #[serde(default, alias = "workspace_dir")]
-    workspace_dir: Option<String>,
+pub struct RenameVarParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
+    #[cfg_attr(not(test), serde(alias = "old_name"))]
+    pub old_name: String,
+    #[cfg_attr(not(test), serde(alias = "new_name"))]
+    pub new_name: String,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct ManageAssetsParams {
-    #[serde(alias = "workspace_dir")]
-    workspace_dir: String,
-    action: String,
+pub struct SimSingleRegexParams {
     #[serde(default)]
-    target: Option<String>,
-    #[serde(default, alias = "custom_block")]
-    custom_block: Option<String>,
-    #[serde(default, alias = "source_paths")]
-    source_paths: Vec<String>,
-    #[serde(default, alias = "convert_webp")]
-    convert_webp: bool,
+    pub rule: RegexItem,
     #[serde(default)]
-    lossless: bool,
+    #[cfg_attr(not(test), serde(alias = "sample_text"))]
+    pub sample_text: String,
+    #[serde(default = "default_user_name")]
+    #[cfg_attr(not(test), serde(alias = "user_name"))]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
+    pub user_name: String,
     #[serde(default)]
-    subdir: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub document: Option<WorkspaceDocument>,
     #[serde(default)]
-    items: Vec<UploadedAssetBytes>,
-    #[serde(default, alias = "rel_path")]
-    rel_path: Option<String>,
-    #[serde(default, alias = "new_name")]
-    new_name: Option<String>,
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    #[cfg_attr(test, ts(optional))]
+    pub workspace_dir: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct DanbooruParams {
+pub struct DiffParams {
+    #[cfg_attr(not(test), serde(alias = "left_path"))]
+    pub left_path: String,
+    #[cfg_attr(not(test), serde(alias = "right_path"))]
+    pub right_path: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnoseParams {
     #[serde(default)]
-    query: String,
+    #[cfg_attr(test, ts(optional))]
+    pub document: Option<WorkspaceDocument>,
     #[serde(default)]
-    category: Option<String>,
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    #[cfg_attr(test, ts(optional))]
+    pub workspace_dir: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<WorkspacePatch>>", optional))]
+    pub patches: Vec<WorkspacePatch>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SimulateParams {
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "Partial<SimulateRequest> & Pick<SimulateRequest, 'message' | 'mode'>"))]
+    pub request: SimulateRequest,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub document: Option<WorkspaceDocument>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    #[cfg_attr(test, ts(optional))]
+    pub workspace_dir: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<WorkspacePatch>>", optional))]
+    pub patches: Vec<WorkspacePatch>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ManageAssetsParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
+    pub action: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub target: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "custom_block"))]
+    #[cfg_attr(test, ts(optional))]
+    pub custom_block: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "source_paths"))]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub source_paths: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "convert_webp"))]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub convert_webp: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub lossless: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub subdir: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<UploadedAssetBytes>>", optional))]
+    pub items: Vec<UploadedAssetBytes>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "rel_path"))]
+    #[cfg_attr(test, ts(optional))]
+    pub rel_path: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "new_name"))]
+    #[cfg_attr(test, ts(optional))]
+    pub new_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct DanbooruParams {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub category: Option<String>,
     #[serde(default = "default_danbooru_limit")]
-    limit: usize,
+    #[cfg_attr(test, ts(as = "Option<usize>", optional))]
+    pub limit: usize,
 }
 
 #[derive(Deserialize)]
-struct InspectPathParams {
-    path: String,
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct InspectPathParams {
+    pub path: String,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-struct OpenInOsParams {
-    #[serde(alias = "workspace_dir")]
-    workspace_dir: String,
-    target: String,
+pub struct OpenInOsParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
+    pub target: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "cmd", content = "params", rename_all = "snake_case")]
+pub enum RpcRequest {
+    OpenArchiveUnpack(UnpackParams),
+    InitNewWorkspace(InitParams),
+    LoadWorkspace(WorkspaceDirParams),
+    ReloadWorkspacePaths(ReloadPathsParams),
+    PatchWorkspace(PatchWorkspaceParams),
+    SaveWorkspace(SaveParams),
+    PackWorkspace(PackParams),
+    PushToUimori(UimoriPushParams),
+    ListUimoriLibrary(UimoriListParams),
+    PullFromUimori(UimoriPullParams),
+    GetUimoriLink(WorkspaceDirParams),
+    FindLinkedWorkspace(FindLinkedWorkspaceParams),
+    DoctorTarget(DoctorParams),
+    RenameVariable(RenameVarParams),
+    SimulateSingleRegex(SimSingleRegexParams),
+    DiffTargets(DiffParams),
+    DiagnoseWorkspace(DiagnoseParams),
+    SimulateWorkspace(SimulateParams),
+    ManageAssets(ManageAssetsParams),
+    SearchDanbooru(DanbooruParams),
+    InspectDroppedPath(InspectPathParams),
+    OpenInOs(OpenInOsParams),
 }
 
 fn default_user_name() -> String {
@@ -258,8 +411,54 @@ fn default_danbooru_limit() -> usize {
     25
 }
 
-fn parse_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
-    serde_json::from_value(params).map_err(|e| format!("파라미터 파싱 오류: {e}"))
+fn collect_resolved_paths(doc: &WorkspaceDocument) -> Vec<ResolvedFilePath> {
+    let mut out = Vec::new();
+    for g in &doc.greetings {
+        if !g.id.is_empty() && !g.file_path.is_empty() {
+            out.push(ResolvedFilePath {
+                kind: "greeting".into(),
+                id: g.id.clone(),
+                file_path: g.file_path.clone(),
+            });
+        }
+    }
+    for l in &doc.lorebook {
+        if !l.id.is_empty() && !l.file_path.is_empty() {
+            out.push(ResolvedFilePath {
+                kind: "lorebook".into(),
+                id: l.id.clone(),
+                file_path: l.file_path.clone(),
+            });
+        }
+    }
+    for s in &doc.lua_triggers {
+        if !s.id.is_empty() && !s.file_path.is_empty() {
+            out.push(ResolvedFilePath {
+                kind: "lua".into(),
+                id: s.id.clone(),
+                file_path: s.file_path.clone(),
+            });
+        }
+    }
+    for r in &doc.regex_scripts {
+        if !r.id.is_empty() && !r.file_path.is_empty() {
+            out.push(ResolvedFilePath {
+                kind: "regex".into(),
+                id: r.id.clone(),
+                file_path: r.file_path.clone(),
+            });
+        }
+    }
+    for p in &doc.prompts {
+        if !p.id.is_empty() && !p.file_path.is_empty() {
+            out.push(ResolvedFilePath {
+                kind: "prompt".into(),
+                id: p.id.clone(),
+                file_path: p.file_path.clone(),
+            });
+        }
+    }
+    out
 }
 
 impl StudioSession {
@@ -315,18 +514,74 @@ impl StudioSession {
             .unwrap_or_else(|e| e.into_inner())
             .insert(root);
         if let Some(d) = doc {
-            self.store_snapshot(workspace_dir, d);
+            self.store_session_doc(workspace_dir, d, None);
         }
     }
 
     pub fn store_snapshot(&self, workspace_dir: &str, doc: &WorkspaceDocument) {
+        self.store_session_doc(workspace_dir, doc, None);
+    }
+
+    fn store_session_doc(
+        &self,
+        workspace_dir: &str,
+        doc: &WorkspaceDocument,
+        snapshot_override: Option<BTreeMap<String, Vec<u8>>>,
+    ) {
         let key = canonical_or_raw(Path::new(workspace_dir));
-        if let Ok(snap) = materialize_workspace_files(doc) {
-            self.snapshots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, snap);
+        let snap = match snapshot_override {
+            Some(s) => s,
+            None => match materialize_workspace_files(doc) {
+                Ok(s) => s,
+                Err(_) => return,
+            },
+        };
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_cache = sessions
+            .get(&key)
+            .map(|s| s.diag_cache.clone())
+            .unwrap_or_default();
+        sessions.insert(
+            key,
+            WorkspaceSessionState {
+                document: doc.clone(),
+                snapshot: snap,
+                diag_cache: existing_cache,
+            },
+        );
+    }
+
+    fn ensure_session_doc(&self, workspace_dir: &str) -> Result<WorkspaceDocument, String> {
+        let key = canonical_or_raw(Path::new(workspace_dir));
+        if let Some(doc) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|s| s.document.clone())
+        {
+            return Ok(doc);
         }
+        let doc = load_workspace(Path::new(workspace_dir)).map_err(|e| e.to_string())?;
+        self.register_workspace(workspace_dir, Some(&doc));
+        Ok(doc)
+    }
+
+    fn apply_patches_in_memory(
+        &self,
+        workspace_dir: &str,
+        patches: Vec<WorkspacePatch>,
+    ) -> Result<WorkspaceDocument, String> {
+        let key = canonical_or_raw(Path::new(workspace_dir));
+        let mut doc = self.ensure_session_doc(workspace_dir)?;
+        for patch in patches {
+            patch.apply(&mut doc);
+        }
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = sessions.get_mut(&key) {
+            state.document = doc.clone();
+        }
+        Ok(doc)
     }
 
     pub fn is_path_within_opened_root(&self, workspace_dir: &Path, full_path: &Path) -> bool {
@@ -376,22 +631,31 @@ impl StudioSession {
         };
         let key = canonical_or_raw(Path::new(workspace_dir));
         if let Ok(next_snap) = materialize_workspace_files(&doc) {
-            let mut guard = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = guard.get(&key) {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_cache = if let Some(prev) = guard.get(&key) {
                 for (k, v) in &next_snap {
-                    if prev.get(k) != Some(v) {
+                    if prev.snapshot.get(k) != Some(v) {
                         changed.push(k.clone());
                     }
                 }
-                for k in prev.keys() {
+                for k in prev.snapshot.keys() {
                     if !next_snap.contains_key(k) {
                         changed.push(k.clone());
                     }
                 }
+                prev.diag_cache.clone()
             } else {
                 changed.extend(next_snap.keys().cloned());
-            }
-            guard.insert(key, next_snap);
+                IncrementalDiagnosisCache::default()
+            };
+            guard.insert(
+                key,
+                WorkspaceSessionState {
+                    document: doc.clone(),
+                    snapshot: next_snap,
+                    diag_cache: prev_cache,
+                },
+            );
         }
         (Some(doc), changed)
     }
@@ -412,31 +676,36 @@ impl StudioSession {
     }
 
     pub fn dispatch_with_meta(&self, cmd: &str, params: Value) -> Result<DispatchOutcome, String> {
-        match cmd {
-            "open_archive_unpack" => {
-                let p: UnpackParams = parse_params(params)?;
-                self.with_workspace_write(&p.target_dir, || {
-                    let src = Path::new(&p.source_path);
-                    let dst = Path::new(&p.target_dir);
-                    let (summary, doc, rt) =
-                        unpack_and_verify_fast(src, dst).map_err(|e| e.to_string())?;
-                    self.register_workspace(&p.target_dir, Some(&doc));
-                    let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert(
-                            "roundtrip".into(),
-                            serde_json::to_value(rt).unwrap_or(Value::Null),
-                        );
-                    }
-                    Ok(DispatchOutcome {
-                        value: val,
-                        opened_workspace: Some(p.target_dir.clone()),
-                        self_written_paths: Vec::new(),
-                    })
+        let req: RpcRequest = serde_json::from_value(json!({
+            "cmd": cmd,
+            "params": params
+        }))
+        .map_err(|e| format!("알 수 없는 커맨드 또는 파라미터 파싱 오류({cmd}): {e}"))?;
+        self.dispatch_request(req)
+    }
+
+    pub fn dispatch_request(&self, req: RpcRequest) -> Result<DispatchOutcome, String> {
+        match req {
+            RpcRequest::OpenArchiveUnpack(p) => self.with_workspace_write(&p.target_dir, || {
+                let src = Path::new(&p.source_path);
+                let dst = Path::new(&p.target_dir);
+                let (summary, doc, rt) =
+                    unpack_and_verify_fast(src, dst).map_err(|e| e.to_string())?;
+                self.register_workspace(&p.target_dir, Some(&doc));
+                let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "roundtrip".into(),
+                        serde_json::to_value(rt).unwrap_or(Value::Null),
+                    );
+                }
+                Ok(DispatchOutcome {
+                    value: val,
+                    opened_workspace: Some(p.target_dir.clone()),
+                    self_written_paths: Vec::new(),
                 })
-            }
-            "init_new_workspace" => {
-                let p: InitParams = parse_params(params)?;
+            }),
+            RpcRequest::InitNewWorkspace(p) => {
                 let kind = match p.kind.as_str() {
                     "risum" => ArtifactKind::Risum,
                     "risup" => ArtifactKind::Risup,
@@ -453,72 +722,176 @@ impl StudioSession {
                     })
                 })
             }
-            "load_workspace" => {
-                let p: WorkspaceDirParams = parse_params(params)?;
-                self.with_workspace_read(&p.workspace_dir, || {
-                    let doc =
-                        load_workspace(Path::new(&p.workspace_dir)).map_err(|e| e.to_string())?;
-                    self.register_workspace(&p.workspace_dir, Some(&doc));
-                    Ok(DispatchOutcome {
-                        value: serde_json::to_value(doc).map_err(|e| e.to_string())?,
-                        opened_workspace: Some(p.workspace_dir.clone()),
-                        self_written_paths: Vec::new(),
-                    })
+            RpcRequest::LoadWorkspace(p) => self.with_workspace_read(&p.workspace_dir, || {
+                let doc = load_workspace(Path::new(&p.workspace_dir)).map_err(|e| e.to_string())?;
+                self.register_workspace(&p.workspace_dir, Some(&doc));
+                Ok(DispatchOutcome {
+                    value: serde_json::to_value(doc).map_err(|e| e.to_string())?,
+                    opened_workspace: Some(p.workspace_dir.clone()),
+                    self_written_paths: Vec::new(),
                 })
-            }
-            "save_workspace" => {
-                let p: SaveParams = parse_params(params)?;
-                self.with_workspace_write(&p.workspace_dir, || {
+            }),
+            RpcRequest::ReloadWorkspacePaths(p) => self.with_workspace_read(&p.workspace_dir, || {
+                let ws_path = Path::new(&p.workspace_dir);
+                let key = canonical_or_raw(ws_path);
+                let prev_doc = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .map(|s| s.document.clone());
+                let mut combined_paths = p.changed_paths;
+                for ap in &p.accept_disk_paths {
+                    if !combined_paths.contains(ap) {
+                        combined_paths.push(ap.clone());
+                    }
+                }
+                let next_doc = match prev_doc {
+                    Some(ref cur) if !combined_paths.is_empty() => {
+                        reload_workspace_paths(ws_path, cur, &combined_paths)
+                            .map_err(|e| e.to_string())?
+                    }
+                    _ => load_workspace(ws_path).map_err(|e| e.to_string())?,
+                };
+                let next_snap =
+                    materialize_workspace_files(&next_doc).map_err(|e| e.to_string())?;
+                self.opened_roots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone());
+                self.store_session_doc(&p.workspace_dir, &next_doc, Some(next_snap));
+                Ok(DispatchOutcome {
+                    value: serde_json::to_value(next_doc).map_err(|e| e.to_string())?,
+                    opened_workspace: Some(p.workspace_dir.clone()),
+                    self_written_paths: Vec::new(),
+                })
+            }),
+            RpcRequest::PatchWorkspace(p) => {
+                let run_patch = || {
                     let ws_path = Path::new(&p.workspace_dir);
+                    let doc = self.apply_patches_in_memory(&p.workspace_dir, p.patches)?;
+                    if !p.save {
+                        let resp = PatchWorkspaceResponse {
+                            ok: true,
+                            written: Vec::new(),
+                            deleted: Vec::new(),
+                            conflicts: Vec::new(),
+                            resolved_paths: Vec::new(),
+                        };
+                        return Ok(DispatchOutcome::ok(
+                            serde_json::to_value(resp).map_err(|e| e.to_string())?,
+                        ));
+                    }
                     let key = canonical_or_raw(ws_path);
                     let baseline = self
-                        .snapshots
+                        .sessions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(&key)
-                        .cloned();
-                    let report =
-                        save_workspace_incremental(ws_path, baseline.as_ref(), &p.document)
-                            .map_err(|e| e.to_string())?;
+                        .map(|s| s.snapshot.clone());
+                    let force_set: HashSet<String> = p.force_paths.into_iter().collect();
+                    let report = save_workspace_incremental_with_options(
+                        ws_path,
+                        baseline.as_ref(),
+                        &doc,
+                        &force_set,
+                    )
+                    .map_err(|e| e.to_string())?;
                     let self_written: Vec<String> = report
                         .written
                         .iter()
                         .chain(report.deleted.iter())
                         .cloned()
                         .collect();
+                    let resolved_paths = collect_resolved_paths(&report.document);
                     let next_key = canonical_or_raw(ws_path);
-                    self.snapshots
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(next_key.clone(), report.snapshot);
                     self.opened_roots
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(next_key);
+                    self.store_session_doc(
+                        &p.workspace_dir,
+                        &report.document,
+                        Some(report.snapshot),
+                    );
+                    let resp = PatchWorkspaceResponse {
+                        ok: report.conflicts.is_empty(),
+                        written: report.written,
+                        deleted: report.deleted,
+                        conflicts: report.conflicts,
+                        resolved_paths,
+                    };
                     Ok(DispatchOutcome {
-                        value: json!({
-                            "ok": true,
-                            "written": report.written,
-                            "deleted": report.deleted,
-                            "document": report.document
-                        }),
+                        value: serde_json::to_value(resp).map_err(|e| e.to_string())?,
                         opened_workspace: None,
                         self_written_paths: self_written,
                     })
-                })
+                };
+                if p.save {
+                    self.with_workspace_write(&p.workspace_dir, run_patch)
+                } else {
+                    self.with_workspace_read(&p.workspace_dir, run_patch)
+                }
             }
-            "pack_workspace" => {
-                let p: PackParams = parse_params(params)?;
-                self.with_workspace_read(&p.workspace_dir, || {
-                    let report = pack_from_dir(Path::new(&p.workspace_dir), Path::new(&p.output_path))
-                        .map_err(|e| e.to_string())?;
-                    Ok(DispatchOutcome::ok(
-                        serde_json::to_value(report).map_err(|e| e.to_string())?,
-                    ))
+            RpcRequest::SaveWorkspace(p) => self.with_workspace_write(&p.workspace_dir, || {
+                let ws_path = Path::new(&p.workspace_dir);
+                let key = canonical_or_raw(ws_path);
+                let (baseline, target_doc) = {
+                    let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = guard.get(&key);
+                    let base = state.map(|s| s.snapshot.clone());
+                    let doc = match p.document {
+                        Some(d) => d,
+                        None => state
+                            .map(|s| s.document.clone())
+                            .ok_or_else(|| "열린 워크스페이스 세션이 없습니다.".to_string())?,
+                    };
+                    (base, doc)
+                };
+                let force_set: HashSet<String> = p.force_paths.into_iter().collect();
+                let report = save_workspace_incremental_with_options(
+                    ws_path,
+                    baseline.as_ref(),
+                    &target_doc,
+                    &force_set,
+                )
+                .map_err(|e| e.to_string())?;
+                let self_written: Vec<String> = report
+                    .written
+                    .iter()
+                    .chain(report.deleted.iter())
+                    .cloned()
+                    .collect();
+                let next_key = canonical_or_raw(ws_path);
+                self.opened_roots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(next_key);
+                self.store_session_doc(
+                    &p.workspace_dir,
+                    &report.document,
+                    Some(report.snapshot),
+                );
+                Ok(DispatchOutcome {
+                    value: json!({
+                        "ok": report.conflicts.is_empty(),
+                        "written": report.written,
+                        "deleted": report.deleted,
+                        "conflicts": report.conflicts,
+                        "document": report.document
+                    }),
+                    opened_workspace: None,
+                    self_written_paths: self_written,
                 })
-            }
-            "push_to_uimori" => {
-                let p: UimoriPushParams = parse_params(params)?;
+            }),
+            RpcRequest::PackWorkspace(p) => self.with_workspace_read(&p.workspace_dir, || {
+                let report = pack_from_dir(Path::new(&p.workspace_dir), Path::new(&p.output_path))
+                    .map_err(|e| e.to_string())?;
+                Ok(DispatchOutcome::ok(
+                    serde_json::to_value(report).map_err(|e| e.to_string())?,
+                ))
+            }),
+            RpcRequest::PushToUimori(p) => {
                 let req: UimoriPushRequest =
                     serde_json::from_value(if p.request.is_null() { json!({}) } else { p.request })
                         .map_err(|e| e.to_string())?;
@@ -530,16 +903,14 @@ impl StudioSession {
                     ))
                 })
             }
-            "list_uimori_library" => {
-                let p: UimoriListParams = parse_params(params)?;
+            RpcRequest::ListUimoriLibrary(p) => {
                 let token = p.access_token.as_deref().filter(|s| !s.trim().is_empty());
                 let items = list_uimori_library(&p.base_url, token).map_err(|e| e.to_string())?;
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(items).map_err(|e| e.to_string())?,
                 ))
             }
-            "pull_from_uimori" => {
-                let p: UimoriPullParams = parse_params(params)?;
+            RpcRequest::PullFromUimori(p) => {
                 let req: UimoriPullRequest =
                     serde_json::from_value(if p.request.is_null() { json!({}) } else { p.request })
                         .map_err(|e| e.to_string())?;
@@ -555,15 +926,13 @@ impl StudioSession {
                     })
                 })
             }
-            "get_uimori_link" => {
-                let p: WorkspaceDirParams = parse_params(params)?;
+            RpcRequest::GetUimoriLink(p) => {
                 let link = get_uimori_link(Path::new(&p.workspace_dir));
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(link).map_err(|e| e.to_string())?,
                 ))
             }
-            "find_linked_workspace" => {
-                let p: FindLinkedWorkspaceParams = parse_params(params)?;
+            RpcRequest::FindLinkedWorkspace(p) => {
                 let roots: Vec<PathBuf> = p.search_roots.into_iter().map(PathBuf::from).collect();
                 let found =
                     find_linked_workspace(&roots, &p.base_url, &p.resource_kind, &p.target_id)
@@ -572,8 +941,7 @@ impl StudioSession {
                     serde_json::to_value(found).map_err(|e| e.to_string())?,
                 ))
             }
-            "doctor_target" => {
-                let p: DoctorParams = parse_params(params)?;
+            RpcRequest::DoctorTarget(p) => {
                 let path = Path::new(&p.target_path);
                 let report = if path.is_dir() {
                     self.with_workspace_read(&p.target_path, || verify_workspace_roundtrip(path))
@@ -585,30 +953,25 @@ impl StudioSession {
                     serde_json::to_value(report).map_err(|e| e.to_string())?,
                 ))
             }
-            "rename_variable" => {
-                let p: RenameVarParams = parse_params(params)?;
-                self.with_workspace_write(&p.workspace_dir, || {
-                    let report = rename_workspace_variable(
-                        Path::new(&p.workspace_dir),
-                        &p.old_name,
-                        &p.new_name,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let extra = report.updated_files.clone();
-                    let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
-                    Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
-                })
-            }
-            "simulate_single_regex" => {
-                let p: SimSingleRegexParams = parse_params(params)?;
+            RpcRequest::RenameVariable(p) => self.with_workspace_write(&p.workspace_dir, || {
+                let report = rename_workspace_variable(
+                    Path::new(&p.workspace_dir),
+                    &p.old_name,
+                    &p.new_name,
+                )
+                .map_err(|e| e.to_string())?;
+                let extra = report.updated_files.clone();
+                let val = serde_json::to_value(report).map_err(|e| e.to_string())?;
+                Ok(self.outcome_with_refresh(&p.workspace_dir, val, extra))
+            }),
+            RpcRequest::SimulateSingleRegex(p) => {
                 let doc = match p.document {
                     Some(d) => d,
                     None => {
                         let dir = p
                             .workspace_dir
                             .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
-                        self.with_workspace_read(&dir, || load_workspace(Path::new(&dir)))
-                            .map_err(|e| e.to_string())?
+                        self.with_workspace_read(&dir, || self.ensure_session_doc(&dir))?
                     }
                 };
                 let out = simulate_single_regex(
@@ -621,8 +984,7 @@ impl StudioSession {
                 )?;
                 Ok(DispatchOutcome::ok(json!({ "output": out })))
             }
-            "diff_targets" => {
-                let p: DiffParams = parse_params(params)?;
+            RpcRequest::DiffTargets(p) => {
                 let left = Path::new(&p.left_path);
                 let right = Path::new(&p.right_path);
                 let mut lock_dirs = Vec::new();
@@ -639,24 +1001,43 @@ impl StudioSession {
                     serde_json::to_value(report).map_err(|e| e.to_string())?,
                 ))
             }
-            "diagnose_workspace" => {
-                let p: DiagnoseParams = parse_params(params)?;
-                let report = match p.document {
-                    Some(doc) => diagnose_document(&doc),
-                    None => {
-                        let dir = p
-                            .workspace_dir
-                            .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
-                        self.with_workspace_read(&dir, || diagnose_workspace(Path::new(&dir)))
-                            .map_err(|e| e.to_string())?
+            RpcRequest::DiagnoseWorkspace(p) => {
+                let report = match (p.document, p.workspace_dir) {
+                    (Some(doc), Some(dir)) => {
+                        let key = canonical_or_raw(Path::new(&dir));
+                        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = guard.get_mut(&key) {
+                            diagnose_document_incremental(&doc, &mut state.diag_cache)
+                        } else {
+                            drop(guard);
+                            diagnose_document(&doc)
+                        }
+                    }
+                    (Some(doc), None) => diagnose_document(&doc),
+                    (None, Some(dir)) => self.with_workspace_read(&dir, || {
+                        let key = canonical_or_raw(Path::new(&dir));
+                        if !p.patches.is_empty() {
+                            let _ = self.apply_patches_in_memory(&dir, p.patches)?;
+                        }
+                        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = guard.get_mut(&key) {
+                            return Ok(diagnose_document_incremental(
+                                &state.document,
+                                &mut state.diag_cache,
+                            ));
+                        }
+                        drop(guard);
+                        diagnose_workspace(Path::new(&dir)).map_err(|e| e.to_string())
+                    })?,
+                    (None, None) => {
+                        return Err("필수 파라미터 누락: workspaceDir".to_string());
                     }
                 };
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(report).map_err(|e| e.to_string())?,
                 ))
             }
-            "simulate_workspace" => {
-                let p: SimulateParams = parse_params(params)?;
+            RpcRequest::SimulateWorkspace(p) => {
                 let out = match p.document {
                     Some(doc) => simulate_document(&doc, &p.request),
                     None => {
@@ -664,17 +1045,30 @@ impl StudioSession {
                             .workspace_dir
                             .ok_or_else(|| "필수 파라미터 누락: workspaceDir".to_string())?;
                         self.with_workspace_read(&dir, || {
-                            simulate_workspace(Path::new(&dir), &p.request)
-                        })
-                        .map_err(|e| e.to_string())?
+                            if !p.patches.is_empty() {
+                                let doc = self.apply_patches_in_memory(&dir, p.patches)?;
+                                return Ok(simulate_document(&doc, &p.request));
+                            }
+                            let key = canonical_or_raw(Path::new(&dir));
+                            let in_mem = self
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&key)
+                                .map(|s| s.document.clone());
+                            match in_mem {
+                                Some(doc) => Ok(simulate_document(&doc, &p.request)),
+                                None => simulate_workspace(Path::new(&dir), &p.request)
+                                    .map_err(|e| e.to_string()),
+                            }
+                        })?
                     }
                 };
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(out).map_err(|e| e.to_string())?,
                 ))
             }
-            "manage_assets" => {
-                let p: ManageAssetsParams = parse_params(params)?;
+            RpcRequest::ManageAssets(p) => {
                 let ws = Path::new(&p.workspace_dir);
                 match p.action.as_str() {
                     "list" => self.with_workspace_read(&p.workspace_dir, || {
@@ -774,23 +1168,19 @@ impl StudioSession {
                     other => Err(format!("지원하지 않는 에셋 작업입니다: {other}")),
                 }
             }
-            "search_danbooru" => {
-                let p: DanbooruParams = parse_params(params)?;
+            RpcRequest::SearchDanbooru(p) => {
                 let hits = search_tags(&p.query, p.category.as_deref(), p.limit);
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(hits).map_err(|e| e.to_string())?,
                 ))
             }
-            "inspect_dropped_path" => {
-                let p: InspectPathParams = parse_params(params)?;
+            RpcRequest::InspectDroppedPath(p) => {
                 Ok(DispatchOutcome::ok(inspect_dropped_path(&p.path)))
             }
-            "open_in_os" => {
-                let p: OpenInOsParams = parse_params(params)?;
+            RpcRequest::OpenInOs(p) => {
                 open_in_os(&p.workspace_dir, &p.target)?;
                 Ok(DispatchOutcome::ok(json!({ "ok": true })))
             }
-            _ => Err(format!("알 수 없는 커맨드입니다: {cmd}")),
         }
     }
 }
@@ -946,7 +1336,7 @@ fn open_in_os(dir: &str, target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::init_workspace;
+    use crate::workspace::{init_workspace, LorebookItem, RootTextField};
     use std::{
         sync::{
             mpsc::{self, RecvTimeoutError},
@@ -998,6 +1388,145 @@ mod tests {
                 .unwrap_or(""),
             "Hello Jaeyeon from unsaved memory"
         );
+    }
+
+    #[test]
+    fn delta_patch_3way_cas_protects_external_edits_and_supports_reload_and_force() {
+        let stage = tempfile::tempdir().unwrap();
+        let ws = stage.path().join("cas_ws");
+        let ws_str = ws.to_string_lossy().to_string();
+        let session = StudioSession::new();
+
+        session
+            .dispatch_with_meta(
+                "init_new_workspace",
+                json!({ "workspaceDir": ws_str, "kind": "charx", "name": "CasBot" }),
+            )
+            .unwrap();
+
+        let add_lore = session
+            .dispatch_with_meta(
+                "patch_workspace",
+                json!({
+                    "workspaceDir": ws_str,
+                    "save": true,
+                    "patches": [{
+                        "op": "upsert_lorebook_item",
+                        "index": 0,
+                        "item": LorebookItem {
+                            id: "lore_1".into(),
+                            comment: "Castle".into(),
+                            keys: "castle".into(),
+                            insert_order: 100,
+                            mode: "normal".into(),
+                            position: "before_char".into(),
+                            probability: 100,
+                            content: "Original castle".into(),
+                            ..Default::default()
+                        }
+                    }]
+                }),
+            )
+            .unwrap();
+        assert_eq!(add_lore.value["ok"], json!(true));
+        assert!(add_lore.value["conflicts"].as_array().unwrap().is_empty());
+
+        // External agent edits first-message.md directly on disk
+        let fm_path = ws.join("first-message.md");
+        fs::write(&fm_path, "Agent wrote this first message").unwrap();
+
+        // GUI tries to save conflicting first-message.md AND non-conflicting description.md
+        let cas_res = session
+            .dispatch_with_meta(
+                "patch_workspace",
+                json!({
+                    "workspaceDir": ws_str,
+                    "save": true,
+                    "patches": [
+                        { "op": "set_root_field", "field": "first_message", "value": "GUI local edit" },
+                        { "op": "set_root_field", "field": "description", "value": "GUI safe description" }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(cas_res.value["ok"], json!(false));
+        assert_eq!(
+            cas_res.value["written"],
+            json!(["description.md"]),
+            "non-conflicting file still saves cleanly"
+        );
+        let conflicts = cas_res.value["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0]["path"], json!("first-message.md"));
+        assert_eq!(conflicts[0]["ours"], json!("GUI local edit"));
+        assert_eq!(conflicts[0]["disk"], json!("Agent wrote this first message"));
+        assert_eq!(
+            fs::read_to_string(&fm_path).unwrap(),
+            "Agent wrote this first message",
+            "3-Way CAS must never clobber external edit on disk"
+        );
+
+        // Resolving via forcePaths writes GUI edit
+        let forced = session
+            .dispatch_with_meta(
+                "patch_workspace",
+                json!({
+                    "workspaceDir": ws_str,
+                    "save": true,
+                    "patches": [],
+                    "forcePaths": ["first-message.md"]
+                }),
+            )
+            .unwrap();
+        assert_eq!(forced.value["ok"], json!(true));
+        assert_eq!(fs::read_to_string(&fm_path).unwrap(), "GUI local edit");
+
+        // Single-path external edit + targeted reload_workspace_paths
+        let lore_path = ws.join("lorebook").join("Castle.md");
+        let existing_lore = fs::read_to_string(&lore_path).unwrap();
+        fs::write(
+            &lore_path,
+            existing_lore.replace("Original castle", "Agent revised castle {{getvar::hp}}"),
+        )
+        .unwrap();
+
+        let reloaded = session
+            .dispatch_with_meta(
+                "reload_workspace_paths",
+                json!({
+                    "workspaceDir": ws_str,
+                    "changedPaths": ["lorebook/Castle.md"]
+                }),
+            )
+            .unwrap();
+        let reloaded_doc: WorkspaceDocument = serde_json::from_value(reloaded.value).unwrap();
+        assert!(reloaded_doc.lorebook[0]
+            .content
+            .contains("Agent revised castle"));
+
+        // Incremental diagnosis matches full diagnosis exactly
+        let inc_diag = session
+            .dispatch_with_meta("diagnose_workspace", json!({ "workspaceDir": ws_str }))
+            .unwrap();
+        let full_diag = serde_json::to_value(diagnose_document(&reloaded_doc)).unwrap();
+        assert_eq!(inc_diag.value, full_diag);
+
+        // In-memory simulation with delta patch without shipping full document
+        let sim = session
+            .dispatch_with_meta(
+                "simulate_workspace",
+                json!({
+                    "workspaceDir": ws_str,
+                    "patches": [{
+                        "op": "set_root_field",
+                        "field": RootTextField::FirstMessage,
+                        "value": "Hello {{user}} delta!"
+                    }],
+                    "request": { "message": "", "mode": "editdisplay", "user_name": "Nia" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(sim.value["after_regex"], json!("Hello Nia delta!"));
     }
 
     #[test]
@@ -1165,11 +1694,11 @@ mod tests {
 
         let disk_snap = materialize_workspace_files(&disk_doc).unwrap();
         let cached_snap = session
-            .snapshots
+            .sessions
             .lock()
             .unwrap()
             .get(&canonical_or_raw(&ws))
-            .cloned()
+            .map(|s| s.snapshot.clone())
             .expect("workspace snapshot should exist");
         assert_eq!(cached_snap, disk_snap);
     }

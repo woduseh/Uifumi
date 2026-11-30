@@ -1,4 +1,4 @@
-import { X } from 'lucide-react';
+import { AlertTriangle, X } from 'lucide-react';
 import {
   Suspense,
   lazy,
@@ -6,10 +6,12 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 import { CommandPalette, type PaletteEntry } from './components/CommandPalette';
+import { ConflictModal } from './components/ConflictModal';
 import { EmptyWelcome } from './components/EmptyWelcome';
 import { PackModal } from './components/PackModal';
 import { SectionRail } from './components/SectionRail';
@@ -98,6 +100,7 @@ export function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
   const [convertWebpOnImport, setConvertWebpOnImport] = useState(true);
   const [webpLossless, setWebpLossless] = useState(false);
   const [packModalOpen, setPackModalOpen] = useState(false);
@@ -207,6 +210,7 @@ export function App() {
     docRef,
     diagnosis,
     saveState,
+    conflicts,
     busy,
     recent,
     packPath,
@@ -215,6 +219,8 @@ export function App() {
     openWorkspaceDir,
     closeWorkspace,
     syncBackendDocument,
+    resolveKeepOurs,
+    resolveAcceptDisk,
     removeRecent,
     mutateDoc,
     flushSave,
@@ -222,6 +228,12 @@ export function App() {
     handleCreate,
     runPack,
   } = session;
+
+  useEffect(() => {
+    if (conflicts.length === 0) {
+      setConflictModalOpen(false);
+    }
+  }, [conflicts.length]);
 
   const pushUimoriRef = useRef(uimori.runPushToUimori);
   pushUimoriRef.current = uimori.runPushToUimori;
@@ -453,12 +465,102 @@ export function App() {
   const diagnosticsButtonActive =
     diagnosticsOpen || (previewMode === 'dock' && inspectorTab === 'diagnostics');
 
+  const previewModeRef = useRef(previewMode);
+  const inspectorTabRef = useRef(inspectorTab);
+  const diagnosticsOpenRef = useRef(diagnosticsOpen);
+  const uimoriConfigRef = useRef(uimori.uimoriConfig);
+  const setUimoriModalOpenRef = useRef(uimori.setUimoriModalOpen);
+  previewModeRef.current = previewMode;
+  inspectorTabRef.current = inspectorTab;
+  diagnosticsOpenRef.current = diagnosticsOpen;
+  uimoriConfigRef.current = uimori.uimoriConfig;
+  setUimoriModalOpenRef.current = uimori.setUimoriModalOpen;
+
+  const handleGoHome = useCallback(() => {
+    void closeWorkspace();
+  }, [closeWorkspace]);
+
+  const handleRenameWork = useCallback(
+    (name: string) => {
+      mutateDoc((p) => ({ ...p, manifest: { ...p.manifest, name } }));
+    },
+    [mutateDoc],
+  );
+
+  const handleTogglePreview = useCallback(() => {
+    startTransition(() => {
+      setOnboardingOpen(false);
+      setDiagnosticsOpen(false);
+      if (previewModeRef.current === 'fullscreen') {
+        setPreviewMode('closed');
+      } else if (previewModeRef.current === 'dock' && inspectorTabRef.current === 'preview') {
+        setPreviewMode('closed');
+      } else {
+        setInspectorTab('preview');
+        setPreviewMode('dock');
+      }
+    });
+  }, []);
+
+  const handleToggleDiagnostics = useCallback(() => {
+    startTransition(() => {
+      setOnboardingOpen(false);
+      if (diagnosticsOpenRef.current) {
+        setDiagnosticsOpen(false);
+      } else if (previewModeRef.current === 'dock' && inspectorTabRef.current === 'diagnostics') {
+        setPreviewMode('closed');
+      } else {
+        setInspectorTab('diagnostics');
+        setPreviewMode('dock');
+      }
+    });
+  }, []);
+
+  const handleToggleOnboarding = useCallback(() => {
+    startTransition(() => {
+      setDiagnosticsOpen(false);
+      setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
+      setOnboardingOpen((v) => !v);
+    });
+  }, []);
+
+  const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleOpenDiff = useCallback(() => setDiffModalOpen(true), []);
+  const handleOpenPack = useCallback(() => setPackModalOpen(true), []);
+  const handleToggleTheme = useCallback(
+    () => setTheme((t) => (t === 'light' ? 'dark' : 'light')),
+    [],
+  );
+  const handleOpenUimoriSettings = useCallback(() => {
+    setUimoriModalOpenRef.current(true);
+  }, []);
+  const handlePushUimoriHeader = useCallback(() => {
+    void pushUimoriRef.current(docRef.current, flushSave, uimoriConfigRef.current);
+  }, [docRef, flushSave]);
+  const handleOpenExternal = useCallback(
+    (target: 'explorer' | 'terminal' | 'antigravity') => {
+      const cur = docRef.current;
+      if (cur) void openInOs(cur.workspace_dir, target);
+    },
+    [docRef],
+  );
+  const handleSelectSection = useCallback((next: StudioSection) => {
+    startTransition(() => setSection(next));
+  }, []);
+
+  const lorebookEntryCount = useMemo(
+    () => (doc ? doc.lorebook.filter((l) => l.mode !== 'folder').length : 0),
+    [doc],
+  );
+
   return (
     <div
       className={`uifumi-shell${dragging ? ' dragging' : ''}${tauriFrameless ? ' tauri-frameless' : ''}`}
     >
       <StudioHeader
-        doc={doc}
+        hasDoc={Boolean(doc)}
+        docName={doc?.manifest.name ?? ''}
+        docKind={doc?.kind ?? null}
         saveState={saveState}
         theme={theme}
         previewOpen={previewButtonActive}
@@ -467,56 +569,48 @@ export function App() {
         pushingUimori={uimori.pushingUimori}
         uimoriLink={uimori.uimoriLink}
         liveLinkEnabled={uimori.liveLinkEnabled}
-        diagnosis={diagnosis}
-        onGoHome={() => void closeWorkspace()}
-        onRename={(name) => mutateDoc((p) => ({ ...p, manifest: { ...p.manifest, name } }))}
-        onTogglePreview={() => {
-          startTransition(() => {
-            setOnboardingOpen(false);
-            setDiagnosticsOpen(false);
-            if (previewMode === 'fullscreen') {
-              setPreviewMode('closed');
-            } else if (previewMode === 'dock' && inspectorTab === 'preview') {
-              setPreviewMode('closed');
-            } else {
-              setInspectorTab('preview');
-              setPreviewMode('dock');
-            }
-          });
-        }}
-        onToggleDiagnostics={() => {
-          startTransition(() => {
-            setOnboardingOpen(false);
-            if (diagnosticsOpen) {
-              setDiagnosticsOpen(false);
-            } else if (previewMode === 'dock' && inspectorTab === 'diagnostics') {
-              setPreviewMode('closed');
-            } else {
-              setInspectorTab('diagnostics');
-              setPreviewMode('dock');
-            }
-          });
-        }}
-        onToggleOnboarding={() => {
-          startTransition(() => {
-            setDiagnosticsOpen(false);
-            setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
-            setOnboardingOpen((v) => !v);
-          });
-        }}
-        onOpenPalette={() => setPaletteOpen(true)}
-        onOpenDiff={() => setDiffModalOpen(true)}
-        onPushUimori={() =>
-          void uimori.runPushToUimori(docRef.current, flushSave, uimori.uimoriConfig)
-        }
+        errorCount={diagnosis?.error_count ?? 0}
+        warningCount={diagnosis?.warning_count ?? 0}
+        onGoHome={handleGoHome}
+        onRename={handleRenameWork}
+        onTogglePreview={handleTogglePreview}
+        onToggleDiagnostics={handleToggleDiagnostics}
+        onToggleOnboarding={handleToggleOnboarding}
+        onOpenPalette={handleOpenPalette}
+        onOpenDiff={handleOpenDiff}
+        onPushUimori={handlePushUimoriHeader}
         onToggleLiveLink={uimori.toggleLiveLink}
-        onOpenUimoriSettings={() => uimori.setUimoriModalOpen(true)}
-        onPack={() => setPackModalOpen(true)}
-        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-        onOpenExternal={(target) => {
-          if (doc) void openInOs(doc.workspace_dir, target);
-        }}
+        onOpenUimoriSettings={handleOpenUimoriSettings}
+        onPack={handleOpenPack}
+        onToggleTheme={handleToggleTheme}
+        onOpenExternal={handleOpenExternal}
       />
+
+      {conflicts.length > 0 && (
+        <div className="notice-bar conflict-banner" role="alert">
+          <span className="conflict-banner-msg">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>
+              외부 편집 충돌 {conflicts.length}건 감지 — 디스크 보호를 위해 자동 덮어쓰기를
+              중단했습니다 (
+              {conflicts
+                .slice(0, 2)
+                .map((c) => c.path)
+                .join(', ')}
+              {conflicts.length > 2 ? ` 외 ${conflicts.length - 2}건` : ''})
+            </span>
+          </span>
+          <div className="header-cluster">
+            <button
+              type="button"
+              className="btn-primary btn-compact"
+              onClick={() => setConflictModalOpen(true)}
+            >
+              충돌 해결하기
+            </button>
+          </div>
+        </div>
+      )}
 
       {errorAlert && (
         <div className="notice-bar error" role="alert">
@@ -605,9 +699,15 @@ export function App() {
         ) : (
           <div className="studio-body">
             <SectionRail
-              doc={doc}
+              kind={doc.kind}
+              greetingsCount={doc.greetings.length}
+              lorebookCount={lorebookEntryCount}
+              scriptsCount={doc.lua_triggers.length + doc.regex_scripts.length}
+              regexCount={doc.regex_scripts.length}
+              assetsCount={doc.assets.length}
+              promptsCount={doc.prompts.length}
               active={section}
-              onSelect={(next) => startTransition(() => setSection(next))}
+              onSelect={handleSelectSection}
             />
 
             <main className="studio-canvas">
@@ -787,6 +887,16 @@ export function App() {
           onChangePackPath={setPackPath}
           onSubmit={handlePackSubmit}
           onClose={() => setPackModalOpen(false)}
+        />
+      )}
+
+      {conflictModalOpen && conflicts.length > 0 && (
+        <ConflictModal
+          conflicts={conflicts}
+          busy={busy}
+          onKeepOurs={resolveKeepOurs}
+          onAcceptDisk={resolveAcceptDisk}
+          onClose={() => setConflictModalOpen(false)}
         />
       )}
 
