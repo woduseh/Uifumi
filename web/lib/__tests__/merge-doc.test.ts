@@ -101,4 +101,20 @@ describe('mergeExternalWorkspace', () => {
     expect(noBase.merged).toBe(disk);
     expect(noBase.updatedLabels).toEqual(['전체']);
   });
+
+  it('merges externally added illustration_profiles without dropping unsaved GUI edits', () => {
+    const base = makeDoc();
+    const current = makeDoc({ first_message: 'gui unsaved greeting' });
+    const disk = makeDoc({
+      illustration_profiles: [{ id: 'p1', name: 'Bot', baseAppearance: '1girl' }],
+    });
+
+    const res = mergeExternalWorkspace(base, current, disk);
+    expect(res.conflicts).toEqual([]);
+    expect(res.merged.first_message).toBe('gui unsaved greeting');
+    expect(res.merged.illustration_profiles).toEqual([
+      { id: 'p1', name: 'Bot', baseAppearance: '1girl' },
+    ]);
+    expect(res.updatedLabels).toContain('삽화 프로필');
+  });
 });

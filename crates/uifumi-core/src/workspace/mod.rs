@@ -511,4 +511,272 @@ mod tests {
             "expected lorebook/Broken.md in error, got: {err}"
         );
     }
+
+    #[test]
+    fn charx_uimori_illustration_profiles_roundtrip_preserves_sibling_extensions_and_cleans_removal() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path().join("bot_with_sibling");
+        let profiles = json!([
+            {
+                "id": "prof_aria",
+                "name": "Aria",
+                "aliases": ["아리아"],
+                "baseAppearance": "1girl, silver hair, violet eyes",
+                "defaultOutfitKey": "academy",
+                "outfits": {
+                    "academy": {
+                        "label": "아카데미 교복",
+                        "hair": "silver long hair, side braid",
+                        "top": "navy blazer, white shirt, purple ribbon",
+                        "bottom": "pleated plaid skirt",
+                        "legwear": "black thighhighs",
+                        "shoes": "brown loafers"
+                    }
+                }
+            }
+        ]);
+
+        let charx_bytes = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "AriaBot",
+                    "description": "Silver-haired mage",
+                    "first_mes": "안녕하세요.",
+                    "character_book": { "entries": [] },
+                    "extensions": {
+                        "risuai": { "defaultVariables": "affection=0\n" },
+                        "uimori": {
+                            "illustrationProfiles": profiles,
+                            "translationGuide": "아리아는 정중한 존댓말을 유지한다."
+                        }
+                    }
+                }
+            }),
+            module_json: None,
+            risum_assets: vec![],
+            assets: vec![],
+            x_meta: std::collections::BTreeMap::new(),
+            extra_entries: vec![],
+        })
+        .unwrap();
+
+        unpack_bytes_to_dir("charx", "aria", &charx_bytes, &dir).unwrap();
+
+        let profiles_path = dir.join("illustration-profiles.json");
+        assert!(profiles_path.is_file(), "illustration-profiles.json must be created");
+        let disk_raw = fs::read_to_string(&profiles_path).unwrap();
+        assert!(disk_raw.ends_with('\n'), "pretty JSON must end with trailing newline");
+        let disk_parsed: Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_parsed, profiles);
+
+        let raw = read_raw_sidecar(&dir);
+        assert!(raw.present_keys.contains("card.uimori.illustrationProfiles"));
+        let residual_uimori = raw
+            .card
+            .as_ref()
+            .and_then(|c| c.pointer("/data/extensions/uimori"))
+            .and_then(|v| v.as_object())
+            .expect("uimori object must remain when sibling keys exist");
+        assert!(
+            !residual_uimori.contains_key("illustrationProfiles"),
+            "promoted illustrationProfiles must be stripped from residual"
+        );
+        assert_eq!(
+            residual_uimori.get("translationGuide"),
+            Some(&json!("아리아는 정중한 존댓말을 유지한다."))
+        );
+
+        let (_, _, repacked_bytes) = pack_to_bytes(&dir).unwrap();
+        let reparsed = crate::codec_charx::parse_charx_bytes(&repacked_bytes).unwrap();
+        assert_eq!(
+            reparsed.card.pointer("/data/extensions/uimori/illustrationProfiles"),
+            Some(&profiles)
+        );
+        assert_eq!(
+            reparsed.card.pointer("/data/extensions/uimori/translationGuide"),
+            Some(&json!("아리아는 정중한 존댓말을 유지한다."))
+        );
+
+        let doctor_rep =
+            crate::doctor::verify_archive_bytes_roundtrip("charx", "aria.charx", &charx_bytes)
+                .unwrap();
+        assert!(doctor_rep.ok, "doctor drifts: {:?}", doctor_rep.drifts);
+
+        fs::remove_file(&profiles_path).unwrap();
+        let (_, _, repacked_after_delete) = pack_to_bytes(&dir).unwrap();
+        let reparsed_del = crate::codec_charx::parse_charx_bytes(&repacked_after_delete).unwrap();
+        assert!(
+            reparsed_del
+                .card
+                .pointer("/data/extensions/uimori/illustrationProfiles")
+                .is_none()
+        );
+        assert_eq!(
+            reparsed_del.card.pointer("/data/extensions/uimori/translationGuide"),
+            Some(&json!("아리아는 정중한 존댓말을 유지한다."))
+        );
+
+        let solo_dir = stage.path().join("bot_solo_uimori");
+        let solo_bytes = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "SoloBot",
+                    "description": "",
+                    "first_mes": "Hi",
+                    "extensions": {
+                        "uimori": {
+                            "illustrationProfiles": profiles
+                        }
+                    }
+                }
+            }),
+            module_json: None,
+            risum_assets: vec![],
+            assets: vec![],
+            x_meta: std::collections::BTreeMap::new(),
+            extra_entries: vec![],
+        })
+        .unwrap();
+        unpack_bytes_to_dir("charx", "solo", &solo_bytes, &solo_dir).unwrap();
+        let solo_raw = read_raw_sidecar(&solo_dir);
+        assert!(
+            solo_raw
+                .card
+                .as_ref()
+                .and_then(|c| c.pointer("/data/extensions/uimori"))
+                .is_none(),
+            "empty uimori object must be removed from residual"
+        );
+        fs::remove_file(solo_dir.join("illustration-profiles.json")).unwrap();
+        let (_, _, solo_repacked) = pack_to_bytes(&solo_dir).unwrap();
+        let solo_parsed = crate::codec_charx::parse_charx_bytes(&solo_repacked).unwrap();
+        assert!(
+            solo_parsed.card.pointer("/data/extensions/uimori").is_none(),
+            "empty uimori object must stay absent after deleting illustration-profiles.json"
+        );
+    }
+
+    #[test]
+    fn dropping_illustration_profiles_into_fresh_charx_workspace_embeds_on_pack_and_validates_array() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path().join("fresh_bot");
+        let out_charx = stage.path().join("fresh_bot.charx");
+
+        let init_doc = init_workspace(&dir, ArtifactKind::Charx, "FreshBot").unwrap();
+        assert!(init_doc.illustration_profiles.is_none());
+        assert!(!dir.join("illustration-profiles.json").exists());
+
+        let exported_profiles = json!([
+            {
+                "id": "p_1",
+                "name": "FreshBot",
+                "baseAppearance": "1girl, short black hair",
+                "outfits": {
+                    "casual": {
+                        "hair": "short bob",
+                        "top": "hoodie",
+                        "bottom": "denim shorts",
+                        "legwear": "ankle socks",
+                        "shoes": "sneakers"
+                    }
+                }
+            }
+        ]);
+        fs::write(
+            dir.join("illustration-profiles.json"),
+            serde_json::to_string_pretty(&exported_profiles).unwrap() + "\n",
+        )
+        .unwrap();
+
+        let (_, _, mem_bytes) = pack_to_bytes(&dir).unwrap();
+        let mem_parsed = crate::codec_charx::parse_charx_bytes(&mem_bytes).unwrap();
+        assert_eq!(
+            mem_parsed.card.pointer("/data/extensions/uimori/illustrationProfiles"),
+            Some(&exported_profiles)
+        );
+
+        pack_from_dir(&dir, &out_charx).unwrap();
+        let file_parsed =
+            crate::codec_charx::parse_charx_bytes(&fs::read(&out_charx).unwrap()).unwrap();
+        assert_eq!(
+            file_parsed.card.pointer("/data/extensions/uimori/illustrationProfiles"),
+            Some(&exported_profiles)
+        );
+
+        let ws_rt = crate::doctor::verify_workspace_roundtrip(&dir).unwrap();
+        assert!(ws_rt.ok, "workspace roundtrip drifts: {:?}", ws_rt.drifts);
+
+        fs::write(dir.join("illustration-profiles.json"), r#"{"not":"an_array"}"#).unwrap();
+        let non_arr_err = load_workspace(&dir).unwrap_err().to_string();
+        assert!(
+            non_arr_err.contains("illustration-profiles.json"),
+            "expected file context in error, got: {non_arr_err}"
+        );
+
+        fs::write(dir.join("illustration-profiles.json"), "[broken json").unwrap();
+        let syntax_err = load_workspace(&dir).unwrap_err().to_string();
+        assert!(
+            syntax_err.contains("illustration-profiles.json"),
+            "expected file context in syntax error, got: {syntax_err}"
+        );
+    }
+
+    #[test]
+    fn external_illustration_profiles_created_after_baseline_is_preserved_across_incremental_save() {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, ArtifactKind::Charx, "IncrementalBot").unwrap();
+
+        let loaded = load_workspace(dir).unwrap();
+        assert!(loaded.illustration_profiles.is_none());
+        let baseline = materialize_workspace_files(&loaded).unwrap();
+        assert!(!baseline.contains_key("illustration-profiles.json"));
+
+        let external_profiles = json!([
+            {
+                "id": "uibeni_exported",
+                "name": "IncrementalBot",
+                "baseAppearance": "1girl, twin drills"
+            }
+        ]);
+        let profiles_path = dir.join("illustration-profiles.json");
+        let external_raw = serde_json::to_string_pretty(&external_profiles).unwrap() + "\n";
+        fs::write(&profiles_path, &external_raw).unwrap();
+
+        let mut gui_doc = loaded.clone();
+        assert!(gui_doc.illustration_profiles.is_none());
+        gui_doc.first_message = "GUI updated greeting".into();
+
+        let report = save_workspace_incremental(dir, Some(&baseline), &gui_doc).unwrap();
+        assert_eq!(report.written, vec!["first-message.md".to_string()]);
+        assert!(report.deleted.is_empty());
+        assert!(report.conflicts.is_empty());
+        assert!(
+            profiles_path.is_file(),
+            "externally created illustration-profiles.json must not be deleted"
+        );
+        assert_eq!(fs::read_to_string(&profiles_path).unwrap(), external_raw);
+
+        let reloaded_partial = reload_workspace_paths(
+            dir,
+            &report.document,
+            &["illustration-profiles.json".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded_partial.illustration_profiles,
+            Some(external_profiles.as_array().unwrap().clone())
+        );
+
+        let reloaded_full = load_workspace(dir).unwrap();
+        assert_eq!(reloaded_full.first_message, "GUI updated greeting");
+        assert_eq!(
+            reloaded_full.illustration_profiles,
+            Some(external_profiles.as_array().unwrap().clone())
+        );
+    }
 }

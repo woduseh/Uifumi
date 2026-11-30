@@ -848,6 +848,9 @@ pub struct WorkspaceDocument {
     pub trigger_scripts: Vec<Value>,
     pub prompts: Vec<PromptBlockItem>,
     pub assets: Vec<AssetEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "unknown[]"))]
+    pub illustration_profiles: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -986,6 +989,11 @@ pub enum WorkspacePatch {
         index: usize,
         item: PromptBlockItem,
     },
+    SetIllustrationProfiles {
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable, type = "unknown[]"))]
+        illustration_profiles: Option<Vec<Value>>,
+    },
 }
 
 impl WorkspacePatch {
@@ -1045,6 +1053,9 @@ impl WorkspacePatch {
                     doc.prompts.push(item);
                 }
             }
+            WorkspacePatch::SetIllustrationProfiles {
+                illustration_profiles,
+            } => doc.illustration_profiles = illustration_profiles,
         }
     }
 }

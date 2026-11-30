@@ -125,6 +125,7 @@ pub fn init_workspace(
         trigger_scripts: Vec::new(),
         prompts,
         assets: Vec::new(),
+        illustration_profiles: None,
     };
 
     let raw = RawSidecar {
@@ -412,6 +413,12 @@ fn unpack_charx_metadata(
         trigger_scripts: skeleton_triggers,
         prompts: Vec::new(),
         assets: Vec::new(),
+        illustration_profiles: data
+            .get("extensions")
+            .and_then(|v| v.get("uimori"))
+            .and_then(|v| v.get("illustrationProfiles"))
+            .and_then(|v| v.as_array())
+            .cloned(),
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;
@@ -647,6 +654,7 @@ fn unpack_risum_metadata(
         trigger_scripts: skeleton_triggers,
         prompts: Vec::new(),
         assets: Vec::new(),
+        illustration_profiles: None,
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;
@@ -822,6 +830,7 @@ pub(crate) fn unpack_risup_archive(
         trigger_scripts: Vec::new(),
         prompts: parse_prompt_blocks(&prompts_raw),
         assets: Vec::new(),
+        illustration_profiles: None,
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;

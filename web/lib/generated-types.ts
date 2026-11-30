@@ -529,6 +529,7 @@ export interface WorkspaceDocument {
   trigger_scripts: unknown[];
   prompts: Array<PromptBlockItem>;
   assets: Array<AssetEntry>;
+  illustration_profiles?: unknown[];
 }
 
 export interface WorkspaceManifest {
@@ -564,7 +565,8 @@ export type WorkspacePatch =
   | { op: 'upsert_regex_script'; index: number; item: RegexItem }
   | { op: 'set_trigger_scripts'; trigger_scripts: unknown[] }
   | { op: 'set_prompts'; prompts: Array<PromptBlockItem> }
-  | { op: 'upsert_prompt_block'; index: number; item: PromptBlockItem };
+  | { op: 'upsert_prompt_block'; index: number; item: PromptBlockItem }
+  | { op: 'set_illustration_profiles'; illustration_profiles?: unknown[] };
 
 export interface WorkspaceSummary {
   workspace_dir: string;

@@ -40,6 +40,12 @@ export function computeWorkspacePatches(
       { op: 'set_trigger_scripts', trigger_scripts: next.trigger_scripts },
       { op: 'set_prompts', prompts: next.prompts },
     );
+    if (next.illustration_profiles !== undefined) {
+      full.push({
+        op: 'set_illustration_profiles',
+        illustration_profiles: next.illustration_profiles,
+      });
+    }
     return full;
   }
 
@@ -102,6 +108,13 @@ export function computeWorkspacePatches(
     } else {
       patches.push({ op: 'set_prompts', prompts: next.prompts });
     }
+  }
+
+  if (prev.illustration_profiles !== next.illustration_profiles) {
+    patches.push({
+      op: 'set_illustration_profiles',
+      illustration_profiles: next.illustration_profiles,
+    });
   }
 
   return patches;

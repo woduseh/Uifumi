@@ -17,6 +17,7 @@ const FOLDER_TREE = `my-bot/
 ├── creator-notes.md         # 제작자 코멘트
 ├── variables.txt            # 기본 변수 (key=value)
 ├── toggles.txt              # 커스텀 토글 정의
+├── illustration-profiles.json # Uimori 캐릭터 외형·5파트 복장 프로필 (.charx, 존재 시)
 ├── greetings/               # 대체 인사말 (.md) + _order.yaml
 ├── lorebook/                # 폴더 = OS 하위 디렉터리, 항목 = YAML 프론트매터 .md + _order.yaml
 ├── scripts/

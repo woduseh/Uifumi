@@ -85,4 +85,18 @@ describe('doc-diff', () => {
     expect(patched.lorebook[1].file_path).toBe('lorebook/B.md');
     expect(patched.lorebook[0]).toBe(prev.lorebook[0]);
   });
+
+  it('emits set_illustration_profiles patch when illustration_profiles changes', () => {
+    const prev = makeDoc();
+    const profiles = [{ id: 'p1', name: 'Bot' }];
+    const added: WorkspaceDocument = { ...prev, illustration_profiles: profiles };
+    expect(computeWorkspacePatches(prev, added)).toEqual([
+      { op: 'set_illustration_profiles', illustration_profiles: profiles },
+    ]);
+
+    const cleared: WorkspaceDocument = { ...added, illustration_profiles: undefined };
+    expect(computeWorkspacePatches(added, cleared)).toEqual([
+      { op: 'set_illustration_profiles', illustration_profiles: undefined },
+    ]);
+  });
 });

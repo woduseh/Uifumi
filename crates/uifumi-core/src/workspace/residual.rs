@@ -42,6 +42,27 @@ pub(crate) fn strip_promoted_charx(
                 }
             }
         }
+        if let Some(exts) = data.get_mut("extensions").and_then(|v| v.as_object_mut()) {
+            let remove_uimori = if let Some(uimori) =
+                exts.get_mut("uimori").and_then(|v| v.as_object_mut())
+            {
+                if uimori
+                    .get("illustrationProfiles")
+                    .is_some_and(Value::is_array)
+                {
+                    uimori.remove("illustrationProfiles");
+                    present_keys.insert("card.uimori.illustrationProfiles".into());
+                    uimori.is_empty()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if remove_uimori {
+                exts.remove("uimori");
+            }
+        }
     }
 
     if let Some(mod_val) = module_json.as_mut() {

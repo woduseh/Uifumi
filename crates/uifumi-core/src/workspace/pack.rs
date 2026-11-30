@@ -218,6 +218,29 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
             risuai.remove("triggerscript");
             risuai.remove("virtualscript");
         }
+
+        if let Some(ref profiles) = doc.illustration_profiles {
+            let exts = ensure_object_mut(data, "extensions");
+            let uimori = ensure_object_mut(exts, "uimori");
+            uimori.insert(
+                "illustrationProfiles".into(),
+                Value::Array(profiles.clone()),
+            );
+        } else if raw.present_keys.contains("card.uimori.illustrationProfiles") {
+            if let Some(exts) = data.get_mut("extensions").and_then(|v| v.as_object_mut()) {
+                let remove_uimori = if let Some(uimori) =
+                    exts.get_mut("uimori").and_then(|v| v.as_object_mut())
+                {
+                    uimori.remove("illustrationProfiles");
+                    uimori.is_empty()
+                } else {
+                    false
+                };
+                if remove_uimori {
+                    exts.remove("uimori");
+                }
+            }
+        }
     }
 
     let mut module_json = raw
