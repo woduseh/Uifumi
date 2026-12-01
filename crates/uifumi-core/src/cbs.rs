@@ -801,6 +801,7 @@ fn analyze_nodes(
                 open_span,
                 header_segments,
                 then_body,
+                else_span,
                 else_body,
                 close_span,
                 ..
@@ -820,6 +821,32 @@ fn analyze_nodes(
                     local_refs.clear();
                     collect_when_header_refs(text, header_segments, &mut local_refs);
                     push_var_usages(text, line_index, &local_refs, &mut out.usages);
+                    if let (Some(et), Some(cs)) = (else_span, close_span) {
+                        let (open_line, _) = line_index.line_col(text, open_span.start);
+                        let (close_line, _) = line_index.line_col(text, cs.start);
+                        if open_line != close_line {
+                            let line_start = text[..et.start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                            let line_end = text[et.end..]
+                                .find('\n')
+                                .map(|p| et.end + p)
+                                .unwrap_or(text.len());
+                            let before = text[line_start..et.start].trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+                            let after = text[et.end..line_end].trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+                            let structural_chain = (!before.is_empty() && before.ends_with("}}") && before.contains("{{/"))
+                                || (!after.is_empty() && after.starts_with("{{#"));
+                            if (!before.is_empty() || !after.is_empty()) && !structural_chain {
+                                let (else_line, else_col) = line_index.line_col(text, et.start);
+                                out.issues.push(CbsIssue {
+                                    code: "cbs.multiline-inline-else".into(),
+                                    severity: Severity::Warning,
+                                    line: else_line,
+                                    column: else_col,
+                                    name: Some(":else".into()),
+                                    message: "여러 줄 {{#when}} 블록 내부의 {{:else}}가 일반 텍스트와 같은 줄에 있으면 RisuAI 파서에서 분기가 깨질 수 있습니다. {{:else}}를 단독 줄로 분리하세요.".into(),
+                                });
+                            }
+                        }
+                    }
                 }
                 for seg in header_segments {
                     analyze_nodes(text, line_index, &seg.nodes, out);
@@ -938,5 +965,24 @@ mod tests {
             .usages
             .iter()
             .any(|u| u.name == "bgm" && u.scope == "global"));
+    }
+
+    #[test]
+    fn warns_on_multiline_inline_else_but_allows_single_line_and_standalone() {
+        let ok_single = "{{#when::a::vis::1}}yes{{:else}}no{{/when}}";
+        let ok_multi = "{{#when::a::vis::1}}\nyes\n{{:else}}\nno\n{{/when}}";
+        let bad_multi = "{{#when::a::vis::1}}\nyes{{:else}}no\n{{/when}}";
+        assert!(!analyze_cbs(ok_single)
+            .issues
+            .iter()
+            .any(|i| i.code == "cbs.multiline-inline-else"));
+        assert!(!analyze_cbs(ok_multi)
+            .issues
+            .iter()
+            .any(|i| i.code == "cbs.multiline-inline-else"));
+        assert!(analyze_cbs(bad_multi)
+            .issues
+            .iter()
+            .any(|i| i.code == "cbs.multiline-inline-else" && i.line == 2));
     }
 }
