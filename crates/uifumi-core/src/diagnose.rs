@@ -58,6 +58,246 @@ fn asset_ref_re() -> &'static Regex {
     })
 }
 
+fn risu_uri_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\b(risu-(?:btn|trigger|form))\s*=\s*["']\s*([A-Za-z][A-Za-z0-9+.-]*:[^"']*)["']"#,
+        )
+        .unwrap()
+    })
+}
+
+#[derive(Default)]
+struct RxGroup {
+    atomic_or_lookaround: bool,
+    branches: Vec<Vec<RxAtom>>,
+}
+
+enum RxAtomKind {
+    Group(RxGroup),
+    Wildcard,
+    Other,
+}
+
+struct RxAtom {
+    kind: RxAtomKind,
+    unbounded: bool,
+}
+
+fn parse_unbounded_quantifier(chars: &[char], mut pos: usize) -> (bool, usize) {
+    if pos >= chars.len() {
+        return (false, pos);
+    }
+    let unbounded = match chars[pos] {
+        '*' | '+' => {
+            pos += 1;
+            true
+        }
+        '?' => {
+            pos += 1;
+            false
+        }
+        '{' => {
+            let mut j = pos + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > pos + 1 && j < chars.len() && chars[j] == ',' {
+                let after_comma = j + 1;
+                let mut k = after_comma;
+                while k < chars.len() && chars[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == '}' {
+                    let is_unb = k == after_comma;
+                    pos = k + 1;
+                    is_unb
+                } else {
+                    false
+                }
+            } else if j > pos + 1 && j < chars.len() && chars[j] == '}' {
+                pos = j + 1;
+                false
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if pos < chars.len() && matches!(chars[pos], '?' | '+') {
+        pos += 1;
+    }
+    (unbounded, pos)
+}
+
+fn parse_rx_group(chars: &[char], mut pos: usize, top_level: bool) -> (RxGroup, usize) {
+    let mut atomic_or_lookaround = false;
+    if !top_level && pos + 1 < chars.len() && chars[pos] == '?' {
+        match chars[pos + 1] {
+            '>' | '=' | '!' => {
+                atomic_or_lookaround = true;
+                pos += 2;
+            }
+            '<' if pos + 2 < chars.len() && matches!(chars[pos + 2], '=' | '!') => {
+                atomic_or_lookaround = true;
+                pos += 3;
+            }
+            ':' => {
+                pos += 2;
+            }
+            '<' => {
+                pos += 2;
+                while pos < chars.len() && chars[pos] != '>' {
+                    pos += 1;
+                }
+                if pos < chars.len() {
+                    pos += 1;
+                }
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+    }
+
+    let mut branches: Vec<Vec<RxAtom>> = vec![Vec::new()];
+    while pos < chars.len() {
+        let ch = chars[pos];
+        if !top_level && ch == ')' {
+            pos += 1;
+            break;
+        }
+        if ch == '|' {
+            branches.push(Vec::new());
+            pos += 1;
+            continue;
+        }
+        if ch == '(' {
+            let (sub, next_pos) = parse_rx_group(chars, pos + 1, false);
+            let (unb, after_q) = parse_unbounded_quantifier(chars, next_pos);
+            branches.last_mut().unwrap().push(RxAtom {
+                kind: RxAtomKind::Group(sub),
+                unbounded: unb,
+            });
+            pos = after_q;
+            continue;
+        }
+        if ch == '[' {
+            let start = pos;
+            pos += 1;
+            if pos < chars.len() && chars[pos] == '^' {
+                pos += 1;
+            }
+            if pos < chars.len() && chars[pos] == ']' {
+                pos += 1;
+            }
+            while pos < chars.len() && chars[pos] != ']' {
+                if chars[pos] == '\\' && pos + 1 < chars.len() {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            if pos < chars.len() {
+                pos += 1;
+            }
+            let cls: String = chars[start..pos].iter().collect();
+            let is_dotall_cls = matches!(
+                cls.as_str(),
+                r"[\s\S]" | r"[\S\s]" | r"[\d\D]" | r"[\D\d]" | r"[\w\W]" | r"[\W\w]"
+            );
+            let (unb, after_q) = parse_unbounded_quantifier(chars, pos);
+            branches.last_mut().unwrap().push(RxAtom {
+                kind: if is_dotall_cls {
+                    RxAtomKind::Wildcard
+                } else {
+                    RxAtomKind::Other
+                },
+                unbounded: unb,
+            });
+            pos = after_q;
+            continue;
+        }
+        if ch == '\\' {
+            pos += if pos + 1 < chars.len() { 2 } else { 1 };
+            let (unb, after_q) = parse_unbounded_quantifier(chars, pos);
+            branches.last_mut().unwrap().push(RxAtom {
+                kind: RxAtomKind::Other,
+                unbounded: unb,
+            });
+            pos = after_q;
+            continue;
+        }
+        if matches!(ch, '^' | '$') {
+            pos += 1;
+            continue;
+        }
+        let is_dot = ch == '.';
+        pos += 1;
+        let (unb, after_q) = parse_unbounded_quantifier(chars, pos);
+        branches.last_mut().unwrap().push(RxAtom {
+            kind: if is_dot {
+                RxAtomKind::Wildcard
+            } else {
+                RxAtomKind::Other
+            },
+            unbounded: unb,
+        });
+        pos = after_q;
+    }
+
+    (
+        RxGroup {
+            atomic_or_lookaround,
+            branches,
+        },
+        pos,
+    )
+}
+
+fn group_has_all_unbounded_branch(g: &RxGroup) -> bool {
+    g.branches.iter().any(|b| {
+        !b.is_empty()
+            && b.iter().all(|a| {
+                a.unbounded
+                    || matches!(&a.kind, RxAtomKind::Group(sub) if !sub.atomic_or_lookaround && group_has_all_unbounded_branch(sub))
+            })
+    })
+}
+
+fn check_rx_group_redos(g: &RxGroup) -> Option<&'static str> {
+    for branch in &g.branches {
+        for pair in branch.windows(2) {
+            if pair[0].unbounded
+                && pair[1].unbounded
+                && matches!(pair[0].kind, RxAtomKind::Wildcard)
+                && matches!(pair[1].kind, RxAtomKind::Wildcard)
+            {
+                return Some("구분자 없이 인접한 중복 와일드카드 양화사(.* / [\\s\\S]*)");
+            }
+        }
+        for atom in branch {
+            if let RxAtomKind::Group(ref sub) = atom.kind {
+                if !sub.atomic_or_lookaround && atom.unbounded && group_has_all_unbounded_branch(sub)
+                {
+                    return Some("고정 구분자 없이 중첩된 무제한 양화사 그룹");
+                }
+                if let Some(inner) = check_rx_group_redos(sub) {
+                    return Some(inner);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_redos_pattern(pattern: &str) -> Option<&'static str> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let (root, _) = parse_rx_group(&chars, 0, true);
+    check_rx_group_redos(&root)
+}
+
 fn strip_final_extension(path: &str) -> Option<&str> {
     let last_slash = path.rfind('/');
     let dot = path.rfind('.')?;
@@ -694,6 +934,7 @@ struct CachedTextUnit {
     defined_temp_vars: Vec<String>,
     var_refs: Vec<(String, VarLocation)>,
     asset_refs: Vec<(usize, String, String)>,
+    dompurify_uri_attrs: Vec<(usize, String, String)>,
 }
 
 #[derive(Clone)]
@@ -721,6 +962,7 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
             defined_temp_vars: Vec::new(),
             var_refs: Vec::new(),
             asset_refs: Vec::new(),
+            dompurify_uri_attrs: Vec::new(),
         };
     }
 
@@ -769,7 +1011,15 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
     };
 
     let mut asset_refs = Vec::new();
+    let mut dompurify_uri_attrs = Vec::new();
     for (idx, line) in asset_scan_text.lines().enumerate() {
+        for cap in risu_uri_attr_re().captures_iter(line) {
+            let attr = cap.get(1).map(|m| m.as_str()).unwrap_or("risu-btn");
+            let val = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+            if !val.is_empty() {
+                dompurify_uri_attrs.push((idx + 1, attr.to_string(), val.to_string()));
+            }
+        }
         for cap in asset_ref_re().captures_iter(line) {
             let raw = cap
                 .get(1)
@@ -800,6 +1050,7 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
         defined_temp_vars,
         var_refs,
         asset_refs,
+        dompurify_uri_attrs,
     }
 }
 
@@ -884,6 +1135,20 @@ fn merge_text_unit(
             .entry(name.clone())
             .or_default()
             .push(loc.clone());
+    }
+    for (line, attr, val) in &unit.dompurify_uri_attrs {
+        let scheme = val.split(':').next().unwrap_or("");
+        acc.findings.push(DiagnosticFinding {
+            section: "html".into(),
+            code: "html.dompurify-uri-scheme".into(),
+            severity: Severity::Error,
+            file: file.to_string(),
+            line: *line,
+            column: 1,
+            message: format!(
+                "DOMPurify가 '{attr}=\"{val}\"' 값을 미허용 URI 스킴('{scheme}:')으로 간주해 속성을 제거합니다. 콜론(':') 대신 언더스코어('_')나 파이프('|') 구분자를 사용하세요."
+            ),
+        });
     }
     for (line, raw, norm) in &unit.asset_refs {
         if !asset_keys.contains(norm) {
@@ -1069,6 +1334,34 @@ fn diagnose_document_inner(
                         });
                     }
                 }
+            } else if !lore.always_active && !lore.keys.trim().is_empty() {
+                let short_keys: Vec<String> = lore
+                    .keys
+                    .split(',')
+                    .map(|k| k.trim().trim_matches(|c| c == '"' || c == '\''))
+                    .filter(|k| !k.is_empty() && !matches!(*k, ">-" | "|"))
+                    .filter(|k| {
+                        k.chars().count() == 1
+                            || (k.is_ascii()
+                                && k.len() <= 2
+                                && k.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    })
+                    .map(ToString::to_string)
+                    .collect();
+                if !short_keys.is_empty() {
+                    acc.findings.push(DiagnosticFinding {
+                        section: "lore".into(),
+                        code: "lore.broad-short-key".into(),
+                        severity: Severity::Info,
+                        file,
+                        line: 1,
+                        column: 1,
+                        message: format!(
+                            "RisuAI 부분 문자열 매칭 시 오발동 위험이 높은 단문 키워드가 포함되어 있습니다: {}",
+                            short_keys.join(", ")
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1195,16 +1488,34 @@ fn diagnose_document_inner(
             } else {
                 "g"
             };
-            if let Err(err) = compile_cached_regex(&rule.in_pattern, eff_flag) {
-                acc.findings.push(DiagnosticFinding {
-                    section: "regex".into(),
-                    code: "regex.invalid-pattern".into(),
-                    severity: Severity::Error,
-                    file: file.clone(),
-                    line: 1,
-                    column: 1,
-                    message: format!("정규식 패턴 컴파일 실패: {err}"),
-                });
+            match compile_cached_regex(&rule.in_pattern, eff_flag) {
+                Err(err) => {
+                    acc.findings.push(DiagnosticFinding {
+                        section: "regex".into(),
+                        code: "regex.invalid-pattern".into(),
+                        severity: Severity::Error,
+                        file: file.clone(),
+                        line: 1,
+                        column: 1,
+                        message: format!("정규식 패턴 컴파일 실패: {err}"),
+                    });
+                }
+                Ok(_) if norm_type != "disabled" => {
+                    if let Some(reason) = detect_redos_pattern(&rule.in_pattern) {
+                        acc.findings.push(DiagnosticFinding {
+                            section: "regex".into(),
+                            code: "regex.redos-risk".into(),
+                            severity: Severity::Warning,
+                            file: file.clone(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "정규식 백트래킹 폭주(ReDoS) 위험 패턴이 감지되었습니다({reason}). 원자적 구분자나 부정 문자 클래스를 사용하세요."
+                            ),
+                        });
+                    }
+                }
+                Ok(_) => {}
             }
         }
         check_text_block_cached(
@@ -1512,5 +1823,60 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "illustration-profiles.unknown-active-outfit"));
+    }
+
+    #[test]
+    fn detects_dompurify_uri_scheme_redos_and_short_lore_keys() {
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            background_html:
+                r#"<button risu-btn="mk:lang:kr">KR</button><button risu-btn="mk_lang_en">EN</button><button risu-btn="set|a|1">OK</button>"#
+                    .into(),
+            lorebook: vec![LorebookItem {
+                comment: "car".into(),
+                keys: "이보희, F1, 레이싱".into(),
+                content: "profile".into(),
+                ..Default::default()
+            }],
+            regex_scripts: vec![
+                RegexItem {
+                    comment: "bad_redos".into(),
+                    regex_type: "editdisplay".into(),
+                    in_pattern: r"([a-z]+)+".into(),
+                    out_pattern: "$1".into(),
+                    ..Default::default()
+                },
+                RegexItem {
+                    comment: "safe_delimited".into(),
+                    regex_type: "editdisplay".into(),
+                    in_pattern: r"~ok:([A-Za-z0-9_]+)~((?:~ok:[A-Za-z0-9_]+~)*?)".into(),
+                    out_pattern: "$1".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rep = diagnose_document(&doc);
+        assert!(!rep.ok);
+        let uri_hits: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.code == "html.dompurify-uri-scheme")
+            .collect();
+        assert_eq!(uri_hits.len(), 1);
+        assert!(uri_hits[0].message.contains("mk:lang:kr"));
+
+        let redos_hits: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.code == "regex.redos-risk")
+            .collect();
+        assert_eq!(redos_hits.len(), 1);
+        assert!(redos_hits[0].file.contains("bad_redos"));
+
+        assert!(rep
+            .findings
+            .iter()
+            .any(|f| f.code == "lore.broad-short-key" && f.severity == Severity::Info));
     }
 }
