@@ -336,7 +336,7 @@ fn ts_contract_matches_generated_types() {
     let actual = fs::read_to_string(&target)
         .unwrap_or_else(|e| {
             panic!(
-                "Missing {} ({e}). Run `UPDATE_TS_TYPES=1 cargo test -p uifumi-core ts_contract` to generate it.",
+                "Missing {} ({e}). Run `UPDATE_TS_TYPES=1 cargo test -p uifumi-core ts_contract` (PowerShell: `$env:UPDATE_TS_TYPES='1'; cargo test -p uifumi-core ts_contract`) to generate it.",
                 target.display()
             )
         })
@@ -344,7 +344,7 @@ fn ts_contract_matches_generated_types() {
 
     assert_eq!(
         actual, expected,
-        "Rust↔TS DTO drift detected in {}. Run `UPDATE_TS_TYPES=1 cargo test -p uifumi-core ts_contract` to regenerate.",
+        "Rust↔TS DTO drift detected in {}. Run `UPDATE_TS_TYPES=1 cargo test -p uifumi-core ts_contract` (PowerShell: `$env:UPDATE_TS_TYPES='1'; cargo test -p uifumi-core ts_contract`) to regenerate.",
         target.display()
     );
 }

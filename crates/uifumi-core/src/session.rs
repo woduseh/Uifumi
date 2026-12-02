@@ -1716,4 +1716,76 @@ mod tests {
         assert_eq!(reloaded.description, "Buffered description edit");
         assert_eq!(reloaded.first_message, "Saved greeting edit");
     }
+
+    #[test]
+    fn agent_authored_frontmatter_and_bom_open_and_edit_without_false_conflict() {
+        let stage = tempfile::tempdir().unwrap();
+        let ws = stage.path().join("agent_bom_ws");
+        let ws_str = ws.to_string_lossy().to_string();
+        init_workspace(&ws, ArtifactKind::Risup, "AgentPreset").unwrap();
+
+        let prompts_dir = ws.join("prompts");
+        let an_path = prompts_dir.join("authornote_slot.md");
+        // UTF-8 BOM + CRLF + hand-authored key order (distinct from serde_saphyr canonical output)
+        let raw_agent_file = "\u{feff}---\r\nname: 작가 노트 슬롯\r\nid: prompt_002\r\ntype: authornote\r\nrole2: user\r\ndefault_text: 기본 텍스트\r\n---\r\n";
+        fs::write(&an_path, raw_agent_file.as_bytes()).unwrap();
+        fs::write(
+            prompts_dir.join("_order.yaml"),
+            "order:\n- plain_메인_프롬프트.md\n- authornote_slot.md\n",
+        )
+        .unwrap();
+
+        let session = StudioSession::new();
+        let loaded_meta = session
+            .dispatch_with_meta("load_workspace", json!({ "workspaceDir": ws_str }))
+            .unwrap();
+        let mut loaded_doc: WorkspaceDocument = serde_json::from_value(loaded_meta.value).unwrap();
+        assert_eq!(loaded_doc.prompts.len(), 2);
+        assert_eq!(loaded_doc.prompts[1].role2.as_deref(), Some("user"));
+
+        let mut updated_block = loaded_doc.prompts[1].clone();
+        updated_block.role2 = Some("bot".into());
+        let first_edit = session
+            .dispatch_with_meta(
+                "patch_workspace",
+                json!({
+                    "workspaceDir": ws_str,
+                    "save": true,
+                    "patches": [{
+                        "op": "upsert_prompt_block",
+                        "index": 1,
+                        "item": updated_block
+                    }]
+                }),
+            )
+            .unwrap();
+        assert!(
+            first_edit.value["conflicts"].as_array().unwrap().is_empty(),
+            "agent-authored BOM/custom-order file must not false-conflict on first GUI edit: {:?}",
+            first_edit.value["conflicts"]
+        );
+
+        // Genuine concurrent external edit AFTER Studio loaded must still trigger CAS protection.
+        fs::write(
+            &an_path,
+            "---\nid: prompt_002\ntype: authornote\nrole2: system\nname: 작가 노트 슬롯\n---\nExternal body\n",
+        )
+        .unwrap();
+        loaded_doc.prompts[1].role2 = Some("user".into());
+        let second_edit = session
+            .dispatch_with_meta(
+                "patch_workspace",
+                json!({
+                    "workspaceDir": ws_str,
+                    "save": true,
+                    "patches": [{
+                        "op": "upsert_prompt_block",
+                        "index": 1,
+                        "item": loaded_doc.prompts[1]
+                    }]
+                }),
+            )
+            .unwrap();
+        assert_eq!(second_edit.value["conflicts"].as_array().unwrap().len(), 1);
+    }
 }

@@ -17,8 +17,8 @@ use std::{
 };
 
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
-const LUA_INSTRUCTION_STEP: u32 = 2_000;
-const LUA_MAX_INSTRUCTIONS: usize = 250_000;
+const LUA_INSTRUCTION_STEP: u32 = 10_000;
+const LUA_MAX_INSTRUCTIONS: usize = 2_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -530,7 +530,7 @@ fn execute_vm_inner(
                 + LUA_INSTRUCTION_STEP as usize;
             if count > LUA_MAX_INSTRUCTIONS {
                 return Err(mlua::Error::RuntimeError(
-                    "Lua 실행 제한(250,000 명령어)을 초과했습니다 (무한 루프 의심)".into(),
+                    "Lua 실행 제한(2,000,000 명령어)을 초과했습니다 (무한 루프 의심)".into(),
                 ));
             }
             Ok(VmState::Continue)
@@ -858,5 +858,47 @@ end)
         assert_eq!(out.vars.get("seen_len").map(String::as_str), Some("3"));
         assert_eq!(out.vars.get("seen_full").map(String::as_str), Some("3"));
         assert_eq!(out.vars.get("seen_last").map(String::as_str), Some("Turn 3"));
+    }
+
+    #[test]
+    fn allows_byte_scan_over_large_html_display_payload() {
+        let payload = "<div class=\"card\"><span>[SCENE:hall]</span></div>\n".repeat(600);
+        assert!(payload.len() >= 30_000);
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            lua_triggers: vec![LuaTriggerItem {
+                id: "scan".into(),
+                trigger_id: "scan".into(),
+                name: "wire_scanner".into(),
+                event: "start".into(),
+                content: r#"
+                    listenEdit('editDisplay', function(id, data)
+                        local count = 0
+                        for i = 1, #data do
+                            local b = data:byte(i)
+                            if b == 60 or b == 91 then
+                                count = count + 1
+                            end
+                        end
+                        return data .. '<!--tags=' .. tostring(count) .. '-->'
+                    end)
+                "#
+                .into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let out = run_sandboxed_lua(
+            &doc,
+            "editdisplay",
+            "",
+            &payload,
+            "User",
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(out.error.is_none(), "lua error: {:?}", out.error);
+        assert!(out.text.ends_with("<!--tags=3000-->"));
     }
 }

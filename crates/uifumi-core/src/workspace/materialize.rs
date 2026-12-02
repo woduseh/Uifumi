@@ -291,9 +291,18 @@ fn prune_empty_dirs_under(dir: &Path, keep_dirs: &HashSet<PathBuf>) {
 
 pub(crate) fn normalize_disk_bytes_for_cas(bytes: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(bytes) {
-        Ok(s) => normalize_lf(s).into_bytes(),
+        Ok(s) => normalize_lf(s.strip_prefix('\u{feff}').unwrap_or(s)).into_bytes(),
         Err(_) => bytes.to_vec(),
     }
+}
+
+pub(crate) fn collect_normalized_managed_disk_files(
+    workspace_dir: &Path,
+) -> BTreeMap<String, Vec<u8>> {
+    collect_managed_disk_files(workspace_dir)
+        .into_iter()
+        .map(|(k, v)| (k, normalize_disk_bytes_for_cas(&v)))
+        .collect()
 }
 
 pub(crate) fn read_normalized_disk_file(workspace_dir: &Path, rel: &str) -> Option<Vec<u8>> {

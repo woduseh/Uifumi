@@ -21,7 +21,7 @@ use uifumi_core::{
         format_roundtrip_report_text, verify_targets_roundtrip_parallel,
     },
     refactor::rename_workspace_variable,
-    simulate::{simulate_workspace, SimulateRequest},
+    simulate::{simulate_workspace, SimChatMessage, SimulateRequest},
     test_runner::{format_test_report_text, run_workspace_tests},
     uimori::{
         list_uimori_library, pull_from_uimori, push_to_uimori, UimoriPullRequest, UimoriPushRequest,
@@ -122,6 +122,8 @@ enum Commands {
         /// 해체 후 무손실 왕복 무결성 검증을 함께 수행
         #[arg(long)]
         verify: bool,
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// 평문 공방 폴더를 원본 규격 아카이브로 제본합니다.
     Pack {
@@ -129,6 +131,8 @@ enum Commands {
         workspace_dir: PathBuf,
         /// 출력 아카이브 파일 경로
         output: PathBuf,
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// 새 평문 공방 폴더를 초기화합니다.
     Init {
@@ -140,6 +144,8 @@ enum Commands {
         /// 작품 표시 이름
         #[arg(long, default_value = "새 작품")]
         name: String,
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// 공방 정적 진단(CBS·Lua·정규식·에셋·변수)을 단건 또는 병렬 일괄 수행합니다. 오류 발견 시 종료 코드 1을 반환합니다.
     Diagnose {
@@ -155,6 +161,38 @@ enum Commands {
         /// 검증할 아카이브 파일 또는 공방 폴더 경로 목록
         targets: Vec<PathBuf>,
         /// 결과를 JSON 배열 형식으로 출력
+        #[arg(long)]
+        json: bool,
+    },
+    /// 공방 폴더 또는 Uimori 서재 항목에 대해 doctor·diagnose·simulate·test를 한 번에 통합 감사합니다.
+    Audit {
+        /// 감사할 공방 폴더(또는 상위 폴더) 경로 목록
+        targets: Vec<PathBuf>,
+        /// Uimori 서재에서 읽기 전용 임시 풀 후 감사할 리소스 ID
+        #[arg(long)]
+        uimori_id: Option<String>,
+        /// Uimori 리소스 종류 필터 (content | prompt-preset)
+        #[arg(long, value_enum)]
+        kind: Option<CliUimoriKind>,
+        /// Uimori 서재 전체 항목을 임시 폴더에서 일괄 감사
+        #[arg(long)]
+        all_uimori: bool,
+        /// Uimori 서버 기본 URL
+        #[arg(long, default_value = "http://127.0.0.1:4310")]
+        url: String,
+        /// 액세스 토큰을 읽을 환경 변수 이름
+        #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
+        token_env: String,
+        /// 시뮬레이션 입력 메시지
+        #[arg(long, default_value = "Hello")]
+        message: String,
+        /// 샌드박스 Lua 트리거 실행 비활성화
+        #[arg(long)]
+        no_lua: bool,
+        /// 실패·경고·미확장 CBS가 있는 항목만 출력
+        #[arg(long)]
+        only_issues: bool,
+        /// 결과를 JSON 형식으로 출력
         #[arg(long)]
         json: bool,
     },
@@ -180,6 +218,27 @@ enum Commands {
         /// 변환 대상 원문 (생략 시 .risup은 프롬프트 블록 전체, .charx는 첫 메시지, .risum은 background.html 자동 사용)
         #[arg(long)]
         input: Option<String>,
+        /// .risup 특정 프롬프트 블록 ID·파일명·이름 필터
+        #[arg(long)]
+        prompt_id: Option<String>,
+        /// 유저 페르소나 프롬프트
+        #[arg(long)]
+        persona: Option<String>,
+        /// 작가 노트 프롬프트
+        #[arg(long)]
+        author_note: Option<String>,
+        /// 로어북 스캔 대화 깊이 (기본 10)
+        #[arg(long)]
+        scan_depth: Option<usize>,
+        /// 로어북 재귀 스캔 비활성화
+        #[arg(long)]
+        no_recursion: bool,
+        /// 결정적 랜덤·주사위·로어북 확률용 시드
+        #[arg(long)]
+        seed: Option<u64>,
+        /// 선행 멀티턴 히스토리 (ROLE:TEXT, 반복 지정 가능, 예: user:안녕)
+        #[arg(long = "history", value_name = "ROLE:TEXT")]
+        history: Vec<String>,
         /// Lua 트리거 이벤트 오버라이드
         #[arg(long, value_enum)]
         lua_event: Option<CliLuaEvent>,
@@ -209,6 +268,8 @@ enum Commands {
         old_name: String,
         /// 새 변수명
         new_name: String,
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// 두 아카이브 또는 공방 폴더 간의 구조적 차이를 비교합니다.
     Diff {
@@ -227,6 +288,8 @@ enum Commands {
         /// 무손실 WebP 모드 사용 (기본은 손실 quality=85)
         #[arg(long)]
         lossless: bool,
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// 공방 변경 사항을 Uimori 서재로 푸시(신규 등록 또는 인플레이스 동기화)합니다.
     PushUimori {
@@ -247,6 +310,8 @@ enum Commands {
         /// 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산
         #[arg(long)]
         force_rehash: bool,
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// Uimori 서재의 콘텐츠 및 프리셋 목록을 조회합니다.
     ListUimori {
@@ -256,11 +321,16 @@ enum Commands {
         /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// Uimori 서재에서 항목을 내려받아 평문 공방 폴더로 해체합니다.
     PullUimori {
-        /// 해체 결과를 저장할 공방 폴더 경로
-        target_dir: PathBuf,
+        /// 해체 결과를 저장할 공방 폴더 경로 (-o/--output으로도 지정 가능)
+        target_dir: Option<PathBuf>,
+        /// 해체 결과를 저장할 공방 폴더 경로 별칭
+        #[arg(short = 'o', long = "output", value_name = "DIR")]
+        output: Option<PathBuf>,
         /// Uimori 리소스 ID
         #[arg(long)]
         id: String,
@@ -273,6 +343,8 @@ enum Commands {
         /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// 6개 도메인 도구를 제공하는 MCP stdio 서버를 실행합니다.
     Mcp,
@@ -290,6 +362,26 @@ macro_rules! print_json {
             .map(|serialized| println!("{serialized}"))
             .map_err(|e| e.to_string())
     };
+}
+
+fn parse_history_entries(raw: &[String]) -> Result<Vec<SimChatMessage>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((role, content)) = item.split_once(':') else {
+            return Err(format!(
+                "--history 인자 형식이 올바르지 않습니다 (ROLE:TEXT 필요, 예: user:안녕): {item}"
+            ));
+        };
+        let r = role.trim();
+        if r.is_empty() {
+            return Err(format!("--history 인자의 역할이 비어 있습니다: {item}"));
+        }
+        out.push(SimChatMessage {
+            role: r.to_string(),
+            content: content.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 fn parse_kv_pairs(raw: &[String], flag: &str) -> Result<BTreeMap<String, String>, String> {
@@ -423,6 +515,7 @@ fn main() -> ExitCode {
             input,
             target_dir,
             verify,
+            ..
         } => {
             let req = uifumi_core::ops::UnpackOpRequest {
                 action: "unpack".into(),
@@ -442,6 +535,7 @@ fn main() -> ExitCode {
         Commands::Pack {
             workspace_dir,
             output,
+            ..
         } => pack_from_dir(&workspace_dir, &output)
             .map_err(|e| e.to_string())
             .and_then(|report| print_json!(&report)),
@@ -449,6 +543,7 @@ fn main() -> ExitCode {
             workspace_dir,
             kind,
             name,
+            ..
         } => init_workspace(&workspace_dir, kind.into(), &name)
             .map_err(|e| e.to_string())
             .and_then(|doc| print_json!(&uifumi_core::workspace::summarize(&doc))),
@@ -602,6 +697,88 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Commands::Audit {
+            targets,
+            uimori_id,
+            kind,
+            all_uimori,
+            url,
+            token_env,
+            message,
+            no_lua,
+            only_issues,
+            json,
+        } => {
+            let req = uifumi_core::ops::DiagnoseOpRequest {
+                action: "audit".into(),
+                targets: targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect(),
+                uimori_id,
+                resource_kind: kind.map(|k| k.as_str().to_string()),
+                all_uimori,
+                base_url: Some(url),
+                token_env: Some(token_env),
+                message: Some(message),
+                run_lua: !no_lua,
+                only_issues,
+                ..Default::default()
+            };
+            uifumi_core::ops::execute_diagnose_op_with_auth(req, |u, tok, env| {
+                (
+                    uimori_env::resolve_uimori_url(u),
+                    uimori_env::resolve_uimori_token(tok, env),
+                )
+            })
+            .and_then(|val| {
+                if json {
+                    print_json!(&val)?;
+                } else {
+                    let total = val["total"].as_u64().unwrap_or(0);
+                    let passed = val["passed"].as_u64().unwrap_or(0);
+                    let failed = val["failed"].as_u64().unwrap_or(0);
+                    println!("통합 감사 완료: 총 {total}건 (통과 {passed}, 실패 {failed})");
+                    if let Some(items) = val["items"].as_array() {
+                        for it in items {
+                            let status = if it["ok"].as_bool() == Some(true) {
+                                "PASS"
+                            } else {
+                                "FAIL"
+                            };
+                            let label = it["label"].as_str().unwrap_or("-");
+                            let drifts = it["drift_count"].as_u64().unwrap_or(0);
+                            let errs = it["error_count"].as_u64().unwrap_or(0);
+                            let warns = it["warning_count"].as_u64().unwrap_or(0);
+                            let lore = it["active_lore_count"].as_u64().unwrap_or(0);
+                            let blks = it["prompt_block_count"].as_u64().unwrap_or(0);
+                            let msgs = it["compiled_message_count"].as_u64().unwrap_or(0);
+                            let unexp = it["unexpanded_cbs"]
+                                .as_array()
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            println!(
+                                "  [{status}] {label} | drifts={drifts} err={errs} warn={warns} lore={lore} blocks={blks} msgs={msgs} unexp={unexp}"
+                            );
+                            if let Some(le) = it["lua_error"].as_str() {
+                                println!("    lua_error: {le}");
+                            }
+                            if let Some(pe) = it["pull_error"].as_str() {
+                                println!("    pull_error: {pe}");
+                            }
+                        }
+                    }
+                }
+                if val["ok"].as_bool() == Some(true) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "통합 감사 실패 ({}건 실패)",
+                        val["failed"].as_u64().unwrap_or(1)
+                    ))
+                }
+            })
+        }
         Commands::Simulate {
             workspace_dir,
             message,
@@ -610,15 +787,23 @@ fn main() -> ExitCode {
             vars,
             toggles,
             input,
+            prompt_id,
+            persona,
+            author_note,
+            scan_depth,
+            no_recursion,
+            seed,
+            history,
             lua_event,
             no_lua,
             json,
         } => parse_kv_pairs(&vars, "--var")
             .and_then(|variables| {
                 let parsed_toggles = parse_kv_pairs(&toggles, "--toggle")?;
-                Ok((variables, parsed_toggles))
+                let chat_history = parse_history_entries(&history)?;
+                Ok((variables, parsed_toggles, chat_history))
             })
-            .and_then(|(variables, toggles)| {
+            .and_then(|(variables, toggles, chat_history)| {
                 let req = SimulateRequest {
                     message,
                     mode: mode.as_str().into(),
@@ -626,10 +811,15 @@ fn main() -> ExitCode {
                     variables,
                     toggles,
                     input_text: input,
-                    prompt_id: None,
+                    prompt_id,
                     run_lua: !no_lua,
                     lua_event: lua_event.map(|ev| ev.as_str().into()),
-                    ..Default::default()
+                    chat_history,
+                    persona_prompt: persona,
+                    author_note,
+                    scan_depth,
+                    enable_recursion: !no_recursion,
+                    seed,
                 };
                 simulate_workspace(&workspace_dir, &req).map_err(|e| e.to_string())
             })
@@ -683,6 +873,7 @@ fn main() -> ExitCode {
             workspace_dir,
             old_name,
             new_name,
+            ..
         } => rename_workspace_variable(&workspace_dir, &old_name, &new_name)
             .map_err(|e| e.to_string())
             .and_then(|report| {
@@ -707,6 +898,7 @@ fn main() -> ExitCode {
         Commands::OptimizeWebp {
             workspace_dir,
             lossless,
+            ..
         } => optimize_assets_webp_with_options(&workspace_dir, lossless)
             .map_err(|e| e.to_string())
             .and_then(|report| {
@@ -727,6 +919,7 @@ fn main() -> ExitCode {
             no_chat,
             watch,
             force_rehash,
+            ..
         } => {
             let base_url = uimori_env::resolve_uimori_url(Some(&url));
             let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
@@ -744,7 +937,7 @@ fn main() -> ExitCode {
                     .and_then(|out| print_json!(&out))
             }
         }
-        Commands::ListUimori { url, token_env } => {
+        Commands::ListUimori { url, token_env, .. } => {
             let base_url = uimori_env::resolve_uimori_url(Some(&url));
             let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
             list_uimori_library(&base_url, token.as_deref())
@@ -753,26 +946,34 @@ fn main() -> ExitCode {
         }
         Commands::PullUimori {
             target_dir,
+            output,
             id,
             kind,
             url,
             token_env,
+            ..
         } => {
-            let base_url = uimori_env::resolve_uimori_url(Some(&url));
-            let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
-            pull_from_uimori(
-                &UimoriPullRequest {
-                    base_url,
-                    access_token: token,
-                    resource_kind: kind.as_str().into(),
-                    target_id: id,
-                },
-                &target_dir,
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|out| {
-                uifumi_core::store::notify_studio_workspace_changed(&target_dir, &[]);
-                print_json!(&out)
+            let resolved_dir = target_dir.or(output).ok_or_else(|| {
+                "해체 결과를 저장할 공방 폴더 경로(<TARGET_DIR> 또는 -o/--output)를 지정해 주세요."
+                    .to_string()
+            });
+            resolved_dir.and_then(|dst| {
+                let base_url = uimori_env::resolve_uimori_url(Some(&url));
+                let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
+                pull_from_uimori(
+                    &UimoriPullRequest {
+                        base_url,
+                        access_token: token,
+                        resource_kind: kind.as_str().into(),
+                        target_id: id,
+                    },
+                    &dst,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|out| {
+                    uifumi_core::store::notify_studio_workspace_changed(&dst, &[]);
+                    print_json!(&out)
+                })
             })
         }
         Commands::Mcp => mcp::run_stdio_server().map_err(|e| e.to_string()),
@@ -892,6 +1093,107 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("expected test command"),
+        }
+
+        let sim_full = Cli::try_parse_from([
+            "uifumi",
+            "simulate",
+            "./ws",
+            "--persona",
+            "Traveler",
+            "--author-note",
+            "Keep tense",
+            "--scan-depth",
+            "4",
+            "--no-recursion",
+            "--seed",
+            "42",
+            "--prompt-id",
+            "p_core",
+            "--history",
+            "user:Hi",
+            "--history",
+            "assistant:Welcome",
+        ])
+        .unwrap();
+        match sim_full.command {
+            Commands::Simulate {
+                persona,
+                author_note,
+                scan_depth,
+                no_recursion,
+                seed,
+                prompt_id,
+                history,
+                ..
+            } => {
+                assert_eq!(persona.as_deref(), Some("Traveler"));
+                assert_eq!(author_note.as_deref(), Some("Keep tense"));
+                assert_eq!(scan_depth, Some(4));
+                assert!(no_recursion);
+                assert_eq!(seed, Some(42));
+                assert_eq!(prompt_id.as_deref(), Some("p_core"));
+                let parsed_hist = parse_history_entries(&history).unwrap();
+                assert_eq!(parsed_hist.len(), 2);
+                assert_eq!(parsed_hist[0].role, "user");
+                assert_eq!(parsed_hist[1].content, "Welcome");
+            }
+            _ => panic!("expected simulate command"),
+        }
+
+        let pull_alias = Cli::try_parse_from([
+            "uifumi",
+            "pull-uimori",
+            "--kind",
+            "prompt-preset",
+            "--id",
+            "abc",
+            "-o",
+            "./out",
+            "--json",
+        ])
+        .unwrap();
+        match pull_alias.command {
+            Commands::PullUimori {
+                target_dir,
+                output,
+                id,
+                ..
+            } => {
+                assert!(target_dir.is_none());
+                assert_eq!(output, Some(PathBuf::from("./out")));
+                assert_eq!(id, "abc");
+            }
+            _ => panic!("expected pull-uimori command"),
+        }
+
+        assert!(Cli::try_parse_from(["uifumi", "list-uimori", "--json"]).is_ok());
+
+        let audit_cmd = Cli::try_parse_from([
+            "uifumi",
+            "audit",
+            "--uimori-id",
+            "fa0fe61b",
+            "--kind",
+            "prompt-preset",
+            "--only-issues",
+            "--json",
+        ])
+        .unwrap();
+        match audit_cmd.command {
+            Commands::Audit {
+                uimori_id,
+                kind,
+                only_issues,
+                json,
+                ..
+            } => {
+                assert_eq!(uimori_id.as_deref(), Some("fa0fe61b"));
+                assert_eq!(kind.map(|k| k.as_str()), Some("prompt-preset"));
+                assert!(only_issues);
+                assert!(json);
+            }
+            _ => panic!("expected audit command"),
         }
     }
 }

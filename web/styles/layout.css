@@ -1315,6 +1315,8 @@
   align-items: center;
   gap: 8px;
   font-weight: 500;
+  flex: 1 1 220px;
+  min-width: 0;
 }
 
 .conflict-icon {

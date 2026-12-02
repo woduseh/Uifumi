@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use uifumi_core::ops::{
-    execute_assets_op, execute_danbooru_op, execute_diagnose_op, execute_pack_op,
+    execute_assets_op, execute_danbooru_op, execute_diagnose_op_with_auth, execute_pack_op,
     execute_simulate_op, execute_unpack_op, AssetsOpRequest, DanbooruOpRequest, DiagnoseOpRequest,
     PackOpRequest, SimulateOpRequest, UnpackOpRequest,
 };
@@ -132,6 +132,68 @@ fn risu_simulate_tool() -> Value {
     })
 }
 
+fn risu_diagnose_tool() -> Value {
+    let renames_schema = json!({
+        "type": "array",
+        "description": "배치 rename_variable 목록 ([{ old_name, new_name }])",
+        "items": {
+            "type": "object",
+            "properties": {
+                "old_name": { "type": "string" },
+                "new_name": { "type": "string" }
+            },
+            "required": ["old_name", "new_name"]
+        }
+    });
+    json!({
+        "name": "risu_diagnose",
+        "description": "공방·아카이브의 정적 오류 진단, 무손실 왕복 검증, 원샷 통합 감사(doctor+diagnose+simulate+test), 구조 비교, 전역 변수명 변경을 수행합니다. action: diagnose | roundtrip | audit(workspace_dir|targets|root_dir|uimori_id|all_uimori) | diff | rename_variable",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["diagnose", "roundtrip", "audit", "diff", "rename_variable"],
+                    "description": "수행할 작업 (기본 diagnose)"
+                },
+                "workspace_dir": { "type": "string", "description": "단건 공방 폴더 경로" },
+                "workspace_dirs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "배치 진단·왕복 검증·감사할 공방 폴더 경로 목록"
+                },
+                "root_dir": { "type": "string", "description": "하위 공방(uifumi.yaml)을 자동 탐색해 일괄 진단·왕복 검증·감사할 루트 폴더 경로" },
+                "archive_path": { "type": "string", "description": "단건 roundtrip 검증할 아카이브 경로" },
+                "targets": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "배치 roundtrip/audit 대상 아카이브 또는 공방 경로 목록"
+                },
+                "uimori_id": { "type": "string", "description": "action=audit 시 Uimori 서재에서 읽기 전용 임시 풀 후 감사할 리소스 ID" },
+                "resource_kind": {
+                    "type": "string",
+                    "enum": ["content", "prompt-preset"],
+                    "description": "action=audit 시 uimori_id/all_uimori 리소스 종류 필터"
+                },
+                "all_uimori": { "type": "boolean", "description": "action=audit 시 Uimori 서재 전체 항목을 임시 폴더에서 일괄 감사할지 여부 (기본 false)" },
+                "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 환경변수·레지스트리 자동 조회)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 자동 조회)" },
+                "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
+                "message": { "type": "string", "description": "action=audit 시뮬레이션 입력 메시지 (기본 Hello)" },
+                "run_lua": { "type": "boolean", "description": "action=audit 시 Lua 트리거 실행 여부 (기본 true)" },
+                "include_var_refs": { "type": "boolean", "description": "diagnose 결과에 전체 변수 위치 맵(var_references) 포함 여부 (기본 false, 요약 var_count만 반환)" },
+                "var_name": { "type": "string", "description": "특정 변수명의 참조 위치만 필터링 조회 (지정 시 해당 변수 var_references 자동 포함)" },
+                "only_issues": { "type": "boolean", "description": "배치 diagnose/roundtrip/audit에서 이슈가 있는 항목만 상세 반환할지 여부 (기본 false)" },
+                "left_path": { "type": "string", "description": "diff 기준(좌측) 아카이브 또는 공방 경로" },
+                "right_path": { "type": "string", "description": "diff 비교(우측) 아카이브 또는 공방 경로" },
+                "old_name": { "type": "string", "description": "rename_variable 기존 변수명" },
+                "new_name": { "type": "string", "description": "rename_variable 새 변수명" },
+                "renames": renames_schema
+            }
+        }
+    })
+}
+
 fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -204,52 +266,7 @@ fn tool_definitions() -> Value {
                 }
             }
         }),
-        json!({
-            "name": "risu_diagnose",
-            "description": "공방·아카이브의 정적 오류 진단, 무손실 왕복 검증, 구조 비교, 전역 변수명 변경을 수행합니다. action: diagnose(workspace_dir|workspace_dirs|root_dir) | roundtrip(workspace_dir|archive_path|targets|root_dir) | diff(left_path, right_path) | rename_variable(workspace_dir, old_name+new_name 또는 renames)",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["diagnose", "roundtrip", "diff", "rename_variable"],
-                        "description": "수행할 작업 (기본 diagnose)"
-                    },
-                    "workspace_dir": { "type": "string", "description": "단건 공방 폴더 경로" },
-                    "workspace_dirs": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "배치 진단·왕복 검증할 공방 폴더 경로 목록"
-                    },
-                    "root_dir": { "type": "string", "description": "하위 공방(uifumi.yaml)을 자동 탐색해 일괄 진단·왕복 검증할 루트 폴더 경로" },
-                    "archive_path": { "type": "string", "description": "단건 roundtrip 검증할 아카이브 경로" },
-                    "targets": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "배치 roundtrip 검증할 아카이브 또는 공방 경로 목록"
-                    },
-                    "include_var_refs": { "type": "boolean", "description": "diagnose 결과에 전체 변수 위치 맵(var_references) 포함 여부 (기본 false, 요약 var_count만 반환)" },
-                    "var_name": { "type": "string", "description": "특정 변수명의 참조 위치만 필터링 조회 (지정 시 해당 변수 var_references 자동 포함)" },
-                    "only_issues": { "type": "boolean", "description": "배치 diagnose/roundtrip에서 이슈가 있는 항목만 상세 반환할지 여부 (기본 false)" },
-                    "left_path": { "type": "string", "description": "diff 기준(좌측) 아카이브 또는 공방 경로" },
-                    "right_path": { "type": "string", "description": "diff 비교(우측) 아카이브 또는 공방 경로" },
-                    "old_name": { "type": "string", "description": "rename_variable 기존 변수명" },
-                    "new_name": { "type": "string", "description": "rename_variable 새 변수명" },
-                    "renames": {
-                        "type": "array",
-                        "description": "배치 rename_variable 목록 ([{ old_name, new_name }])",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "old_name": { "type": "string" },
-                                "new_name": { "type": "string" }
-                            },
-                            "required": ["old_name", "new_name"]
-                        }
-                    }
-                }
-            }
-        }),
+        risu_diagnose_tool(),
         risu_simulate_tool(),
         json!({
             "name": "risu_assets",
@@ -378,7 +395,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
         "risu_diagnose" => {
             let req: DiagnoseOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-            execute_diagnose_op(req)
+            execute_diagnose_op_with_auth(req, resolve_uimori_auth)
         }
         "risu_simulate" => {
             let req: SimulateOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
@@ -634,6 +651,15 @@ mod tests {
         .unwrap();
         assert_eq!(batch_rt["ok"], true);
         assert_eq!(batch_rt["passed"], 2);
+
+        let batch_audit = call_tool(
+            "risu_diagnose",
+            &json!({ "action": "audit", "root_dir": root.to_string_lossy() }),
+        )
+        .unwrap();
+        assert_eq!(batch_audit["ok"], true);
+        assert_eq!(batch_audit["total"], 2);
+        assert_eq!(batch_audit["passed"], 2);
 
         let wiz_out = call_tool(
             "risu_assets",

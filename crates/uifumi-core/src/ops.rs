@@ -4,9 +4,11 @@ use crate::{
         delete_workspace_assets_batch, import_asset_files_with_options, list_workspace_assets,
         optimize_assets_webp_with_options, rename_workspace_asset, rename_workspace_assets_batch,
     },
+    cbs::Severity,
     danbooru::{search_tags, search_tags_batch, validate_tags},
     diagnose::{
-        diagnose_workspace, diagnose_workspaces_parallel, discover_workspaces, DiagnosisReport,
+        diagnose_workspace, diagnose_workspaces_parallel, discover_workspaces, parallel_map,
+        DiagnosisReport,
     },
     diff::diff_targets,
     doctor::{
@@ -495,9 +497,198 @@ pub struct DiagnoseOpRequest {
     pub new_name: Option<String>,
     #[serde(default)]
     pub renames: Option<Vec<VarRenamePair>>,
+    #[serde(default)]
+    pub uimori_id: Option<String>,
+    #[serde(default)]
+    pub resource_kind: Option<String>,
+    #[serde(default)]
+    pub all_uimori: bool,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default = "default_true")]
+    pub run_lua: bool,
+}
+
+fn default_resolve_auth(
+    base_url: Option<&str>,
+    access_token: Option<&str>,
+    token_env: Option<&str>,
+) -> (String, Option<String>) {
+    let url = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("UIMORI_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:4310".to_string());
+    let tok = access_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            let env_name = token_env
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("UIMORI_ACCESS_TOKEN");
+            std::env::var(env_name)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    (url, tok)
+}
+
+fn audit_single_workspace(label: &str, dir: &Path, message: &str, run_lua: bool) -> Value {
+    let doctor_res = verify_workspace_roundtrip(dir);
+    let diag_res = diagnose_workspace(dir);
+    let sim_req = SimulateRequest {
+        message: message.to_string(),
+        run_lua,
+        ..Default::default()
+    };
+    let sim_res = simulate_workspace(dir, &sim_req);
+    let tests_dir = dir.join(".uifumi").join("tests");
+    let tests_res = if tests_dir.is_dir() {
+        Some(run_workspace_tests(dir, None, None))
+    } else {
+        None
+    };
+
+    let (doctor_ok, drift_count, asset_mismatch_count, asset_count, drifts, doctor_err) =
+        match doctor_res {
+            Ok(rep) => (
+                rep.ok,
+                rep.drifts.len(),
+                rep.asset_mismatches.len(),
+                rep.asset_count,
+                rep.drifts,
+                None,
+            ),
+            Err(e) => (false, 0, 0, 0, Vec::new(), Some(e.to_string())),
+        };
+
+    let (diagnose_ok, error_count, warning_count, error_findings, diag_err) = match diag_res {
+        Ok(rep) => {
+            let errs: Vec<Value> = rep
+                .findings
+                .into_iter()
+                .filter(|f| f.severity == Severity::Error)
+                .filter_map(|f| serde_json::to_value(f).ok())
+                .collect();
+            (rep.ok, rep.error_count, rep.warning_count, errs, None)
+        }
+        Err(e) => (false, 1, 0, Vec::new(), Some(e.to_string())),
+    };
+
+    let (
+        sim_ok,
+        active_lore_count,
+        prompt_block_count,
+        compiled_message_count,
+        unexpanded_cbs,
+        raw_decorator_leak_count,
+        lua_error,
+        sim_err,
+    ) = match sim_res {
+        Ok(sim) => {
+            let raw_leaks = sim
+                .compiled_messages
+                .iter()
+                .filter(|m| m.content.lines().any(|l| l.trim_start().starts_with("@@")))
+                .count();
+            let ok = sim.lua_error.is_none() && raw_leaks == 0;
+            (
+                ok,
+                sim.active_lore.len(),
+                sim.prompt_blocks.len(),
+                sim.compiled_messages.len(),
+                sim.unexpanded_cbs,
+                raw_leaks,
+                sim.lua_error,
+                None,
+            )
+        }
+        Err(e) => (false, 0, 0, 0, Vec::new(), 0, None, Some(e.to_string())),
+    };
+
+    let (tests_ok, passed_scenarios, failed_scenarios, tests_err) = match tests_res {
+        None => (None, 0usize, 0usize, None),
+        Some(Ok(rep)) => (
+            Some(rep.ok),
+            rep.passed_scenarios,
+            rep.failed_scenarios,
+            None,
+        ),
+        Some(Err(e)) => (Some(false), 0, 0, Some(e.to_string())),
+    };
+
+    let item_ok = doctor_ok && diagnose_ok && sim_ok && tests_ok.unwrap_or(true);
+    let mut obj = serde_json::Map::new();
+    obj.insert("label".into(), Value::String(label.to_string()));
+    obj.insert("ok".into(), Value::Bool(item_ok));
+    obj.insert("doctor_ok".into(), Value::Bool(doctor_ok));
+    obj.insert("drift_count".into(), json!(drift_count));
+    obj.insert("asset_mismatch_count".into(), json!(asset_mismatch_count));
+    obj.insert("asset_count".into(), json!(asset_count));
+    if !drifts.is_empty() {
+        obj.insert(
+            "drifts".into(),
+            serde_json::to_value(&drifts).unwrap_or_else(|_| Value::Array(Vec::new())),
+        );
+    }
+    if let Some(e) = doctor_err {
+        obj.insert("doctor_error".into(), Value::String(e));
+    }
+    obj.insert("diagnose_ok".into(), Value::Bool(diagnose_ok));
+    obj.insert("error_count".into(), json!(error_count));
+    obj.insert("warning_count".into(), json!(warning_count));
+    if !error_findings.is_empty() {
+        obj.insert("errors".into(), Value::Array(error_findings));
+    }
+    if let Some(e) = diag_err {
+        obj.insert("diagnose_error".into(), Value::String(e));
+    }
+    obj.insert("active_lore_count".into(), json!(active_lore_count));
+    obj.insert("prompt_block_count".into(), json!(prompt_block_count));
+    obj.insert("compiled_message_count".into(), json!(compiled_message_count));
+    obj.insert("unexpanded_cbs".into(), json!(unexpanded_cbs));
+    obj.insert("raw_decorator_leak_count".into(), json!(raw_decorator_leak_count));
+    if let Some(e) = lua_error {
+        obj.insert("lua_error".into(), Value::String(e));
+    }
+    if let Some(e) = sim_err {
+        obj.insert("simulate_error".into(), Value::String(e));
+    }
+    if let Some(tok) = tests_ok {
+        obj.insert("tests_ok".into(), Value::Bool(tok));
+        obj.insert("passed_scenarios".into(), json!(passed_scenarios));
+        obj.insert("failed_scenarios".into(), json!(failed_scenarios));
+    }
+    if let Some(e) = tests_err {
+        obj.insert("tests_error".into(), Value::String(e));
+    }
+    Value::Object(obj)
 }
 
 pub fn execute_diagnose_op(req: DiagnoseOpRequest) -> Result<Value, String> {
+    execute_diagnose_op_with_auth(req, default_resolve_auth)
+}
+
+pub fn execute_diagnose_op_with_auth<F>(
+    req: DiagnoseOpRequest,
+    resolve_auth: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(Option<&str>, Option<&str>, Option<&str>) -> (String, Option<String>),
+{
     match req.action.as_str() {
         "diagnose" => {
             let var_filter = req.var_name.as_deref();
@@ -618,6 +809,140 @@ pub fn execute_diagnose_op(req: DiagnoseOpRequest) -> Result<Value, String> {
                 };
                 serde_json::to_value(report).map_err(|e| e.to_string())
             }
+        }
+        "audit" => {
+            let message = req.message.as_deref().unwrap_or("Hello");
+            let mut temp_guard: Option<tempfile::TempDir> = None;
+            let mut audit_targets: Vec<(String, PathBuf)> = Vec::new();
+            let mut pull_failures: Vec<Value> = Vec::new();
+
+            if req.all_uimori {
+                let (base_url, token) = resolve_auth(
+                    req.base_url.as_deref(),
+                    req.access_token.as_deref(),
+                    req.token_env.as_deref(),
+                );
+                let lib = list_uimori_library(&base_url, token.as_deref())
+                    .map_err(|e| e.to_string())?;
+                let kind_filter = req
+                    .resource_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let stage = tempfile::Builder::new()
+                    .prefix("uifumi_audit_")
+                    .tempdir()
+                    .map_err(|e| e.to_string())?;
+                for (idx, item) in lib.into_iter().enumerate() {
+                    if let Some(k) = kind_filter {
+                        if item.resource_kind != k {
+                            continue;
+                        }
+                    }
+                    let dst = stage.path().join(format!("{:03}_{}", idx, item.id));
+                    let label = format!("{} ({})", item.title, item.id);
+                    match pull_from_uimori(
+                        &UimoriPullRequest {
+                            base_url: base_url.clone(),
+                            access_token: token.clone(),
+                            resource_kind: item.resource_kind,
+                            target_id: item.id,
+                        },
+                        &dst,
+                    ) {
+                        Ok(_) => audit_targets.push((label, dst)),
+                        Err(e) => pull_failures.push(json!({
+                            "label": label,
+                            "ok": false,
+                            "pull_error": e.to_string()
+                        })),
+                    }
+                }
+                temp_guard = Some(stage);
+            } else if let Some(uid) = req.uimori_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let (base_url, token) = resolve_auth(
+                    req.base_url.as_deref(),
+                    req.access_token.as_deref(),
+                    req.token_env.as_deref(),
+                );
+                let stage = tempfile::Builder::new()
+                    .prefix("uifumi_audit_")
+                    .tempdir()
+                    .map_err(|e| e.to_string())?;
+                let dst = stage.path().join("target");
+                let rkind = req
+                    .resource_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("content")
+                    .to_string();
+                let pulled = pull_from_uimori(
+                    &UimoriPullRequest {
+                        base_url,
+                        access_token: token,
+                        resource_kind: rkind,
+                        target_id: uid.to_string(),
+                    },
+                    &dst,
+                )
+                .map_err(|e| e.to_string())?;
+                let label = format!("{} ({})", pulled.title, uid);
+                audit_targets.push((label, dst));
+                temp_guard = Some(stage);
+            } else {
+                let mut explicit: Vec<String> = Vec::new();
+                if let Some(ws) = req.workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    explicit.push(ws.to_string());
+                }
+                explicit.extend(req.workspace_dirs.iter().cloned());
+                explicit.extend(req.targets.iter().cloned());
+                let dirs = expand_workspace_targets(&explicit, req.root_dir.as_deref())?
+                    .ok_or_else(|| {
+                        "감사할 공방 경로(workspace_dir/targets/root_dir) 또는 uimori_id/all_uimori를 지정해 주세요.".to_string()
+                    })?;
+                for d in dirs {
+                    audit_targets.push((d.display().to_string(), d));
+                }
+            }
+
+            let mut results = parallel_map(&audit_targets, |(label, dir)| {
+                audit_single_workspace(label, dir, message, req.run_lua)
+            });
+            results.extend(pull_failures);
+            drop(temp_guard);
+
+            let total = results.len();
+            let passed = results
+                .iter()
+                .filter(|v| v.get("ok").and_then(Value::as_bool) == Some(true))
+                .count();
+            let failed = total.saturating_sub(passed);
+            let items: Vec<Value> = if req.only_issues {
+                results
+                    .into_iter()
+                    .filter(|v| {
+                        let ok = v.get("ok").and_then(Value::as_bool) == Some(true);
+                        let warns = v.get("warning_count").and_then(Value::as_u64).unwrap_or(0);
+                        let unexp = v
+                            .get("unexpanded_cbs")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        !ok || warns > 0 || unexp > 0
+                    })
+                    .collect()
+            } else {
+                results
+            };
+
+            Ok(json!({
+                "ok": failed == 0,
+                "total": total,
+                "passed": passed,
+                "failed": failed,
+                "items": items
+            }))
         }
         "diff" => {
             let left = Path::new(require_non_empty(req.left_path.as_deref(), "left_path")?);
