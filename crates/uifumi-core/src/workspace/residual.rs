@@ -7,6 +7,12 @@ pub(crate) fn strip_promoted_charx(
     present_keys: &mut BTreeSet<String>,
 ) {
     if let Some(data) = card.get_mut("data").and_then(|v| v.as_object_mut()) {
+        if data
+            .get("character_version")
+            .is_some_and(Value::is_number)
+        {
+            present_keys.insert("card.character_version.number".into());
+        }
         for key in [
             "name",
             "description",

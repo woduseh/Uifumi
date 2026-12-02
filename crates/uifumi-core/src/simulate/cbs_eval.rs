@@ -3,13 +3,23 @@ use crate::{
     simulate::SimChatMessage,
 };
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
 
 pub(crate) struct CbsEnv<'a> {
     pub char_name: &'a str,
     pub user_name: &'a str,
     pub char_desc: &'a str,
     pub persona: &'a str,
+    pub first_message: &'a str,
+    pub example_message: &'a str,
+    pub main_prompt: &'a str,
+    pub global_note: &'a str,
+    pub jailbreak: &'a str,
+    pub author_note: &'a str,
+    pub chat_role: &'a str,
     pub ai_model: &'a str,
     pub max_context: i64,
     pub chat_history: &'a [SimChatMessage],
@@ -444,6 +454,95 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
     parser.parse_expr()
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+// Rewrites legacy V1/V2 `<user>`, `<char>`, `<bot>` tags to `{{...}}` unless a matching XML closer exists.
+fn rewrite_legacy_angle_placeholders(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
+    let has_close_user = contains_ascii_ci(text, "</user>");
+    let has_close_char = contains_ascii_ci(text, "</char>");
+    let has_close_bot = contains_ascii_ci(text, "</bot>");
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            let replacement = if !has_close_user
+                && i + 6 <= len
+                && bytes[i..i + 6].eq_ignore_ascii_case(b"<user>")
+            {
+                Some((6usize, "{{user}}"))
+            } else if !has_close_char
+                && i + 6 <= len
+                && bytes[i..i + 6].eq_ignore_ascii_case(b"<char>")
+            {
+                Some((6usize, "{{char}}"))
+            } else if !has_close_bot
+                && i + 5 <= len
+                && bytes[i..i + 5].eq_ignore_ascii_case(b"<bot>")
+            {
+                Some((5usize, "{{bot}}"))
+            } else {
+                None
+            };
+            if let Some((tag_len, rep)) = replacement {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
+                buf.push_str(&text[last..i]);
+                buf.push_str(rep);
+                i += tag_len;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn eval_variadic_or_array(
+    text: &str,
+    arg_segs: &[MacroSegment],
+    ctx: &mut CbsCtx<'_>,
+) -> Vec<String> {
+    if arg_segs.is_empty() {
+        return Vec::new();
+    }
+    if arg_segs.len() > 1 {
+        return arg_segs
+            .iter()
+            .map(|s| eval_segment(text, s, ctx))
+            .collect();
+    }
+    let single = eval_segment(text, &arg_segs[0], ctx);
+    let trimmed = single.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+            return arr.iter().map(json_val_to_str).collect();
+        }
+    }
+    vec![single]
+}
+
 fn eval_segment(text: &str, seg: &MacroSegment, ctx: &mut CbsCtx<'_>) -> String {
     eval_cbs_nodes(text, &seg.nodes, ctx)
 }
@@ -611,6 +710,12 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                         }
                     }
                 }
+                "code" => {
+                    let mut sink = String::new();
+                    for node in then_body {
+                        eval_single_node(text, node, ctx, &mut sink);
+                    }
+                }
                 _ => {}
             }
         }
@@ -627,11 +732,19 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
             if segments.len() <= 1 {
                 let norm = normalize_fn(inner_span.slice(text));
                 match norm.as_str() {
-                    "char" => out.push_str(ctx.env.char_name),
+                    "char" | "bot" => out.push_str(ctx.env.char_name),
                     "user" => out.push_str(ctx.env.user_name),
-                    "blank" | "noop" => {}
-                    "br" | "newline" => out.push('\n'),
+                    "blank" | "noop" | "none" => {}
+                    "br" | "newline" | "cbr" | "cnl" | "cnewline" => out.push('\n'),
                     "space" => out.push(' '),
+                    "decbo" | "bo" => out.push('{'),
+                    "decbc" | "bc" => out.push('}'),
+                    "debo" | "(" => out.push('('),
+                    "debc" | ")" => out.push(')'),
+                    "deabo" | "<" => out.push_str("&lt;"),
+                    "deabc" | ">" => out.push_str("&gt;"),
+                    "dec" | ":" => out.push(':'),
+                    ";" => out.push(';'),
                     "slot" => out.push_str(&ctx.default_slot),
                     "lastmessage" => {
                         if !ctx.env.current_message.is_empty() {
@@ -640,7 +753,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                             out.push_str(&last.content);
                         }
                     }
-                    "lastcharmessage" => {
+                    "lastcharmessage" | "previouscharchat" => {
                         if let Some(last) = ctx
                             .env
                             .chat_history
@@ -649,9 +762,11 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                             .find(|m| is_assistant_role(&m.role))
                         {
                             out.push_str(&last.content);
+                        } else if !ctx.env.first_message.is_empty() {
+                            out.push_str(ctx.env.first_message);
                         }
                     }
-                    "lastusermessage" => {
+                    "lastusermessage" | "previoususerchat" => {
                         if !ctx.env.current_message.is_empty() {
                             out.push_str(ctx.env.current_message);
                         } else if let Some(last) = ctx
@@ -664,7 +779,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                             out.push_str(&last.content);
                         }
                     }
-                    "chatindex" | "messageindex" => {
+                    "chatindex" | "messageindex" | "lastmessageid" | "lastmessageindex" => {
                         let total = ctx.env.chat_history.len()
                             + usize::from(!ctx.env.current_message.is_empty());
                         out.push_str(&total.saturating_sub(1).to_string());
@@ -674,6 +789,32 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     }
                     "chardesc" | "description" => out.push_str(ctx.env.char_desc),
                     "persona" | "userpersona" => out.push_str(ctx.env.persona),
+                    "exampledialogue" | "examplemessage" => out.push_str(ctx.env.example_message),
+                    "mainprompt" | "systemprompt" => out.push_str(ctx.env.main_prompt),
+                    "globalnote" | "systemnote" | "ujb" => out.push_str(ctx.env.global_note),
+                    "jb" | "jailbreak" => out.push_str(ctx.env.jailbreak),
+                    "authornote" => out.push_str(ctx.env.author_note),
+                    "charpersona" | "personality" | "scenario" => {}
+                    "isfirstmsg" | "isfirstmessage" => {
+                        let first =
+                            ctx.env.chat_history.is_empty() && ctx.env.current_message.is_empty();
+                        out.push_str(if first { "1" } else { "0" });
+                    }
+                    "role" => {
+                        out.push_str(if ctx.env.chat_role.is_empty() {
+                            "char"
+                        } else {
+                            ctx.env.chat_role
+                        });
+                    }
+                    "triggerid" => out.push_str("null"),
+                    "unixtime" => {
+                        let secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        out.push_str(&secs.to_string());
+                    }
                     "model" => out.push_str(ctx.env.ai_model),
                     "maxcontext" => out.push_str(&ctx.env.max_context.to_string()),
                     "roll" | "dice" => {
@@ -702,16 +843,20 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     }
                 }
                 "getglobalvar" => {
+                    // Upstream RisuAI returns "null" when a global variable / toggle is unset.
                     let key = eval_segment(text, &segments[1], ctx);
                     let k = key.trim();
-                    if let Some(stripped) = k.strip_prefix("toggle_") {
-                        if let Some(val) = ctx.toggles.get(stripped) {
-                            out.push_str(val);
-                        } else if let Some(val) = ctx.vars.get(k) {
-                            out.push_str(val);
-                        }
-                    } else if let Some(val) = ctx.vars.get(k) {
-                        out.push_str(val);
+                    let found = if let Some(stripped) = k.strip_prefix("toggle_") {
+                        ctx.toggles
+                            .get(stripped)
+                            .or_else(|| ctx.toggles.get(k))
+                            .or_else(|| ctx.vars.get(k))
+                    } else {
+                        ctx.toggles.get(k).or_else(|| ctx.vars.get(k))
+                    };
+                    match found {
+                        Some(val) => out.push_str(val),
+                        None => out.push_str("null"),
                     }
                 }
                 "setvar" if segments.len() >= 3 => {
@@ -728,9 +873,14 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                 "setdefaultvar" if segments.len() >= 3 => {
                     let k = eval_segment(text, &segments[1], ctx);
                     let v = eval_segments_joined(text, &segments[2..], ctx);
-                    ctx.vars
-                        .entry(k.trim().to_string())
-                        .or_insert_with(|| v.trim().to_string());
+                    let key = k.trim().to_string();
+                    let is_unset = ctx
+                        .vars
+                        .get(&key)
+                        .is_none_or(|cur| cur.is_empty() || cur == "null");
+                    if is_unset {
+                        ctx.vars.insert(key, v.trim().to_string());
+                    }
                 }
                 "addvar" if segments.len() >= 3 => {
                     let k = eval_segment(text, &segments[1], ctx);
@@ -760,7 +910,28 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                         out.push(' ');
                     }
                 }
-                "noop" => {}
+                "cbr" | "cnl" | "cnewline" => {
+                    let raw = eval_segment(text, &segments[1], ctx);
+                    let count = if raw.trim().is_empty() {
+                        1
+                    } else {
+                        raw.trim().parse::<usize>().unwrap_or(1).min(256)
+                    };
+                    for _ in 0..count {
+                        out.push('\n');
+                    }
+                }
+                "noop" | "comment" | "declare" => {}
+                "button" => {
+                    let label = eval_segment(text, &segments[1], ctx);
+                    let trig = segments
+                        .get(2)
+                        .map(|s| eval_segment(text, s, ctx))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "<button class=\"button-default\" risu-trigger=\"{trig}\">{label}</button>"
+                    ));
+                }
                 "equal" => {
                     let a = eval_segment(text, &segments[1], ctx);
                     let b = segments
@@ -819,6 +990,16 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     let ok = segments[1..]
                         .iter()
                         .any(|s| is_truthy(&eval_segment(text, s, ctx)));
+                    out.push_str(if ok { "1" } else { "0" });
+                }
+                "all" => {
+                    let items = eval_variadic_or_array(text, &segments[1..], ctx);
+                    let ok = !items.is_empty() && items.iter().all(|v| is_truthy(v));
+                    out.push_str(if ok { "1" } else { "0" });
+                }
+                "any" => {
+                    let items = eval_variadic_or_array(text, &segments[1..], ctx);
+                    let ok = items.iter().any(|v| is_truthy(v));
                     out.push_str(if ok { "1" } else { "0" });
                 }
                 "not" => {
@@ -889,20 +1070,51 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     out.push_str(&format_number(n));
                 }
                 "min" => {
-                    let vals: Vec<f64> = segments[1..]
-                        .iter()
-                        .filter_map(|s| to_f64(&eval_segment(text, s, ctx)))
+                    let vals: Vec<f64> = eval_variadic_or_array(text, &segments[1..], ctx)
+                        .into_iter()
+                        .map(|s| to_f64(&s).unwrap_or(0.0))
                         .collect();
                     let m = vals.into_iter().reduce(f64::min).unwrap_or(0.0);
                     out.push_str(&format_number(m));
                 }
                 "max" => {
-                    let vals: Vec<f64> = segments[1..]
-                        .iter()
-                        .filter_map(|s| to_f64(&eval_segment(text, s, ctx)))
+                    let vals: Vec<f64> = eval_variadic_or_array(text, &segments[1..], ctx)
+                        .into_iter()
+                        .map(|s| to_f64(&s).unwrap_or(0.0))
                         .collect();
                     let m = vals.into_iter().reduce(f64::max).unwrap_or(0.0);
                     out.push_str(&format_number(m));
+                }
+                "sum" => {
+                    let total: f64 = eval_variadic_or_array(text, &segments[1..], ctx)
+                        .into_iter()
+                        .map(|s| to_f64(&s).unwrap_or(0.0))
+                        .sum();
+                    out.push_str(&format_number(total));
+                }
+                "average" => {
+                    let items = eval_variadic_or_array(text, &segments[1..], ctx);
+                    if items.is_empty() {
+                        out.push('0');
+                    } else {
+                        let total: f64 = items.iter().map(|s| to_f64(s).unwrap_or(0.0)).sum();
+                        out.push_str(&format_number(total / items.len() as f64));
+                    }
+                }
+                "remaind" if segments.len() >= 3 => {
+                    let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    let b = to_f64(&eval_segment(text, &segments[2], ctx)).unwrap_or(0.0);
+                    let r = if b.abs() < 1e-12 { 0.0 } else { a % b };
+                    out.push_str(&format_number(r));
+                }
+                "fixnum" | "fixnumber" => {
+                    let n = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    let prec = segments
+                        .get(2)
+                        .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                        .map(|p| p.round().clamp(0.0, 20.0) as usize)
+                        .unwrap_or(0);
+                    out.push_str(&format!("{n:.prec$}"));
                 }
                 "pow" if segments.len() >= 3 => {
                     let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
@@ -942,6 +1154,22 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                 }
                 "upper" => {
                     out.push_str(&eval_segments_joined(text, &segments[1..], ctx).to_uppercase());
+                }
+                "capitalize" => {
+                    let s = eval_segments_joined(text, &segments[1..], ctx);
+                    let mut chars = s.chars();
+                    if let Some(first) = chars.next() {
+                        for ch in first.to_uppercase() {
+                            out.push(ch);
+                        }
+                        out.push_str(chars.as_str());
+                    }
+                }
+                "reverse" => {
+                    let s = eval_segments_joined(text, &segments[1..], ctx);
+                    for ch in s.chars().rev() {
+                        out.push(ch);
+                    }
                 }
                 "replace" if segments.len() >= 4 => {
                     let src = eval_segment(text, &segments[1], ctx);
@@ -1030,6 +1258,72 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     let found = arr.iter().any(|v| json_val_to_str(v) == needle);
                     out.push_str(if found { "1" } else { "0" });
                 }
+                "range" => {
+                    let (start, end, step) = if segments.len() == 2 {
+                        let e = to_f64(&eval_segment(text, &segments[1], ctx))
+                            .map(|n| n.round() as i64)
+                            .unwrap_or(0);
+                        (0i64, e, if e >= 0 { 1i64 } else { -1i64 })
+                    } else if segments.len() == 3 {
+                        let s = to_f64(&eval_segment(text, &segments[1], ctx))
+                            .map(|n| n.round() as i64)
+                            .unwrap_or(0);
+                        let e = to_f64(&eval_segment(text, &segments[2], ctx))
+                            .map(|n| n.round() as i64)
+                            .unwrap_or(0);
+                        (s, e, if e >= s { 1i64 } else { -1i64 })
+                    } else {
+                        let s = to_f64(&eval_segment(text, &segments[1], ctx))
+                            .map(|n| n.round() as i64)
+                            .unwrap_or(0);
+                        let e = to_f64(&eval_segment(text, &segments[2], ctx))
+                            .map(|n| n.round() as i64)
+                            .unwrap_or(0);
+                        let st = to_f64(&eval_segment(text, &segments[3], ctx))
+                            .map(|n| n.round() as i64)
+                            .unwrap_or(1);
+                        (s, e, st)
+                    };
+                    let mut items: Vec<String> = Vec::new();
+                    if step != 0 {
+                        let mut cur = start;
+                        while items.len() < 1024 && ((step > 0 && cur < end) || (step < 0 && cur > end)) {
+                            items.push(cur.to_string());
+                            match cur.checked_add(step) {
+                                Some(next) => cur = next,
+                                None => break,
+                            }
+                        }
+                    }
+                    out.push_str(&serde_json::to_string(&items).unwrap_or_else(|_| "[]".into()));
+                }
+                "filter" => {
+                    let arr = parse_json_array(&eval_segment(text, &segments[1], ctx));
+                    let mode = segments
+                        .get(2)
+                        .map(|s| eval_segment(text, s, ctx).trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let mut seen = HashSet::new();
+                    let filtered: Vec<String> = arr
+                        .into_iter()
+                        .map(|v| json_val_to_str(&v))
+                        .filter(|s| match mode.as_str() {
+                            "nonempty" => !s.is_empty(),
+                            "unique" => seen.insert(s.clone()),
+                            _ => !s.is_empty() && seen.insert(s.clone()),
+                        })
+                        .collect();
+                    out.push_str(&serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".into()));
+                }
+                "spread" => {
+                    let arr = parse_json_array(&eval_segment(text, &segments[1], ctx));
+                    let joined = arr
+                        .iter()
+                        .map(json_val_to_str)
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    out.push_str(&joined);
+                }
                 "makedict" | "dict" => {
                     let args: Vec<String> = segments[1..]
                         .iter()
@@ -1088,8 +1382,10 @@ fn eval_cbs_nodes(text: &str, nodes: &[CbsNode], ctx: &mut CbsCtx<'_>) -> String
 }
 
 fn eval_cbs_with_ctx(text: &str, ctx: &mut CbsCtx<'_>) -> String {
-    let nodes = parse_cbs_cst(text);
-    eval_cbs_nodes(text, &nodes, ctx)
+    let normalized = rewrite_legacy_angle_placeholders(text);
+    let src = normalized.as_ref();
+    let nodes = parse_cbs_cst(src);
+    eval_cbs_nodes(src, &nodes, ctx)
 }
 
 pub(crate) fn eval_cbs_text_with_env(
@@ -1127,6 +1423,13 @@ pub(crate) fn eval_cbs_text_with_temp(
             user_name,
             char_desc: "",
             persona: "",
+            first_message: "",
+            example_message: "",
+            main_prompt: "",
+            global_note: "",
+            jailbreak: "",
+            author_note: "",
+            chat_role: "",
             ai_model: "",
             max_context: 0,
             chat_history: &[],

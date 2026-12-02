@@ -327,11 +327,11 @@ fn unpack_charx_metadata(
         format_version: Some(WORKSPACE_FORMAT_VERSION),
         kind: Some(ArtifactKind::Charx),
         name,
-        version: data
-            .get("character_version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        version: match data.get("character_version") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        },
         creator: data
             .get("creator")
             .and_then(|v| v.as_str())

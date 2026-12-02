@@ -1402,4 +1402,78 @@ mod tests {
         let report = verify_archive_bytes_roundtrip("json", "loreid.json", &raw_json).unwrap();
         assert!(report.ok, "drifts: {:?}", report.drifts);
     }
+
+    #[test]
+    fn numeric_character_version_and_risup_role2_roundtrip_zero_drift() {
+        let stage = tempfile::tempdir().unwrap();
+        let card_ws = stage.path().join("num_ver");
+        let card = json!({
+            "spec": "chara_card_v3",
+            "spec_version": "3.0",
+            "data": {
+                "name": "Kaleido",
+                "description": "Desc",
+                "first_mes": "Hi",
+                "post_history_instructions": "",
+                "creator_notes": "",
+                "mes_example": "",
+                "creator": "Author",
+                "character_version": 5,
+                "tags": [],
+                "alternate_greetings": [],
+                "character_book": { "entries": [] },
+                "extensions": { "risuai": {} }
+            }
+        });
+        let raw_json = serde_json::to_vec(&card).unwrap();
+        unpack_bytes_to_dir("json", "num_ver", &raw_json, &card_ws).unwrap();
+
+        let doc = load_workspace(&card_ws).unwrap();
+        assert_eq!(doc.manifest.version, "5");
+        let (_, _, packed) = pack_to_bytes(&card_ws).unwrap();
+        let reparsed = parse_charx_bytes(&packed).unwrap();
+        assert_eq!(reparsed.card["data"]["character_version"], json!(5));
+        let card_rep = verify_archive_bytes_roundtrip("json", "num_ver.json", &raw_json).unwrap();
+        assert!(card_rep.ok, "card drifts: {:?}", card_rep.drifts);
+
+        let risup_ws = stage.path().join("role2_preset");
+        let preset_json = json!({
+            "name": "PhemeSample",
+            "mainPrompt": "",
+            "jailbreak": "",
+            "globalNote": "",
+            "promptTemplate": [
+                {
+                    "type": "authornote",
+                    "role2": "user",
+                    "defaultText": "Stay vivid",
+                    "innerFormat": "<an>{{slot}}</an>"
+                },
+                {
+                    "type": "plain",
+                    "type2": "globalNote",
+                    "role": "user",
+                    "text": ""
+                }
+            ]
+        });
+        let risup_bytes = build_risup(&RisupArchive {
+            preset: preset_json,
+            envelope_extras: Map::new(),
+            compression_mode: RisupCompressionMode::Gzip,
+        })
+        .unwrap();
+        unpack_bytes_to_dir("risup", "role2_preset", &risup_bytes, &risup_ws).unwrap();
+        let pdoc = load_workspace(&risup_ws).unwrap();
+        assert_eq!(pdoc.prompts[0].role2.as_deref(), Some("user"));
+        assert_eq!(pdoc.prompts[0].default_text.as_deref(), Some("Stay vivid"));
+        assert!(
+            pdoc.prompts[0].extra.is_empty(),
+            "role2 should be promoted out of extra: {:?}",
+            pdoc.prompts[0].extra
+        );
+        let risup_rep =
+            verify_archive_bytes_roundtrip("risup", "role2_preset.risup", &risup_bytes).unwrap();
+        assert!(risup_rep.ok, "risup drifts: {:?}", risup_rep.drifts);
+    }
 }

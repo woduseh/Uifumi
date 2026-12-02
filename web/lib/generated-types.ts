@@ -232,6 +232,7 @@ export interface PromptBlockItem {
   type: string;
   type2?: string;
   role?: string;
+  role2?: string;
   name?: string;
   inner_format?: string;
   default_text?: string;
