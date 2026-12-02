@@ -2,7 +2,10 @@ use crate::{
     cbs::{analyze_cbs, Severity},
     codec_charx::normalize_regex_type,
     lua_analysis::{analyze_lua_detailed, LuaVarWritePattern},
-    simulate::{compile_cached_regex, parse_default_toggles, parse_default_vars},
+    simulate::{
+        compile_cached_regex, parse_default_toggles, parse_default_vars, parse_lore_decorators,
+        parse_lore_regex_spec,
+    },
     workspace::{load_workspace, ArtifactKind, WorkspaceDocument},
     Result,
 };
@@ -1307,9 +1310,37 @@ fn diagnose_document_inner(
                 cache.as_deref_mut(),
                 &mut acc,
             );
+            let parsed_decs = parse_lore_decorators(&lore.content);
+            for (dec_line, dec_name) in parsed_decs.unknown {
+                acc.findings.push(DiagnosticFinding {
+                    section: "lore".into(),
+                    code: "lore.unknown-decorator".into(),
+                    severity: Severity::Warning,
+                    file: file.clone(),
+                    line: dec_line,
+                    column: 1,
+                    message: format!(
+                        "알 수 없는 RisuAI 로어북 데코레이터 '@@{dec_name}'입니다(데코레이터 이름은 대소문자를 구분합니다)."
+                    ),
+                });
+            }
             if lore.use_regex {
                 if !lore.keys.trim().is_empty() {
-                    if let Err(err) = compile_cached_regex(lore.keys.trim(), "i") {
+                    let (pat, flags, is_literal) = parse_lore_regex_spec(&lore.keys);
+                    if is_literal {
+                        if let Some(msg) = validate_js_regex_flags(&flags) {
+                            acc.findings.push(DiagnosticFinding {
+                                section: "lore".into(),
+                                code: "lore.invalid-regex".into(),
+                                severity: Severity::Error,
+                                file: file.clone(),
+                                line: 1,
+                                column: 1,
+                                message: format!("로어북 정규식 키워드 플래그 오류: {msg}"),
+                            });
+                        }
+                    }
+                    if let Err(err) = compile_cached_regex(pat, &flags) {
                         acc.findings.push(DiagnosticFinding {
                             section: "lore".into(),
                             code: "lore.invalid-regex".into(),
@@ -1322,7 +1353,21 @@ fn diagnose_document_inner(
                     }
                 }
                 if lore.selective && !lore.secondary_keys.trim().is_empty() {
-                    if let Err(err) = compile_cached_regex(lore.secondary_keys.trim(), "i") {
+                    let (pat, flags, is_literal) = parse_lore_regex_spec(&lore.secondary_keys);
+                    if is_literal {
+                        if let Some(msg) = validate_js_regex_flags(&flags) {
+                            acc.findings.push(DiagnosticFinding {
+                                section: "lore".into(),
+                                code: "lore.invalid-regex".into(),
+                                severity: Severity::Error,
+                                file: file.clone(),
+                                line: 1,
+                                column: 1,
+                                message: format!("로어북 보조 정규식 키워드 플래그 오류: {msg}"),
+                            });
+                        }
+                    }
+                    if let Err(err) = compile_cached_regex(pat, &flags) {
                         acc.findings.push(DiagnosticFinding {
                             section: "lore".into(),
                             code: "lore.invalid-regex".into(),
@@ -1878,5 +1923,59 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "lore.broad-short-key" && f.severity == Severity::Info));
+    }
+
+    #[test]
+    fn diagnoses_unknown_lore_decorators_regex_literals_and_cbs_declare() {
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            first_message: "{{declare::declared_flag}}{{getvar::declared_flag}}".into(),
+            lorebook: vec![
+                LorebookItem {
+                    file_path: "lorebook/dec.md".into(),
+                    comment: "dec".into(),
+                    keys: r"/\bhero\b/i".into(),
+                    use_regex: true,
+                    mode: "normal".into(),
+                    content: "@@depth 0\n@@Depth 3\nBody".into(),
+                    ..Default::default()
+                },
+                LorebookItem {
+                    file_path: "lorebook/badflag.md".into(),
+                    comment: "badflag".into(),
+                    keys: r"/\bhero\b/xz".into(),
+                    use_regex: true,
+                    mode: "normal".into(),
+                    content: "Body".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let rep = diagnose_document(&doc);
+        assert!(
+            !rep.findings
+                .iter()
+                .any(|f| f.code == "vars.undefined-read"),
+            "declared_flag should not be flagged undefined: {:?}",
+            rep.findings
+        );
+        let dec_warns: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.code == "lore.unknown-decorator")
+            .collect();
+        assert_eq!(dec_warns.len(), 1);
+        assert_eq!(dec_warns[0].line, 2);
+        assert!(dec_warns[0].message.contains("@@Depth"));
+
+        let rx_errs: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.code == "lore.invalid-regex")
+            .collect();
+        assert_eq!(rx_errs.len(), 1);
+        assert_eq!(rx_errs[0].file, "lorebook/badflag.md");
     }
 }

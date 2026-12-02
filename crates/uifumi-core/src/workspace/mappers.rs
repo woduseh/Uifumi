@@ -283,6 +283,7 @@ pub(crate) fn parse_prompt_blocks(raw: &[Value]) -> Vec<PromptBlockItem> {
                 "type",
                 "type2",
                 "role",
+                "role2",
                 "name",
                 "text",
                 "innerFormat",
@@ -311,6 +312,10 @@ pub(crate) fn parse_prompt_blocks(raw: &[Value]) -> Vec<PromptBlockItem> {
                     .map(|s| s.to_string()),
                 role: obj
                     .get("role")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string()),
+                role2: obj
+                    .get("role2")
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string()),
                 name: obj
@@ -350,6 +355,9 @@ pub(crate) fn prompt_block_to_value(item: &PromptBlockItem) -> Value {
     }
     if let Some(ref v) = item.role {
         map.insert("role".into(), Value::String(v.clone()));
+    }
+    if let Some(ref v) = item.role2 {
+        map.insert("role2".into(), Value::String(v.clone()));
     }
     if let Some(ref v) = item.name {
         map.insert("name".into(), Value::String(v.clone()));

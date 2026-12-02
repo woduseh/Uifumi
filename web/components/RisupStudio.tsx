@@ -31,6 +31,8 @@ const PROMPT_TYPE_LABELS: Record<string, string> = {
   cache: '캐시',
 };
 
+const SLOT_ROLE2_TYPES = new Set(['persona', 'description', 'authornote', 'memory']);
+
 interface RisupStudioProps {
   doc: WorkspaceDocument;
   mode: 'prompts' | 'toggles';
@@ -463,7 +465,12 @@ export function RisupStudio({
                   </span>
                   <span className="list-item-sub">
                     {PROMPT_TYPE_LABELS[item.type] ?? item.type}
-                    {item.role ? ` · ${item.role}` : ''}
+                    {(() => {
+                      const effectiveRole = SLOT_ROLE2_TYPES.has(item.type)
+                        ? (item.role2 ?? item.role)
+                        : item.role;
+                      return effectiveRole ? ` · ${effectiveRole}` : '';
+                    })()}
                   </span>
                 </div>
                 <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
@@ -538,16 +545,26 @@ export function RisupStudio({
                   />
                 </div>
                 <div className="field-row">
-                  <label htmlFor="pr-role">역할 (Role)</label>
+                  <label htmlFor="pr-role">
+                    {SLOT_ROLE2_TYPES.has(active.type) ? '역할 (role2)' : '역할 (Role)'}
+                  </label>
                   <Select
                     id="pr-role"
-                    value={active.role ?? 'system'}
+                    value={
+                      SLOT_ROLE2_TYPES.has(active.type)
+                        ? (active.role2 ?? active.role ?? 'system')
+                        : (active.role ?? 'system')
+                    }
                     options={[
                       { value: 'system', label: 'system' },
                       { value: 'user', label: 'user' },
                       { value: 'bot', label: 'bot' },
                     ]}
-                    onChange={(val) => updateActive({ role: val })}
+                    onChange={(val) =>
+                      SLOT_ROLE2_TYPES.has(active.type)
+                        ? updateActive({ role2: val })
+                        : updateActive({ role: val })
+                    }
                   />
                 </div>
                 <div className="field-row">
@@ -565,6 +582,32 @@ export function RisupStudio({
                 </div>
               </div>
             </div>
+
+            {active.type === 'authornote' && (
+              <div
+                className="props-panel"
+                style={{ gridTemplateColumns: 'minmax(0, 1fr)', borderTop: 'none' }}
+              >
+                <div className="field-row">
+                  <label htmlFor="pr-default-text">
+                    기본 작가 노트 (defaultText · 입력 없을 때 대체)
+                  </label>
+                  <textarea
+                    id="pr-default-text"
+                    className="text-input mono"
+                    rows={2}
+                    style={{ height: 'auto', padding: '8px 10px', resize: 'vertical' }}
+                    value={active.default_text ?? ''}
+                    onChange={(e) =>
+                      updateActive({
+                        default_text: e.target.value === '' ? undefined : e.target.value,
+                      })
+                    }
+                    placeholder="작가 노트가 비어 있을 때 대신 삽입할 기본 텍스트"
+                  />
+                </div>
+              </div>
+            )}
 
             {(active.inner_format !== undefined ||
               ['description', 'persona', 'lorebook', 'memory', 'authornote'].includes(

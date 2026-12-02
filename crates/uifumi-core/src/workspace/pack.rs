@@ -161,10 +161,25 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
             "creator".into(),
             Value::String(doc.manifest.creator.clone()),
         );
-        data.insert(
-            "character_version".into(),
-            Value::String(doc.manifest.version.clone()),
-        );
+        let char_ver_val = if raw.present_keys.contains("card.character_version.number") {
+            doc.manifest
+                .version
+                .parse::<i64>()
+                .ok()
+                .map(|n| Value::Number(n.into()))
+                .or_else(|| {
+                    doc.manifest
+                        .version
+                        .parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                        .map(Value::Number)
+                })
+                .unwrap_or_else(|| Value::String(doc.manifest.version.clone()))
+        } else {
+            Value::String(doc.manifest.version.clone())
+        };
+        data.insert("character_version".into(), char_ver_val);
         data.insert(
             "tags".into(),
             Value::Array(

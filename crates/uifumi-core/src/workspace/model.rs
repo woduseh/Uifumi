@@ -681,6 +681,9 @@ pub struct PromptBlockItem {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
+    pub role2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -715,6 +718,8 @@ pub(crate) struct PromptFrontmatterRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub role2: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inner_format: Option<&'a str>,
@@ -737,6 +742,7 @@ impl PromptBlockItem {
             block_type: &self.block_type,
             type2: self.type2.as_deref(),
             role: self.role.as_deref(),
+            role2: self.role2.as_deref(),
             name: self.name.as_deref(),
             inner_format: self.inner_format.as_deref(),
             default_text: self.default_text.as_deref(),
@@ -766,6 +772,8 @@ pub(crate) struct PromptFrontmatter {
     pub type2: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role2: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -803,6 +811,7 @@ impl PromptFrontmatter {
             block_type: self.block_type,
             type2: self.type2,
             role: self.role,
+            role2: self.role2,
             name: self.name,
             inner_format: self.inner_format,
             default_text: self.default_text,

@@ -666,7 +666,7 @@ pub(crate) fn collect_macro_var_refs<'a>(
     }
     let meta = match func.as_str() {
         "getvar" | "var" => Some((CbsRefKind::ChatVar, "read")),
-        "setvar" | "setdefaultvar" => Some((CbsRefKind::ChatVar, "write")),
+        "setvar" | "setdefaultvar" | "declare" => Some((CbsRefKind::ChatVar, "write")),
         "addvar" => Some((CbsRefKind::ChatVar, "update")),
         "gettempvar" | "tempvar" => Some((CbsRefKind::TempVar, "read")),
         "settempvar" => Some((CbsRefKind::TempVar, "write")),

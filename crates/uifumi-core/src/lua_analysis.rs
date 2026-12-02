@@ -296,7 +296,11 @@ impl Visitor for LuaCallbackDetector {
             return;
         }
         if let Prefix::Name(tok) = call.prefix() {
-            if tok.token().to_string() == "listenEdit" {
+            let name = tok.token().to_string();
+            if matches!(
+                name.as_str(),
+                "listenEdit" | "uikobo_chain" | "uikobo_route_button"
+            ) {
                 self.found = true;
             }
         }
@@ -335,15 +339,18 @@ impl Visitor for LuaCallbackDetector {
                     if let Prefix::Name(prefix_tok) = var_expr.prefix() {
                         if prefix_tok.token().to_string() == "_G" {
                             let mut suffixes = var_expr.suffixes();
-                            if let (
-                                Some(Suffix::Index(Index::Dot { name, .. })),
-                                None,
-                            ) = (suffixes.next(), suffixes.next())
-                            {
-                                if is_risu_callback_name(&name.token().to_string()) {
+                            match (suffixes.next(), suffixes.next()) {
+                                (Some(Suffix::Index(Index::Dot { name, .. })), None)
+                                    if is_risu_callback_name(&name.token().to_string()) =>
+                                {
                                     self.found = true;
                                     return;
                                 }
+                                (Some(Suffix::Index(Index::Brackets { .. })), None) => {
+                                    self.found = true;
+                                    return;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -354,7 +361,30 @@ impl Visitor for LuaCallbackDetector {
     }
 }
 
-pub fn registers_lua_callbacks(code: &str) -> bool {
+// External constraint: Windows MSVC default main-thread stack is 1 MB; full-moon's recursive AST
+// parser can overflow 1 MB on real 30 KB+ Lua scripts when invoked beneath deep call stacks.
+const LUA_PARSER_STACK_BYTES: usize = 16 * 1024 * 1024;
+const LUA_PARSER_THREAD_THRESHOLD: usize = 1024;
+
+fn run_with_lua_parser_stack<T: Send>(code: &str, f: fn(&str) -> T) -> T {
+    if code.len() < LUA_PARSER_THREAD_THRESHOLD {
+        return f(code);
+    }
+    std::thread::scope(|scope| {
+        match std::thread::Builder::new()
+            .name("uifumi-lua-ast".into())
+            .stack_size(LUA_PARSER_STACK_BYTES)
+            .spawn_scoped(scope, move || f(code))
+        {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            Err(_) => f(code),
+        }
+    })
+}
+
+fn registers_lua_callbacks_inner(code: &str) -> bool {
     let Ok(ast) = full_moon::parse(code) else {
         return false;
     };
@@ -363,7 +393,11 @@ pub fn registers_lua_callbacks(code: &str) -> bool {
     detector.found
 }
 
-pub fn analyze_lua_vars(code: &str) -> Result<Vec<LuaVarHit>, Vec<full_moon::Error>> {
+pub fn registers_lua_callbacks(code: &str) -> bool {
+    run_with_lua_parser_stack(code, registers_lua_callbacks_inner)
+}
+
+fn analyze_lua_vars_inner(code: &str) -> Result<Vec<LuaVarHit>, Vec<full_moon::Error>> {
     let ast = full_moon::parse(code)?;
     let mut collector = LuaVarCollector {
         source: code,
@@ -374,7 +408,11 @@ pub fn analyze_lua_vars(code: &str) -> Result<Vec<LuaVarHit>, Vec<full_moon::Err
     Ok(collector.hits)
 }
 
-pub fn analyze_lua_detailed(code: &str) -> Result<LuaAnalysisReport, Vec<LuaSyntaxError>> {
+pub fn analyze_lua_vars(code: &str) -> Result<Vec<LuaVarHit>, Vec<full_moon::Error>> {
+    run_with_lua_parser_stack(code, analyze_lua_vars_inner)
+}
+
+fn analyze_lua_detailed_inner(code: &str) -> Result<LuaAnalysisReport, Vec<LuaSyntaxError>> {
     let ast = full_moon::parse(code)
         .map_err(|errs| errs.iter().map(lua_error_location).collect::<Vec<_>>())?;
     let mut collector = LuaVarCollector {
@@ -387,6 +425,10 @@ pub fn analyze_lua_detailed(code: &str) -> Result<LuaAnalysisReport, Vec<LuaSynt
         hits: collector.hits,
         dynamic_writes: collector.dynamic_writes,
     })
+}
+
+pub fn analyze_lua_detailed(code: &str) -> Result<LuaAnalysisReport, Vec<LuaSyntaxError>> {
+    run_with_lua_parser_stack(code, analyze_lua_detailed_inner)
 }
 
 pub fn analyze_lua(code: &str) -> Result<Vec<LuaVarHit>, Vec<LuaSyntaxError>> {
@@ -541,5 +583,28 @@ mod tests {
         let errs = analyze_lua(bad).unwrap_err();
         assert!(!errs.is_empty());
         assert!(errs[0].line >= 3, "expected error at line >= 3, got {:?}", errs[0]);
+    }
+
+    #[test]
+    fn large_nested_lua_script_does_not_overflow_one_mb_stack_thread() {
+        let mut script = String::from("local function dispatch(id, k)\n  if k == 0 then\n    setChatVar(id, 'v0', '0')\n");
+        for i in 1..=220 {
+            script.push_str(&format!(
+                "  elseif k == {i} then\n    local s = 'a' .. 'b' .. 'c' .. 'd' .. 'e' .. tostring({i})\n    setChatVar(id, 'v', s)\n"
+            ));
+        }
+        script.push_str("  end\nend\nuikobo_chain('onOutput', function(id, data) dispatch(id, 1); return data end)\n");
+        assert!(script.len() > 20_000);
+
+        let handle = std::thread::Builder::new()
+            .name("test-1mb-stack".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                assert!(registers_lua_callbacks(&script));
+                let report = analyze_lua_detailed(&script).unwrap();
+                assert!(!report.hits.is_empty());
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

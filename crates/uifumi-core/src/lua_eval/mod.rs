@@ -337,11 +337,43 @@ pub fn run_sandboxed_lua(
     user_message: &str,
     input_text: &str,
     user_name: &str,
-    mut vars: BTreeMap<String, String>,
+    vars: BTreeMap<String, String>,
     toggles: &BTreeMap<String, String>,
 ) -> LuaRunOutput {
+    run_sandboxed_lua_with_history(
+        doc,
+        event,
+        user_message,
+        input_text,
+        user_name,
+        vars,
+        toggles,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_sandboxed_lua_with_history(
+    doc: &WorkspaceDocument,
+    event: &str,
+    user_message: &str,
+    input_text: &str,
+    user_name: &str,
+    mut vars: BTreeMap<String, String>,
+    toggles: &BTreeMap<String, String>,
+    chat_history: &[crate::simulate::SimChatMessage],
+) -> LuaRunOutput {
     let mut messages = Vec::new();
-    if !doc.first_message.is_empty() {
+    if !chat_history.is_empty() {
+        for msg in chat_history {
+            let role = match msg.role.trim().to_ascii_lowercase().as_str() {
+                "user" => "user",
+                "assistant" | "char" | "bot" | "model" => "char",
+                _ => "system",
+            };
+            messages.push((role.to_string(), msg.content.clone()));
+        }
+    } else if !doc.first_message.is_empty() {
         messages.push(("char".to_string(), doc.first_message.clone()));
     }
     if !user_message.is_empty() {
@@ -443,7 +475,39 @@ pub fn run_sandboxed_lua(
     }
 }
 
+const LUA_VM_STACK_BYTES: usize = 16 * 1024 * 1024;
+const LUA_VM_THREAD_THRESHOLD: usize = 1024;
+
 fn execute_vm(
+    chunks: &[(String, String)],
+    event: &str,
+    user_message: &str,
+    input_text: &str,
+    state: LuaHostState,
+) -> (LuaHostState, Result<String, String>) {
+    let total_bytes: usize = chunks.iter().map(|(_, c)| c.len()).sum();
+    if total_bytes < LUA_VM_THREAD_THRESHOLD {
+        return execute_vm_inner(chunks, event, user_message, input_text, state);
+    }
+    std::thread::scope(|scope| {
+        match std::thread::Builder::new()
+            .name("uifumi-lua-vm".into())
+            .stack_size(LUA_VM_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                execute_vm_inner(chunks, event, user_message, input_text, state)
+            }) {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            Err(e) => (
+                LuaHostState::default(),
+                Err(format!("Lua VM 스레드 생성 실패: {e}")),
+            ),
+        }
+    })
+}
+
+fn execute_vm_inner(
     chunks: &[(String, String)],
     event: &str,
     user_message: &str,
@@ -738,5 +802,61 @@ end)
             "expected instruction limit error, got {:?}",
             out.error
         );
+    }
+
+    #[test]
+    fn multiturn_chat_history_feeds_lua_host_api_and_chatindex_condition() {
+        use crate::simulate::SimChatMessage;
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            lua_triggers: vec![LuaTriggerItem {
+                id: "hist".into(),
+                trigger_id: "hist".into(),
+                name: "history_probe".into(),
+                event: "display".into(),
+                conditions: vec![json!({
+                    "type": "chatindex",
+                    "operator": ">=",
+                    "value": "3"
+                })],
+                content: r#"
+                    local len = getChatLength('id')
+                    local full = getFullChat('id')
+                    local last_u = getUserLastMessage('id')
+                    setChatVar('id', 'seen_len', tostring(len))
+                    setChatVar('id', 'seen_full', tostring(#full))
+                    setChatVar('id', 'seen_last', tostring(last_u))
+                "#
+                .into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let history = vec![
+            SimChatMessage {
+                role: "user".into(),
+                content: "Turn 1".into(),
+            },
+            SimChatMessage {
+                role: "assistant".into(),
+                content: "Turn 2".into(),
+            },
+        ];
+
+        let out = run_sandboxed_lua_with_history(
+            &doc,
+            "editdisplay",
+            "Turn 3",
+            "hello",
+            "User",
+            BTreeMap::new(),
+            &BTreeMap::new(),
+            &history,
+        );
+        assert!(out.error.is_none(), "lua error: {:?}", out.error);
+        assert_eq!(out.vars.get("seen_len").map(String::as_str), Some("3"));
+        assert_eq!(out.vars.get("seen_full").map(String::as_str), Some("3"));
+        assert_eq!(out.vars.get("seen_last").map(String::as_str), Some("Turn 3"));
     }
 }
