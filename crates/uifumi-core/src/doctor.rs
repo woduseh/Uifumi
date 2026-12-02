@@ -213,6 +213,7 @@ fn canonicalize_lore_entry(entry: &Value) -> Value {
                 obj.insert(field.into(), Value::String(joined));
             }
         }
+        obj.remove("__uifumi_ccv3_id_str__");
         if let Some(Value::Object(ext)) = obj.get_mut("extensions") {
             ext.remove("displayIndex");
         }
@@ -240,6 +241,7 @@ fn canonicalize_charx_meta(
     raw_card: &Value,
     raw_module_json: Option<&Value>,
     x_meta: &BTreeMap<String, Value>,
+    compare_module_identity: bool,
 ) -> Value {
     let mut card = normalize_json_lf(raw_card);
     let mod_obj = raw_module_json
@@ -307,10 +309,12 @@ fn canonicalize_charx_meta(
     clean_mod.remove("lorebook");
     clean_mod.remove("regex");
     clean_mod.remove("trigger");
-    clean_mod.remove("id");
-    clean_mod.remove("name");
-    clean_mod.remove("description");
     clean_mod.remove("assets");
+    if !compare_module_identity {
+        clean_mod.remove("id");
+        clean_mod.remove("name");
+        clean_mod.remove("description");
+    }
 
     json!({
         "card": card,
@@ -322,11 +326,15 @@ fn canonicalize_charx_meta(
     })
 }
 
-fn canonicalize_charx(archive: &CharxArchive) -> (Value, BTreeMap<String, String>) {
+fn canonicalize_charx(
+    archive: &CharxArchive,
+    compare_module_identity: bool,
+) -> (Value, BTreeMap<String, String>) {
     let canonical = canonicalize_charx_meta(
         &archive.card,
         archive.module_json.as_ref(),
         &archive.x_meta,
+        compare_module_identity,
     );
 
     let hashed_assets: Vec<(String, String)> = parallel_map(&archive.assets, |a| {
@@ -417,7 +425,7 @@ fn compare_asset_maps(
 fn parse_expected_archive(
     lower_ext: &str,
     bytes: &[u8],
-) -> Result<(ArtifactKind, Value, BTreeMap<String, String>)> {
+) -> Result<(ArtifactKind, Value, BTreeMap<String, String>, bool)> {
     match lower_ext {
         "charx" | "png" | "json" => {
             let parsed = match lower_ext {
@@ -425,13 +433,14 @@ fn parse_expected_archive(
                 "json" => parse_json_card(bytes)?,
                 _ => parse_charx_bytes(bytes)?,
             };
-            let (canon, assets) = canonicalize_charx(&parsed);
-            Ok((ArtifactKind::Charx, canon, assets))
+            let compare_module_identity = parsed.module_json.is_some();
+            let (canon, assets) = canonicalize_charx(&parsed, compare_module_identity);
+            Ok((ArtifactKind::Charx, canon, assets, compare_module_identity))
         }
         "risum" => {
             let parsed = parse_risum(bytes)?;
             let (canon, assets) = canonicalize_risum(&parsed.module_json, &parsed.assets);
-            Ok((ArtifactKind::Risum, canon, assets))
+            Ok((ArtifactKind::Risum, canon, assets, true))
         }
         "risup" => {
             let parsed = parse_risup(bytes)?;
@@ -439,6 +448,7 @@ fn parse_expected_archive(
                 ArtifactKind::Risup,
                 canonicalize_risup(&parsed),
                 BTreeMap::new(),
+                true,
             ))
         }
         _ => Err(UifumiError::Format(format!(
@@ -473,11 +483,17 @@ fn canonicalize_workspace_doc_in_memory(
     workspace_dir: &Path,
     doc: &WorkspaceDocument,
     raw: &RawSidecar,
+    compare_module_identity: bool,
 ) -> Result<(Value, BTreeMap<String, String>)> {
     match doc.kind {
         ArtifactKind::Charx => {
             let (card, module_json) = build_charx_doc_values(doc, raw);
-            let canonical = canonicalize_charx_meta(&card, Some(&module_json), &raw.x_meta);
+            let canonical = canonicalize_charx_meta(
+                &card,
+                Some(&module_json),
+                &raw.x_meta,
+                compare_module_identity,
+            );
 
             let disk_hashes: Vec<Result<(String, String)>> = parallel_map(&doc.assets, |a| {
                 let norm = normalize_zip_path(&a.path);
@@ -576,8 +592,13 @@ pub fn unpack_and_verify_fast(
         "charx" => {
             let (summary, meta) =
                 unpack_charx_file_streaming(source_path, target_dir, fallback_name)?;
-            let expected_json =
-                canonicalize_charx_meta(&meta.card, meta.module_json.as_ref(), &meta.x_meta);
+            let compare_module_identity = meta.module_json.is_some();
+            let expected_json = canonicalize_charx_meta(
+                &meta.card,
+                meta.module_json.as_ref(),
+                &meta.x_meta,
+                compare_module_identity,
+            );
             let mut expected_assets = meta.asset_hashes;
             for e in &meta.extra_entries {
                 expected_assets.insert(
@@ -589,7 +610,12 @@ pub fn unpack_and_verify_fast(
             let doc = load_workspace(target_dir)?;
             let raw = read_raw_sidecar(target_dir);
             let (card, module_json) = build_charx_doc_values(&doc, &raw);
-            let actual_json = canonicalize_charx_meta(&card, Some(&module_json), &raw.x_meta);
+            let actual_json = canonicalize_charx_meta(
+                &card,
+                Some(&module_json),
+                &raw.x_meta,
+                compare_module_identity,
+            );
 
             let disk_paths: HashSet<String> = doc
                 .assets
@@ -684,12 +710,12 @@ pub fn unpack_and_verify_fast(
             } else {
                 parse_json_card(&bytes)?
             };
-            let (expected_json, expected_assets) = canonicalize_charx(&archive);
+            let (expected_json, expected_assets) = canonicalize_charx(&archive, false);
             let summary = unpack_charx_archive(archive, target_dir, fallback_name)?;
             let doc = load_workspace(target_dir)?;
             let raw = read_raw_sidecar(target_dir);
             let (actual_json, actual_assets) =
-                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw)?;
+                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw, false)?;
             let report = compare_canonical(
                 ArtifactKind::Charx,
                 &source_path.display().to_string(),
@@ -708,7 +734,7 @@ pub fn unpack_and_verify_fast(
             let doc = load_workspace(target_dir)?;
             let raw = read_raw_sidecar(target_dir);
             let (actual_json, actual_assets) =
-                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw)?;
+                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw, true)?;
             let report = compare_canonical(
                 ArtifactKind::Risup,
                 &source_path.display().to_string(),
@@ -731,11 +757,12 @@ fn compare_repacked_bytes(
     expected_json: &Value,
     expected_assets: &BTreeMap<String, String>,
     repacked_bytes: &[u8],
+    compare_module_identity: bool,
 ) -> Result<RoundtripReport> {
     let (actual_json, actual_assets) = match kind {
         ArtifactKind::Charx => {
             let reparsed = parse_charx_bytes(repacked_bytes)?;
-            canonicalize_charx(&reparsed)
+            canonicalize_charx(&reparsed, compare_module_identity)
         }
         ArtifactKind::Risum => {
             let reparsed = parse_risum(repacked_bytes)?;
@@ -764,14 +791,22 @@ pub fn verify_archive_bytes_roundtrip(
 ) -> Result<RoundtripReport> {
     let lower_ext = ext.trim_start_matches('.').to_ascii_lowercase();
     let stage = tempfile::Builder::new().prefix("uifumi_doctor_").tempdir()?;
-    let (kind, expected_json, expected_assets) = parse_expected_archive(&lower_ext, bytes)?;
+    let (kind, expected_json, expected_assets, compare_module_identity) =
+        parse_expected_archive(&lower_ext, bytes)?;
 
     unpack_bytes_to_dir(&lower_ext, "doctor_probe", bytes, stage.path())?;
     let loaded = load_workspace(stage.path())?;
     save_workspace(stage.path(), &loaded)?;
     let (_, _, repacked_bytes) = pack_to_bytes(stage.path())?;
 
-    compare_repacked_bytes(kind, label, &expected_json, &expected_assets, &repacked_bytes)
+    compare_repacked_bytes(
+        kind,
+        label,
+        &expected_json,
+        &expected_assets,
+        &repacked_bytes,
+        compare_module_identity,
+    )
 }
 
 pub fn verify_unpacked_roundtrip(
@@ -785,11 +820,16 @@ pub fn verify_unpacked_roundtrip(
         .unwrap_or("")
         .trim_start_matches('.')
         .to_ascii_lowercase();
-    let (kind, expected_json, expected_assets) = parse_expected_archive(&lower_ext, &bytes)?;
+    let (kind, expected_json, expected_assets, compare_module_identity) =
+        parse_expected_archive(&lower_ext, &bytes)?;
     let doc = load_workspace(unpacked_dir)?;
     let raw = read_raw_sidecar(unpacked_dir);
-    let (actual_json, actual_assets) =
-        canonicalize_workspace_doc_in_memory(unpacked_dir, &doc, &raw)?;
+    let (actual_json, actual_assets) = canonicalize_workspace_doc_in_memory(
+        unpacked_dir,
+        &doc,
+        &raw,
+        compare_module_identity,
+    )?;
     Ok(compare_canonical(
         kind,
         &source_path.display().to_string(),
@@ -1141,5 +1181,225 @@ mod tests {
         let tampered = verify_unpacked_roundtrip(&src_charx, &dst_dir).unwrap();
         assert!(!tampered.ok);
         assert_eq!(tampered.asset_mismatches.len(), 1);
+    }
+
+    #[test]
+    fn charx_manifest_module_id_and_namespace_write_back_and_doctor_detects_drift() {
+        let stage = tempfile::tempdir().unwrap();
+        let src = stage.path().join("orig.charx");
+        let ws = stage.path().join("ws");
+
+        let archive = CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": { "name": "ModMetaBot", "description": "d", "first_mes": "hi" }
+            }),
+            module_json: Some(json!({
+                "type": "risuModule",
+                "module": {
+                    "name": "ModMetaBot Module",
+                    "description": "Original Module",
+                    "id": "orig-mod-id",
+                    "namespace": "orig-ns",
+                    "lorebook": [],
+                    "regex": [],
+                    "trigger": [],
+                    "assets": []
+                }
+            })),
+            risum_assets: vec![],
+            assets: vec![],
+            x_meta: BTreeMap::new(),
+            extra_entries: vec![],
+        };
+        let bytes = build_charx_bytes(&archive).unwrap();
+        fs::write(&src, &bytes).unwrap();
+
+        let (_, mut doc, rt) = unpack_and_verify_fast(&src, &ws).unwrap();
+        assert!(rt.ok, "drifts: {:?}", rt.drifts);
+        assert_eq!(doc.manifest.module_id.as_deref(), Some("orig-mod-id"));
+        assert_eq!(doc.manifest.module_namespace.as_deref(), Some("orig-ns"));
+
+        doc.manifest.module_id = Some("updated-mod-id".into());
+        doc.manifest.module_namespace = Some("updated-ns".into());
+        save_workspace(&ws, &doc).unwrap();
+
+        let (_, _, packed) = pack_to_bytes(&ws).unwrap();
+        let reparsed = parse_charx_bytes(&packed).unwrap();
+        let mod_obj = reparsed.module_json.as_ref().unwrap().get("module").unwrap();
+        assert_eq!(mod_obj["id"], json!("updated-mod-id"));
+        assert_eq!(mod_obj["namespace"], json!("updated-ns"));
+
+        let drifted = verify_unpacked_roundtrip(&src, &ws).unwrap();
+        assert!(!drifted.ok);
+        assert!(drifted.drifts.iter().any(|d| d.pointer == "/module_extras/id"));
+        assert!(drifted.drifts.iter().any(|d| d.pointer == "/module_extras/namespace"));
+    }
+
+    #[test]
+    fn pack_to_bytes_is_deterministic_for_charx_and_risum() {
+        let stage = tempfile::tempdir().unwrap();
+        let json_ws = stage.path().join("json_ws");
+        let card = json!({
+            "spec": "chara_card_v3",
+            "spec_version": "3.0",
+            "data": { "name": "DetBot", "description": "desc", "first_mes": "hi" }
+        });
+        unpack_bytes_to_dir("json", "det", &serde_json::to_vec(&card).unwrap(), &json_ws).unwrap();
+        let (_, _, b1) = pack_to_bytes(&json_ws).unwrap();
+        let (_, _, b2) = pack_to_bytes(&json_ws).unwrap();
+        assert_eq!(b1, b2);
+
+        let risum_ws = stage.path().join("risum_ws");
+        let mod_doc = json!({
+            "type": "risuModule",
+            "module": {
+                "name": "DetMod",
+                "description": "d",
+                "lorebook": [],
+                "regex": [],
+                "trigger": [],
+                "assets": []
+            }
+        });
+        let raw_risum = build_risum(&mod_doc, &[]).unwrap();
+        unpack_bytes_to_dir("risum", "detmod", &raw_risum, &risum_ws).unwrap();
+        let (_, _, r1) = pack_to_bytes(&risum_ws).unwrap();
+        let (_, _, r2) = pack_to_bytes(&risum_ws).unwrap();
+        assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn ccv3_lore_preserves_ids_and_custom_extensions_without_default_frontmatter_bloat() {
+        let stage = tempfile::tempdir().unwrap();
+        let ws = stage.path().join("ccv3_ws");
+        let card = json!({
+            "spec": "chara_card_v3",
+            "spec_version": "3.0",
+            "data": {
+                "name": "LoreIdBot",
+                "description": "desc",
+                "first_mes": "hi",
+                "character_book": {
+                    "entries": [
+                        {
+                            "id": "550e8400-e29b-41d4-a716-446655440000",
+                            "keys": ["castle"],
+                            "secondary_keys": [],
+                            "comment": "UUID Entry",
+                            "content": "Stone walls.",
+                            "enabled": true,
+                            "insertion_order": 100,
+                            "constant": false,
+                            "selective": false,
+                            "position": "before_char",
+                            "use_regex": false,
+                            "extensions": {
+                                "depth": 0,
+                                "selectiveLogic": 0,
+                                "addMemo": true,
+                                "excludeRecursion": true,
+                                "displayIndex": 99,
+                                "probability": 100,
+                                "useProbability": true,
+                                "group": "",
+                                "groupOverride": false,
+                                "groupWeight": 100,
+                                "scanDepth": 3,
+                                "caseSensitive": null,
+                                "matchWholeWords": null,
+                                "useGroupScoring": null,
+                                "automationId": "",
+                                "role": null,
+                                "vectorized": false
+                            }
+                        },
+                        {
+                            "id": 42,
+                            "keys": ["sword"],
+                            "secondary_keys": [],
+                            "comment": "Int Entry",
+                            "content": "Sharp blade.",
+                            "enabled": true,
+                            "insertion_order": 100,
+                            "constant": false,
+                            "selective": false,
+                            "position": "before_char",
+                            "use_regex": false,
+                            "extensions": {
+                                "depth": 0,
+                                "selectiveLogic": 0,
+                                "addMemo": true,
+                                "excludeRecursion": false,
+                                "probability": 100,
+                                "useProbability": true,
+                                "group": "",
+                                "groupOverride": false,
+                                "groupWeight": 100,
+                                "scanDepth": null,
+                                "caseSensitive": null,
+                                "matchWholeWords": null,
+                                "useGroupScoring": null,
+                                "automationId": "",
+                                "role": null,
+                                "vectorized": false
+                            }
+                        },
+                        {
+                            "id": "0",
+                            "keys": ["shield"],
+                            "secondary_keys": [],
+                            "comment": "NumStr Entry",
+                            "content": "Iron shield.",
+                            "enabled": true,
+                            "insertion_order": 100,
+                            "constant": false,
+                            "selective": false,
+                            "position": "before_char",
+                            "use_regex": false
+                        }
+                    ]
+                }
+            }
+        });
+        let raw_json = serde_json::to_vec(&card).unwrap();
+        unpack_bytes_to_dir("json", "loreid", &raw_json, &ws).unwrap();
+
+        let doc = load_workspace(&ws).unwrap();
+        assert_eq!(doc.lorebook.len(), 3);
+        let uuid_ext = doc.lorebook[0]
+            .extra
+            .get("extensions")
+            .and_then(|v| v.as_object())
+            .expect("non-default extensions preserved");
+        assert_eq!(uuid_ext.len(), 2);
+        assert_eq!(uuid_ext.get("excludeRecursion"), Some(&json!(true)));
+        assert_eq!(uuid_ext.get("scanDepth"), Some(&json!(3)));
+        assert!(
+            doc.lorebook[1].extra.is_empty(),
+            "default-only CCv3 extensions must not pollute frontmatter extra: {:?}",
+            doc.lorebook[1].extra
+        );
+
+        let (_, _, packed) = pack_to_bytes(&ws).unwrap();
+        let reparsed = parse_charx_bytes(&packed).unwrap();
+        let entries = reparsed.card["data"]["character_book"]["entries"]
+            .as_array()
+            .unwrap();
+        assert_eq!(entries[0]["id"], json!("550e8400-e29b-41d4-a716-446655440000"));
+        assert_eq!(entries[0]["extensions"]["excludeRecursion"], json!(true));
+        assert_eq!(entries[0]["extensions"]["scanDepth"], json!(3));
+        assert_eq!(entries[1]["id"], json!(42));
+        assert_eq!(entries[2]["id"], json!("0"));
+
+        let mod_entries = reparsed.module_json.unwrap()["module"]["lorebook"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(mod_entries[2].get("__uifumi_ccv3_id_str__").is_none());
+
+        let report = verify_archive_bytes_roundtrip("json", "loreid.json", &raw_json).unwrap();
+        assert!(report.ok, "drifts: {:?}", report.drifts);
     }
 }
