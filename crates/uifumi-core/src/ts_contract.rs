@@ -14,10 +14,15 @@ use crate::{
         DanbooruParams, DiagnoseParams, DiffParams, DoctorParams, FindLinkedWorkspaceParams,
         InitParams, InspectPathParams, ManageAssetsParams, OpenInOsParams, PackParams,
         PatchWorkspaceParams, PatchWorkspaceResponse, ReloadPathsParams, RenameVarParams,
-        ResolvedFilePath, RpcRequest, SaveParams, SimSingleRegexParams, SimulateParams,
-        UimoriListParams, UimoriPullParams, UimoriPushParams, UnpackParams, WorkspaceDirParams,
+        ResolvedFilePath, RpcRequest, RunTestsParams, SaveParams, SimSingleRegexParams,
+        SimulateParams, UimoriListParams, UimoriPullParams, UimoriPushParams, UnpackParams,
+        WorkspaceDirParams,
     },
-    simulate::{ActivatedLore, SimulateRequest, SimulateResult, SimulatedPromptBlock},
+    simulate::{
+        ActivatedLore, CompiledPromptMessage, SimChatMessage, SimulateRequest, SimulateResult,
+        SimulatedPromptBlock,
+    },
+    test_runner::{ScenarioRunReport, TestSuiteReport, TurnRunReport},
     uimori::{
         UimoriDeepLink, UimoriLibraryItem, UimoriLinkState, UimoriPullRequest, UimoriPullResult,
         UimoriPushRequest, UimoriPushResult,
@@ -223,6 +228,7 @@ fn render_generated_types() -> String {
     push_decl::<AssetImportReport>(&mut entries);
     push_decl::<AssetRenameReport>(&mut entries);
     push_decl::<AssetWizardAnalysis>(&mut entries);
+    push_decl::<CompiledPromptMessage>(&mut entries);
     push_decl::<DanbooruParams>(&mut entries);
     push_decl::<DanbooruTag>(&mut entries);
     push_decl::<DiagnoseParams>(&mut entries);
@@ -254,16 +260,21 @@ fn render_generated_types() -> String {
     push_decl::<RoundtripDrift>(&mut entries);
     push_decl::<RoundtripReport>(&mut entries);
     push_decl::<RpcRequest>(&mut entries);
+    push_decl::<RunTestsParams>(&mut entries);
     push_decl::<SaveConflict>(&mut entries);
     push_decl::<SaveParams>(&mut entries);
+    push_decl::<ScenarioRunReport>(&mut entries);
     push_decl::<Severity>(&mut entries);
+    push_decl::<SimChatMessage>(&mut entries);
     push_decl::<SimSingleRegexParams>(&mut entries);
     push_decl::<SimulateParams>(&mut entries);
     push_decl::<SimulateRequest>(&mut entries);
     push_decl::<SimulateResult>(&mut entries);
     push_decl::<SimulatedPromptBlock>(&mut entries);
     push_decl::<TagValidation>(&mut entries);
+    push_decl::<TestSuiteReport>(&mut entries);
     push_decl::<TriggerTrace>(&mut entries);
+    push_decl::<TurnRunReport>(&mut entries);
     push_decl::<UimoriDeepLink>(&mut entries);
     push_decl::<UimoriLibraryItem>(&mut entries);
     push_decl::<UimoriLinkState>(&mut entries);

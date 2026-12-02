@@ -1,6 +1,8 @@
 import {
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  FlaskConical,
   PanelRight,
   PenSquare,
   Play,
@@ -8,12 +10,13 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { doctorTarget, renameVariable, simulateWorkspace } from '../lib/api';
+import { doctorTarget, renameVariable, runWorkspaceTests, simulateWorkspace } from '../lib/api';
 import type {
   DiagnosisReport,
   DiagnosticSeverity,
   RoundtripReport,
   SimulateResult,
+  TestSuiteReport,
   WorkspaceDocument,
 } from '../lib/types';
 import { Select } from './Select';
@@ -66,6 +69,10 @@ export function DiagnosticsWorkspace({
 
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [doctorReport, setDoctorReport] = useState<RoundtripReport | null>(null);
+
+  const [testsBusy, setTestsBusy] = useState(false);
+  const [testReport, setTestReport] = useState<TestSuiteReport | null>(null);
+  const [showCompiledPrompt, setShowCompiledPrompt] = useState(false);
 
   const [renamingVar, setRenamingVar] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -127,6 +134,25 @@ export function DiagnosticsWorkspace({
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
       setDoctorBusy(false);
+    }
+  };
+
+  const handleRunTests = async () => {
+    setTestsBusy(true);
+    try {
+      const rep = await runWorkspaceTests(doc.workspace_dir, doc);
+      setTestReport(rep);
+      if (rep.scenario_count === 0) {
+        onNotify('.uifumi/tests/*.yaml 시나리오 테스트 파일이 없습니다.');
+      } else if (rep.ok) {
+        onNotify(`시나리오 테스트 통과 (${rep.passed_scenarios}/${rep.scenario_count})`);
+      } else {
+        onNotify(`시나리오 테스트 실패 (${rep.failed_scenarios}/${rep.scenario_count} 실패)`, true);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setTestsBusy(false);
     }
   };
 
@@ -195,6 +221,16 @@ export function DiagnosticsWorkspace({
           >
             <PanelRight size={14} />
             <span>우측 독</span>
+          </button>
+          <button
+            type="button"
+            className="btn-subtle"
+            disabled={testsBusy}
+            onClick={() => void handleRunTests()}
+            title="공방 내 .uifumi/tests/*.yaml 멀티턴 시나리오 테스트 실행"
+          >
+            <FlaskConical size={15} />
+            <span className="hide-narrow">{testsBusy ? '테스트 중...' : '시나리오 테스트'}</span>
           </button>
           <button
             type="button"
@@ -298,6 +334,75 @@ export function DiagnosticsWorkspace({
                     {doctorReport.drifts
                       .map((d) => `${d.pointer}: ${d.expected} != ${d.actual}`)
                       .concat(doctorReport.asset_mismatches)
+                      .join('\n')}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {testReport && (
+              <div
+                className="diag-item diag-item-static"
+                style={{
+                  borderColor:
+                    testReport.scenario_count === 0
+                      ? 'var(--line)'
+                      : testReport.ok
+                        ? 'var(--ok)'
+                        : 'var(--danger)',
+                }}
+              >
+                <div className="diag-head">
+                  <span
+                    className={
+                      testReport.scenario_count === 0
+                        ? 'var-jump-label'
+                        : testReport.ok
+                          ? 'diag-sev-ok'
+                          : 'diag-sev-error'
+                    }
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  >
+                    <FlaskConical size={15} style={{ flexShrink: 0 }} />
+                    {testReport.scenario_count === 0 ? (
+                      <span>등록된 시나리오 테스트 없음 (.uifumi/tests/*.yaml)</span>
+                    ) : testReport.ok ? (
+                      <span>
+                        시나리오 테스트 통과 ({testReport.passed_scenarios}/
+                        {testReport.scenario_count} · 파일 {testReport.suite_files.length}개)
+                      </span>
+                    ) : (
+                      <span>
+                        시나리오 테스트 실패 ({testReport.failed_scenarios}/
+                        {testReport.scenario_count} 실패)
+                      </span>
+                    )}
+                  </span>
+                </div>
+                {testReport.scenario_count === 0 ? (
+                  <div
+                    className="regex-output"
+                    style={{ fontSize: 'var(--text-xs)', whiteSpace: 'pre-wrap' }}
+                  >
+                    {
+                      '공방 폴더에 .uifumi/tests/smoke.yaml 파일을 추가하면 멀티턴 변수·로어북·프롬프트 단언을 자동 검증합니다.\n예: scenarios: [{ name: "basic", turns: [{ user: "안녕", expect: { no_unexpanded_cbs: true } }] }]'
+                    }
+                  </div>
+                ) : (
+                  <div className="regex-output" style={{ maxHeight: 200, overflowY: 'auto' }}>
+                    {testReport.scenarios
+                      .map((sc) => {
+                        const head = `${sc.ok ? '[PASS]' : '[FAIL]'} ${sc.name} (${sc.suite_file}) — 턴 ${sc.passed_turns}/${sc.turn_count}`;
+                        if (sc.ok) return head;
+                        const detail = sc.turns
+                          .filter((t) => !t.ok)
+                          .map(
+                            (t) =>
+                              `  Turn ${t.turn_index}${t.name ? ` (${t.name})` : ''}: ${t.failures.join(' / ')}`,
+                          )
+                          .join('\n');
+                        return `${head}\n${detail}`;
+                      })
                       .join('\n')}
                   </div>
                 )}
@@ -577,6 +682,49 @@ export function DiagnosticsWorkspace({
                     {simResult.after_regex || '(출력 없음)'}
                   </div>
                 </div>
+                {simResult.unexpanded_cbs && simResult.unexpanded_cbs.length > 0 && (
+                  <div className="field-row">
+                    <label
+                      className="diag-sev-warning"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                    >
+                      <AlertTriangle size={14} />
+                      <span>미치환 CBS 감지 ({simResult.unexpanded_cbs.length}건)</span>
+                    </label>
+                    <div className="regex-output">{simResult.unexpanded_cbs.join('\n')}</div>
+                  </div>
+                )}
+                {simResult.compiled_messages && simResult.compiled_messages.length > 0 && (
+                  <div className="field-row">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <label>조립된 프롬프트 메시지 ({simResult.compiled_messages.length}건)</label>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-compact"
+                        onClick={() => setShowCompiledPrompt((prev) => !prev)}
+                      >
+                        {showCompiledPrompt ? '접기' : '펼쳐보기'}
+                      </button>
+                    </div>
+                    {showCompiledPrompt && (
+                      <div className="regex-output" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                        {simResult.compiled_messages
+                          .map(
+                            (m) =>
+                              `[${m.role} · ${m.source} · ${m.estimated_tokens} tok]\n${m.content}`,
+                          )
+                          .join('\n\n---\n\n')}
+                      </div>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </div>

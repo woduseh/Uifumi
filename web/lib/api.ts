@@ -16,6 +16,7 @@ import type {
   SaveConflict,
   SimulateRequest,
   SimulateResult,
+  TestSuiteReport,
   UimoriDeepLink,
   UimoriLibraryItem,
   UimoriLinkState,
@@ -294,6 +295,29 @@ export async function simulateWorkspace(
   return callRpc<'simulate_workspace', SimulateResult>('simulate_workspace', {
     workspaceDir,
     request,
+    ...(document ? { document } : {}),
+  });
+}
+
+export async function runWorkspaceTests(
+  workspaceDir: string,
+  document?: WorkspaceDocument,
+  suitePath?: string,
+) {
+  if (document) {
+    const base = confirmedServerDocs.get(workspaceDir);
+    if (base && base.workspace_dir === document.workspace_dir) {
+      const patches = computeWorkspacePatches(base, document);
+      return callRpc<'run_workspace_tests', TestSuiteReport>('run_workspace_tests', {
+        workspaceDir,
+        ...(suitePath ? { suitePath } : {}),
+        ...(patches.length > 0 ? { patches } : {}),
+      });
+    }
+  }
+  return callRpc<'run_workspace_tests', TestSuiteReport>('run_workspace_tests', {
+    workspaceDir,
+    ...(suitePath ? { suitePath } : {}),
     ...(document ? { document } : {}),
   });
 }

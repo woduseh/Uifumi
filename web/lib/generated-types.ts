@@ -45,6 +45,13 @@ export interface AssetWizardAnalysis {
   generated_block: string;
 }
 
+export interface CompiledPromptMessage {
+  role: string;
+  content: string;
+  source: string;
+  estimated_tokens: number;
+}
+
 export interface DanbooruParams {
   query: string;
   category?: string | null;
@@ -309,10 +316,18 @@ export type RpcRequest =
   | { cmd: 'diff_targets'; params: DiffParams }
   | { cmd: 'diagnose_workspace'; params: DiagnoseParams }
   | { cmd: 'simulate_workspace'; params: SimulateParams }
+  | { cmd: 'run_workspace_tests'; params: RunTestsParams }
   | { cmd: 'manage_assets'; params: ManageAssetsParams }
   | { cmd: 'search_danbooru'; params: DanbooruParams }
   | { cmd: 'inspect_dropped_path'; params: InspectPathParams }
   | { cmd: 'open_in_os'; params: OpenInOsParams };
+
+export interface RunTestsParams {
+  workspaceDir: string;
+  suitePath?: string;
+  document?: WorkspaceDocument;
+  patches?: Array<WorkspacePatch>;
+}
 
 export interface SaveConflict {
   path: string;
@@ -329,7 +344,22 @@ export interface SaveParams {
   forcePaths?: Array<string>;
 }
 
+export interface ScenarioRunReport {
+  name: string;
+  suite_file: string;
+  ok: boolean;
+  turn_count: number;
+  passed_turns: number;
+  failed_turns: number;
+  turns: Array<TurnRunReport>;
+}
+
 export type Severity = 'error' | 'warning' | 'info';
+
+export interface SimChatMessage {
+  role: string;
+  content: string;
+}
 
 export interface SimSingleRegexParams {
   rule: RegexItem;
@@ -357,11 +387,19 @@ export interface SimulateRequest {
   prompt_id?: string | null;
   run_lua: boolean;
   lua_event?: string | null;
+  chat_history?: Array<SimChatMessage>;
+  persona_prompt?: string | null;
+  author_note?: string | null;
+  scan_depth?: number | null;
+  enable_recursion?: boolean;
+  seed?: number;
 }
 
 export interface SimulateResult {
   active_lore: Array<ActivatedLore>;
   prompt_blocks?: Array<SimulatedPromptBlock>;
+  compiled_messages?: Array<CompiledPromptMessage>;
+  unexpanded_cbs?: Array<string>;
   before_text: string;
   after_lua: string;
   after_cbs: string;
@@ -393,11 +431,33 @@ export interface TagValidation {
   suggestions: Array<string>;
 }
 
+export interface TestSuiteReport {
+  ok: boolean;
+  suite_files: Array<string>;
+  scenario_count: number;
+  passed_scenarios: number;
+  failed_scenarios: number;
+  scenarios: Array<ScenarioRunReport>;
+}
+
 export interface TriggerTrace {
   name: string;
   event: string;
   executed: boolean;
   reason: string;
+}
+
+export interface TurnRunReport {
+  turn_index: number;
+  name?: string | null;
+  user: string;
+  ok: boolean;
+  failures: Array<string>;
+  after_regex: string;
+  active_lore: Array<string>;
+  resolved_variables: Record<string, string>;
+  estimated_tokens: number;
+  unexpanded_cbs: Array<string>;
 }
 
 export interface UimoriDeepLink {

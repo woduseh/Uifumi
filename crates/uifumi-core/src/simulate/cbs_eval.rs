@@ -1,16 +1,44 @@
-use crate::cbs::{
-    normalize_fn, parse_cbs_cst, segment_is_plain_ident, CbsNode, MacroSegment,
+use crate::{
+    cbs::{normalize_fn, parse_cbs_cst, segment_is_plain_ident, CbsNode, MacroSegment},
+    simulate::SimChatMessage,
 };
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-pub(crate) struct CbsCtx<'a> {
+pub(crate) struct CbsEnv<'a> {
     pub char_name: &'a str,
     pub user_name: &'a str,
+    pub char_desc: &'a str,
+    pub persona: &'a str,
+    pub ai_model: &'a str,
+    pub max_context: i64,
+    pub chat_history: &'a [SimChatMessage],
+    pub current_message: &'a str,
+    pub default_slot: &'a str,
+    pub seed: u64,
+    pub call_counter: &'a mut u64,
+}
+
+pub(crate) struct CbsCtx<'a> {
+    pub env: CbsEnv<'a>,
     pub vars: &'a mut BTreeMap<String, String>,
     pub temp_vars: &'a mut BTreeMap<String, String>,
     pub toggles: &'a BTreeMap<String, String>,
     pub slots: BTreeMap<String, String>,
     pub default_slot: String,
+}
+
+pub(crate) fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn next_seeded_u64(seed: u64, counter: &mut u64, salt: u64) -> u64 {
+    let c = *counter;
+    *counter = counter.wrapping_add(1);
+    splitmix64(seed ^ c.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt)
 }
 
 fn is_truthy(val: &str) -> bool {
@@ -32,6 +60,114 @@ pub(crate) fn format_number(n: f64) -> String {
         let s = format!("{n:.6}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
+}
+
+fn is_assistant_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "assistant" | "char" | "bot" | "model"
+    )
+}
+
+fn is_user_role(role: &str) -> bool {
+    role.trim().eq_ignore_ascii_case("user")
+}
+
+fn format_previous_chat_log(ctx: &CbsCtx<'_>, limit: Option<usize>) -> String {
+    let mut rows: Vec<(&str, &str)> = ctx
+        .env
+        .chat_history
+        .iter()
+        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .collect();
+    if !ctx.env.current_message.is_empty() {
+        rows.push(("user", ctx.env.current_message));
+    }
+    let slice = match limit {
+        Some(n) if n < rows.len() => &rows[rows.len() - n..],
+        _ => &rows[..],
+    };
+    slice
+        .iter()
+        .map(|(role, content)| {
+            let speaker = if is_user_role(role) {
+                ctx.env.user_name
+            } else if is_assistant_role(role) {
+                ctx.env.char_name
+            } else {
+                "System"
+            };
+            format!("{speaker}: {content}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn eval_dice_expr(spec: &str, seed: u64, counter: &mut u64) -> i64 {
+    let trimmed = spec.trim().to_ascii_lowercase();
+    let (count, sides) = if trimmed.is_empty() {
+        (1u32, 20u64)
+    } else if let Some((lhs, rhs)) = trimmed.split_once('d') {
+        let n = if lhs.trim().is_empty() {
+            1
+        } else {
+            lhs.trim().parse::<u32>().unwrap_or(1)
+        }
+        .clamp(1, 100);
+        let m = rhs.trim().parse::<u64>().unwrap_or(20).clamp(1, 100_000);
+        (n, m)
+    } else {
+        let m = trimmed.parse::<u64>().unwrap_or(20).clamp(1, 100_000);
+        (1, m)
+    };
+    let eff_seed = if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    };
+    let mut total = 0i64;
+    for _ in 0..count {
+        total += (next_seeded_u64(eff_seed, counter, 0x4449_4345) % sides + 1) as i64;
+    }
+    total
+}
+
+fn json_val_to_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_json_array(raw: &str) -> Vec<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+        return arr;
+    }
+    if trimmed.contains("::") {
+        return trimmed
+            .split("::")
+            .map(|s| Value::String(s.trim().to_string()))
+            .filter(|v| !v.as_str().unwrap_or("").is_empty())
+            .collect();
+    }
+    trimmed
+        .split(',')
+        .map(|s| Value::String(s.trim().to_string()))
+        .filter(|v| !v.as_str().unwrap_or("").is_empty())
+        .collect()
+}
+
+fn parse_json_object(raw: &str) -> Map<String, Value> {
+    let trimmed = raw.trim();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        return map;
+    }
+    Map::new()
 }
 
 fn trim_when_branch(s: &str, keep: bool) -> &str {
@@ -449,29 +585,10 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                         .map(|(a, b)| (a.trim(), b.trim()))
                         .unwrap_or((spec, ""));
                     let evaluated_list = eval_cbs_with_ctx(list_expr, ctx);
-                    let items: Vec<String> =
-                        if let Ok(serde_json::Value::Array(arr)) =
-                            serde_json::from_str::<serde_json::Value>(evaluated_list.trim())
-                        {
-                            arr.into_iter()
-                                .map(|v| match v {
-                                    serde_json::Value::String(s) => s,
-                                    other => other.to_string(),
-                                })
-                                .collect()
-                        } else if evaluated_list.contains("::") {
-                            evaluated_list
-                                .split("::")
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect()
-                        } else {
-                            evaluated_list
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect()
-                        };
+                    let items: Vec<String> = parse_json_array(&evaluated_list)
+                        .into_iter()
+                        .map(|v| json_val_to_str(&v))
+                        .collect();
                     let prev_default = ctx.default_slot.clone();
                     let prev_named = if !var_name.is_empty() {
                         ctx.slots.get(var_name).cloned()
@@ -507,189 +624,454 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                 out.push_str(span.slice(text));
                 return;
             }
-            let inner = inner_span.slice(text).trim();
-            let lower = inner.to_ascii_lowercase();
-            match lower.as_str() {
-                "char" => out.push_str(ctx.char_name),
-                "user" => out.push_str(ctx.user_name),
-                "blank" => {}
-                "br" | "newline" => out.push('\n'),
-                "slot" => out.push_str(&ctx.default_slot),
-                _ if segments.len() >= 2 => {
-                    let norm = normalize_fn(segments[0].span.slice(text));
-                    match norm.as_str() {
-                        "getvar" | "var" => {
-                            let key = eval_segment(text, &segments[1], ctx);
-                            if let Some(val) = ctx.vars.get(key.trim()) {
-                                out.push_str(val);
-                            }
+            if segments.len() <= 1 {
+                let norm = normalize_fn(inner_span.slice(text));
+                match norm.as_str() {
+                    "char" => out.push_str(ctx.env.char_name),
+                    "user" => out.push_str(ctx.env.user_name),
+                    "blank" | "noop" => {}
+                    "br" | "newline" => out.push('\n'),
+                    "space" => out.push(' '),
+                    "slot" => out.push_str(&ctx.default_slot),
+                    "lastmessage" => {
+                        if !ctx.env.current_message.is_empty() {
+                            out.push_str(ctx.env.current_message);
+                        } else if let Some(last) = ctx.env.chat_history.last() {
+                            out.push_str(&last.content);
                         }
-                        "gettempvar" | "tempvar" => {
-                            let key = eval_segment(text, &segments[1], ctx);
-                            if let Some(val) = ctx.temp_vars.get(key.trim()) {
-                                out.push_str(val);
-                            }
-                        }
-                        "getglobalvar" => {
-                            let key = eval_segment(text, &segments[1], ctx);
-                            let k = key.trim();
-                            if let Some(stripped) = k.strip_prefix("toggle_") {
-                                if let Some(val) = ctx.toggles.get(stripped) {
-                                    out.push_str(val);
-                                } else if let Some(val) = ctx.vars.get(k) {
-                                    out.push_str(val);
-                                }
-                            } else if let Some(val) = ctx.vars.get(k) {
-                                out.push_str(val);
-                            }
-                        }
-                        "setvar" if segments.len() >= 3 => {
-                            let k = eval_segment(text, &segments[1], ctx);
-                            let v = eval_segments_joined(text, &segments[2..], ctx);
-                            ctx.vars.insert(k.trim().to_string(), v.trim().to_string());
-                        }
-                        "settempvar" if segments.len() >= 3 => {
-                            let k = eval_segment(text, &segments[1], ctx);
-                            let v = eval_segments_joined(text, &segments[2..], ctx);
-                            ctx.temp_vars
-                                .insert(k.trim().to_string(), v.trim().to_string());
-                        }
-                        "setdefaultvar" if segments.len() >= 3 => {
-                            let k = eval_segment(text, &segments[1], ctx);
-                            let v = eval_segments_joined(text, &segments[2..], ctx);
-                            ctx.vars
-                                .entry(k.trim().to_string())
-                                .or_insert_with(|| v.trim().to_string());
-                        }
-                        "addvar" if segments.len() >= 3 => {
-                            let k = eval_segment(text, &segments[1], ctx);
-                            let v = eval_segment(text, &segments[2], ctx);
-                            let key = k.trim().to_string();
-                            let cur = ctx.vars.get(&key).and_then(|s| to_f64(s)).unwrap_or(0.0);
-                            let delta = to_f64(&v).unwrap_or(0.0);
-                            ctx.vars.insert(key, format_number(cur + delta));
-                        }
-                        "slot" => {
-                            let key = eval_segment(text, &segments[1], ctx);
-                            if let Some(v) = ctx.slots.get(key.trim()) {
-                                out.push_str(v);
-                            } else {
-                                out.push_str(&ctx.default_slot);
-                            }
-                        }
-                        "equal" => {
-                            let a = eval_segment(text, &segments[1], ctx);
-                            let b = segments
-                                .get(2)
-                                .map(|s| eval_segment(text, s, ctx))
-                                .unwrap_or_default();
-                            out.push_str(if a.trim() == b.trim() { "1" } else { "0" });
-                        }
-                        "notequal" => {
-                            let a = eval_segment(text, &segments[1], ctx);
-                            let b = segments
-                                .get(2)
-                                .map(|s| eval_segment(text, s, ctx))
-                                .unwrap_or_default();
-                            out.push_str(if a.trim() != b.trim() { "1" } else { "0" });
-                        }
-                        "greater" => {
-                            let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
-                            let b = segments
-                                .get(2)
-                                .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
-                                .unwrap_or(0.0);
-                            out.push_str(if a > b { "1" } else { "0" });
-                        }
-                        "less" => {
-                            let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
-                            let b = segments
-                                .get(2)
-                                .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
-                                .unwrap_or(0.0);
-                            out.push_str(if a < b { "1" } else { "0" });
-                        }
-                        "greaterequal" => {
-                            let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
-                            let b = segments
-                                .get(2)
-                                .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
-                                .unwrap_or(0.0);
-                            out.push_str(if a >= b { "1" } else { "0" });
-                        }
-                        "lessequal" => {
-                            let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
-                            let b = segments
-                                .get(2)
-                                .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
-                                .unwrap_or(0.0);
-                            out.push_str(if a <= b { "1" } else { "0" });
-                        }
-                        "and" => {
-                            let ok = segments[1..]
-                                .iter()
-                                .all(|s| is_truthy(&eval_segment(text, s, ctx)));
-                            out.push_str(if ok { "1" } else { "0" });
-                        }
-                        "or" => {
-                            let ok = segments[1..]
-                                .iter()
-                                .any(|s| is_truthy(&eval_segment(text, s, ctx)));
-                            out.push_str(if ok { "1" } else { "0" });
-                        }
-                        "not" => {
-                            let v = eval_segment(text, &segments[1], ctx);
-                            out.push_str(if is_truthy(&v) { "0" } else { "1" });
-                        }
-                        "?" => {
-                            let cond = eval_segment(text, &segments[1], ctx);
-                            let chosen = if is_truthy(&cond) {
-                                segments.get(2)
-                            } else {
-                                segments.get(3)
-                            };
-                            if let Some(s) = chosen {
-                                out.push_str(&eval_segment(text, s, ctx));
-                            }
-                        }
-                        "calc" => {
-                            let expr = eval_segments_joined(text, &segments[1..], ctx);
-                            let val = eval_calc_expr(&expr, ctx.vars);
-                            out.push_str(&format_number(val));
-                        }
-                        "random" | "pick" => {
-                            let first = eval_segment(text, &segments[1], ctx);
-                            out.push_str(&first);
-                        }
-                        "trim" => {
-                            out.push_str(eval_segments_joined(text, &segments[1..], ctx).trim());
-                        }
-                        "lower" => {
-                            out.push_str(
-                                &eval_segments_joined(text, &segments[1..], ctx).to_lowercase(),
-                            );
-                        }
-                        "upper" => {
-                            out.push_str(
-                                &eval_segments_joined(text, &segments[1..], ctx).to_uppercase(),
-                            );
-                        }
-                        "replace" if segments.len() >= 4 => {
-                            let src = eval_segment(text, &segments[1], ctx);
-                            let from = eval_segment(text, &segments[2], ctx);
-                            let to = eval_segment(text, &segments[3], ctx);
-                            out.push_str(&src.replace(&from, &to));
-                        }
-                        "asset" => {
-                            let name = eval_segment(text, &segments[1], ctx);
-                            out.push_str(&format!("{{{{raw::{}}}}}", name.trim()));
-                        }
-                        "raw" | "img" | "image" => {
-                            let name = eval_segment(text, &segments[1], ctx);
-                            out.push_str(&format!("{{{{{}::{}}}}}", norm, name.trim()));
-                        }
-                        _ => out.push_str(span.slice(text)),
                     }
+                    "lastcharmessage" => {
+                        if let Some(last) = ctx
+                            .env
+                            .chat_history
+                            .iter()
+                            .rev()
+                            .find(|m| is_assistant_role(&m.role))
+                        {
+                            out.push_str(&last.content);
+                        }
+                    }
+                    "lastusermessage" => {
+                        if !ctx.env.current_message.is_empty() {
+                            out.push_str(ctx.env.current_message);
+                        } else if let Some(last) = ctx
+                            .env
+                            .chat_history
+                            .iter()
+                            .rev()
+                            .find(|m| is_user_role(&m.role))
+                        {
+                            out.push_str(&last.content);
+                        }
+                    }
+                    "chatindex" | "messageindex" => {
+                        let total = ctx.env.chat_history.len()
+                            + usize::from(!ctx.env.current_message.is_empty());
+                        out.push_str(&total.saturating_sub(1).to_string());
+                    }
+                    "previouschatlog" => {
+                        out.push_str(&format_previous_chat_log(ctx, None));
+                    }
+                    "chardesc" | "description" => out.push_str(ctx.env.char_desc),
+                    "persona" | "userpersona" => out.push_str(ctx.env.persona),
+                    "model" => out.push_str(ctx.env.ai_model),
+                    "maxcontext" => out.push_str(&ctx.env.max_context.to_string()),
+                    "roll" | "dice" => {
+                        let val = eval_dice_expr("1d20", ctx.env.seed, ctx.env.call_counter);
+                        out.push_str(&val.to_string());
+                    }
+                    "makearray" | "array" => out.push_str("[]"),
+                    "makedict" | "dict" => out.push_str("{}"),
+                    _ => out.push_str(span.slice(text)),
+                }
+                return;
+            }
+
+            let norm = normalize_fn(segments[0].span.slice(text));
+            match norm.as_str() {
+                "getvar" | "var" => {
+                    let key = eval_segment(text, &segments[1], ctx);
+                    if let Some(val) = ctx.vars.get(key.trim()) {
+                        out.push_str(val);
+                    }
+                }
+                "gettempvar" | "tempvar" => {
+                    let key = eval_segment(text, &segments[1], ctx);
+                    if let Some(val) = ctx.temp_vars.get(key.trim()) {
+                        out.push_str(val);
+                    }
+                }
+                "getglobalvar" => {
+                    let key = eval_segment(text, &segments[1], ctx);
+                    let k = key.trim();
+                    if let Some(stripped) = k.strip_prefix("toggle_") {
+                        if let Some(val) = ctx.toggles.get(stripped) {
+                            out.push_str(val);
+                        } else if let Some(val) = ctx.vars.get(k) {
+                            out.push_str(val);
+                        }
+                    } else if let Some(val) = ctx.vars.get(k) {
+                        out.push_str(val);
+                    }
+                }
+                "setvar" if segments.len() >= 3 => {
+                    let k = eval_segment(text, &segments[1], ctx);
+                    let v = eval_segments_joined(text, &segments[2..], ctx);
+                    ctx.vars.insert(k.trim().to_string(), v.trim().to_string());
+                }
+                "settempvar" if segments.len() >= 3 => {
+                    let k = eval_segment(text, &segments[1], ctx);
+                    let v = eval_segments_joined(text, &segments[2..], ctx);
+                    ctx.temp_vars
+                        .insert(k.trim().to_string(), v.trim().to_string());
+                }
+                "setdefaultvar" if segments.len() >= 3 => {
+                    let k = eval_segment(text, &segments[1], ctx);
+                    let v = eval_segments_joined(text, &segments[2..], ctx);
+                    ctx.vars
+                        .entry(k.trim().to_string())
+                        .or_insert_with(|| v.trim().to_string());
+                }
+                "addvar" if segments.len() >= 3 => {
+                    let k = eval_segment(text, &segments[1], ctx);
+                    let v = eval_segment(text, &segments[2], ctx);
+                    let key = k.trim().to_string();
+                    let cur = ctx.vars.get(&key).and_then(|s| to_f64(s)).unwrap_or(0.0);
+                    let delta = to_f64(&v).unwrap_or(0.0);
+                    ctx.vars.insert(key, format_number(cur + delta));
+                }
+                "slot" => {
+                    let key = eval_segment(text, &segments[1], ctx);
+                    if let Some(v) = ctx.slots.get(key.trim()) {
+                        out.push_str(v);
+                    } else {
+                        out.push_str(&ctx.default_slot);
+                    }
+                }
+                "previouschatlog" => {
+                    let raw = eval_segment(text, &segments[1], ctx);
+                    let limit = raw.trim().parse::<usize>().ok();
+                    out.push_str(&format_previous_chat_log(ctx, limit));
+                }
+                "space" => {
+                    let raw = eval_segment(text, &segments[1], ctx);
+                    let count = raw.trim().parse::<usize>().unwrap_or(1).min(256);
+                    for _ in 0..count {
+                        out.push(' ');
+                    }
+                }
+                "noop" => {}
+                "equal" => {
+                    let a = eval_segment(text, &segments[1], ctx);
+                    let b = segments
+                        .get(2)
+                        .map(|s| eval_segment(text, s, ctx))
+                        .unwrap_or_default();
+                    out.push_str(if a.trim() == b.trim() { "1" } else { "0" });
+                }
+                "notequal" => {
+                    let a = eval_segment(text, &segments[1], ctx);
+                    let b = segments
+                        .get(2)
+                        .map(|s| eval_segment(text, s, ctx))
+                        .unwrap_or_default();
+                    out.push_str(if a.trim() != b.trim() { "1" } else { "0" });
+                }
+                "greater" => {
+                    let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    let b = segments
+                        .get(2)
+                        .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                        .unwrap_or(0.0);
+                    out.push_str(if a > b { "1" } else { "0" });
+                }
+                "less" => {
+                    let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    let b = segments
+                        .get(2)
+                        .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                        .unwrap_or(0.0);
+                    out.push_str(if a < b { "1" } else { "0" });
+                }
+                "greaterequal" => {
+                    let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    let b = segments
+                        .get(2)
+                        .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                        .unwrap_or(0.0);
+                    out.push_str(if a >= b { "1" } else { "0" });
+                }
+                "lessequal" => {
+                    let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    let b = segments
+                        .get(2)
+                        .and_then(|s| to_f64(&eval_segment(text, s, ctx)))
+                        .unwrap_or(0.0);
+                    out.push_str(if a <= b { "1" } else { "0" });
+                }
+                "and" => {
+                    let ok = segments[1..]
+                        .iter()
+                        .all(|s| is_truthy(&eval_segment(text, s, ctx)));
+                    out.push_str(if ok { "1" } else { "0" });
+                }
+                "or" => {
+                    let ok = segments[1..]
+                        .iter()
+                        .any(|s| is_truthy(&eval_segment(text, s, ctx)));
+                    out.push_str(if ok { "1" } else { "0" });
+                }
+                "not" => {
+                    let v = eval_segment(text, &segments[1], ctx);
+                    out.push_str(if is_truthy(&v) { "0" } else { "1" });
+                }
+                "?" => {
+                    let cond = eval_segment(text, &segments[1], ctx);
+                    let chosen = if is_truthy(&cond) {
+                        segments.get(2)
+                    } else {
+                        segments.get(3)
+                    };
+                    if let Some(s) = chosen {
+                        out.push_str(&eval_segment(text, s, ctx));
+                    }
+                }
+                "calc" => {
+                    let expr = eval_segments_joined(text, &segments[1..], ctx);
+                    let val = eval_calc_expr(&expr, ctx.vars);
+                    out.push_str(&format_number(val));
+                }
+                "roll" | "dice" => {
+                    let spec = eval_segment(text, &segments[1], ctx);
+                    let val = eval_dice_expr(&spec, ctx.env.seed, ctx.env.call_counter);
+                    out.push_str(&val.to_string());
+                }
+                "randint" if segments.len() >= 3 => {
+                    let a = to_f64(&eval_segment(text, &segments[1], ctx))
+                        .map(|n| n.round() as i64)
+                        .unwrap_or(0);
+                    let b = to_f64(&eval_segment(text, &segments[2], ctx))
+                        .map(|n| n.round() as i64)
+                        .unwrap_or(0);
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    let eff_seed = if ctx.env.seed == 0 {
+                        0x9E37_79B9_7F4A_7C15
+                    } else {
+                        ctx.env.seed
+                    };
+                    let range = (hi as i128 - lo as i128 + 1) as u64;
+                    let pick = if range == 0 {
+                        lo
+                    } else {
+                        lo + (next_seeded_u64(eff_seed, ctx.env.call_counter, 0x5249_4E54) % range)
+                            as i64
+                    };
+                    out.push_str(&pick.to_string());
+                }
+                "round" => {
+                    let n = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    out.push_str(&format_number(n.round()));
+                }
+                "floor" => {
+                    let n = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    out.push_str(&format_number(n.floor()));
+                }
+                "ceil" => {
+                    let n = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    out.push_str(&format_number(n.ceil()));
+                }
+                "abs" => {
+                    let n = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    out.push_str(&format_number(n.abs()));
+                }
+                "tonumber" => {
+                    let n = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    out.push_str(&format_number(n));
+                }
+                "min" => {
+                    let vals: Vec<f64> = segments[1..]
+                        .iter()
+                        .filter_map(|s| to_f64(&eval_segment(text, s, ctx)))
+                        .collect();
+                    let m = vals.into_iter().reduce(f64::min).unwrap_or(0.0);
+                    out.push_str(&format_number(m));
+                }
+                "max" => {
+                    let vals: Vec<f64> = segments[1..]
+                        .iter()
+                        .filter_map(|s| to_f64(&eval_segment(text, s, ctx)))
+                        .collect();
+                    let m = vals.into_iter().reduce(f64::max).unwrap_or(0.0);
+                    out.push_str(&format_number(m));
+                }
+                "pow" if segments.len() >= 3 => {
+                    let a = to_f64(&eval_segment(text, &segments[1], ctx)).unwrap_or(0.0);
+                    let b = to_f64(&eval_segment(text, &segments[2], ctx)).unwrap_or(0.0);
+                    out.push_str(&format_number(a.powf(b)));
+                }
+                "random" | "pick" => {
+                    let choices: Vec<String> = if segments.len() == 2 {
+                        let evaluated = eval_segment(text, &segments[1], ctx);
+                        if evaluated.contains(',') {
+                            evaluated.split(',').map(String::from).collect()
+                        } else {
+                            vec![evaluated]
+                        }
+                    } else {
+                        segments[1..]
+                            .iter()
+                            .map(|s| eval_segment(text, s, ctx))
+                            .collect()
+                    };
+                    if !choices.is_empty() {
+                        let idx = if ctx.env.seed == 0 {
+                            0
+                        } else {
+                            (next_seeded_u64(ctx.env.seed, ctx.env.call_counter, 0x524E_4401)
+                                as usize)
+                                % choices.len()
+                        };
+                        out.push_str(&choices[idx]);
+                    }
+                }
+                "trim" => {
+                    out.push_str(eval_segments_joined(text, &segments[1..], ctx).trim());
+                }
+                "lower" => {
+                    out.push_str(&eval_segments_joined(text, &segments[1..], ctx).to_lowercase());
+                }
+                "upper" => {
+                    out.push_str(&eval_segments_joined(text, &segments[1..], ctx).to_uppercase());
+                }
+                "replace" if segments.len() >= 4 => {
+                    let src = eval_segment(text, &segments[1], ctx);
+                    let from = eval_segment(text, &segments[2], ctx);
+                    let to = eval_segment(text, &segments[3], ctx);
+                    out.push_str(&src.replace(&from, &to));
+                }
+                "length" => {
+                    let s = eval_segments_joined(text, &segments[1..], ctx);
+                    out.push_str(&s.chars().count().to_string());
+                }
+                "contains" if segments.len() >= 3 => {
+                    let hay = eval_segment(text, &segments[1], ctx);
+                    let needle = eval_segment(text, &segments[2], ctx);
+                    out.push_str(if hay.contains(&needle) { "1" } else { "0" });
+                }
+                "startswith" if segments.len() >= 3 => {
+                    let hay = eval_segment(text, &segments[1], ctx);
+                    let prefix = eval_segment(text, &segments[2], ctx);
+                    out.push_str(if hay.starts_with(&prefix) { "1" } else { "0" });
+                }
+                "endswith" if segments.len() >= 3 => {
+                    let hay = eval_segment(text, &segments[1], ctx);
+                    let suffix = eval_segment(text, &segments[2], ctx);
+                    out.push_str(if hay.ends_with(&suffix) { "1" } else { "0" });
+                }
+                "split" if segments.len() >= 3 => {
+                    let src = eval_segment(text, &segments[1], ctx);
+                    let sep = eval_segment(text, &segments[2], ctx);
+                    let parts: Vec<String> = if sep.is_empty() {
+                        src.chars().map(|c| c.to_string()).collect()
+                    } else {
+                        src.split(&sep).map(String::from).collect()
+                    };
+                    out.push_str(&serde_json::to_string(&parts).unwrap_or_else(|_| "[]".into()));
+                }
+                "join" if segments.len() >= 3 => {
+                    let arr = parse_json_array(&eval_segment(text, &segments[1], ctx));
+                    let sep = eval_segment(text, &segments[2], ctx);
+                    let joined = arr
+                        .iter()
+                        .map(json_val_to_str)
+                        .collect::<Vec<_>>()
+                        .join(&sep);
+                    out.push_str(&joined);
+                }
+                "makearray" | "array" => {
+                    let items: Vec<String> = segments[1..]
+                        .iter()
+                        .map(|s| eval_segment(text, s, ctx))
+                        .collect();
+                    out.push_str(&serde_json::to_string(&items).unwrap_or_else(|_| "[]".into()));
+                }
+                "arraylength" => {
+                    let arr = parse_json_array(&eval_segment(text, &segments[1], ctx));
+                    out.push_str(&arr.len().to_string());
+                }
+                "arrayelement" if segments.len() >= 3 => {
+                    let arr = parse_json_array(&eval_segment(text, &segments[1], ctx));
+                    let idx_raw = to_f64(&eval_segment(text, &segments[2], ctx))
+                        .map(|n| n.round() as isize)
+                        .unwrap_or(0);
+                    let resolved = if idx_raw < 0 {
+                        (arr.len() as isize + idx_raw).try_into().ok()
+                    } else {
+                        Some(idx_raw as usize)
+                    };
+                    if let Some(el) = resolved.and_then(|i| arr.get(i)) {
+                        out.push_str(&json_val_to_str(el));
+                    }
+                }
+                "arraypush" if segments.len() >= 3 => {
+                    let mut arr = parse_json_array(&eval_segment(text, &segments[1], ctx));
+                    let val = eval_segments_joined(text, &segments[2..], ctx);
+                    arr.push(Value::String(val));
+                    out.push_str(&serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()));
+                }
+                "arraypop" => {
+                    let mut arr = parse_json_array(&eval_segment(text, &segments[1], ctx));
+                    arr.pop();
+                    out.push_str(&serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()));
+                }
+                "arrayincludes" if segments.len() >= 3 => {
+                    let arr = parse_json_array(&eval_segment(text, &segments[1], ctx));
+                    let needle = eval_segment(text, &segments[2], ctx);
+                    let found = arr.iter().any(|v| json_val_to_str(v) == needle);
+                    out.push_str(if found { "1" } else { "0" });
+                }
+                "makedict" | "dict" => {
+                    let args: Vec<String> = segments[1..]
+                        .iter()
+                        .map(|s| eval_segment(text, s, ctx))
+                        .collect();
+                    let mut map = Map::new();
+                    if !args.is_empty() && args.iter().all(|a| a.contains('=')) {
+                        for item in args {
+                            if let Some((k, v)) = item.split_once('=') {
+                                map.insert(k.trim().to_string(), Value::String(v.to_string()));
+                            }
+                        }
+                    } else {
+                        let mut iter = args.into_iter();
+                        while let Some(k) = iter.next() {
+                            let v = iter.next().unwrap_or_default();
+                            map.insert(k.trim().to_string(), Value::String(v));
+                        }
+                    }
+                    out.push_str(&serde_json::to_string(&map).unwrap_or_else(|_| "{}".into()));
+                }
+                "dictelement" if segments.len() >= 3 => {
+                    let map = parse_json_object(&eval_segment(text, &segments[1], ctx));
+                    let key = eval_segment(text, &segments[2], ctx);
+                    if let Some(val) = map.get(key.trim()) {
+                        out.push_str(&json_val_to_str(val));
+                    }
+                }
+                "dictset" if segments.len() >= 4 => {
+                    let mut map = parse_json_object(&eval_segment(text, &segments[1], ctx));
+                    let key = eval_segment(text, &segments[2], ctx);
+                    let val = eval_segments_joined(text, &segments[3..], ctx);
+                    map.insert(key.trim().to_string(), Value::String(val));
+                    out.push_str(&serde_json::to_string(&map).unwrap_or_else(|_| "{}".into()));
+                }
+                "asset" => {
+                    let name = eval_segment(text, &segments[1], ctx);
+                    out.push_str(&format!("{{{{raw::{}}}}}", name.trim()));
+                }
+                "raw" | "img" | "image" | "video" | "audio" | "bgm" | "emotion" => {
+                    let name = eval_segment(text, &segments[1], ctx);
+                    out.push_str(&format!("{{{{{}::{}}}}}", norm, name.trim()));
                 }
                 _ => out.push_str(span.slice(text)),
             }
@@ -710,6 +1092,25 @@ fn eval_cbs_with_ctx(text: &str, ctx: &mut CbsCtx<'_>) -> String {
     eval_cbs_nodes(text, &nodes, ctx)
 }
 
+pub(crate) fn eval_cbs_text_with_env(
+    text: &str,
+    env: CbsEnv<'_>,
+    vars: &mut BTreeMap<String, String>,
+    temp_vars: &mut BTreeMap<String, String>,
+    toggles: &BTreeMap<String, String>,
+) -> String {
+    let default_slot = env.default_slot.to_string();
+    let mut ctx = CbsCtx {
+        env,
+        vars,
+        temp_vars,
+        toggles,
+        slots: BTreeMap::new(),
+        default_slot,
+    };
+    eval_cbs_with_ctx(text, &mut ctx)
+}
+
 pub(crate) fn eval_cbs_text_with_temp(
     text: &str,
     char_name: &str,
@@ -718,16 +1119,26 @@ pub(crate) fn eval_cbs_text_with_temp(
     temp_vars: &mut BTreeMap<String, String>,
     toggles: &BTreeMap<String, String>,
 ) -> String {
-    let mut ctx = CbsCtx {
-        char_name,
-        user_name,
+    let mut call_counter = 0u64;
+    eval_cbs_text_with_env(
+        text,
+        CbsEnv {
+            char_name,
+            user_name,
+            char_desc: "",
+            persona: "",
+            ai_model: "",
+            max_context: 0,
+            chat_history: &[],
+            current_message: "",
+            default_slot: "",
+            seed: 0,
+            call_counter: &mut call_counter,
+        },
         vars,
         temp_vars,
         toggles,
-        slots: BTreeMap::new(),
-        default_slot: String::new(),
-    };
-    eval_cbs_with_ctx(text, &mut ctx)
+    )
 }
 
 pub fn eval_cbs_text(

@@ -22,6 +22,7 @@ use uifumi_core::{
     },
     refactor::rename_workspace_variable,
     simulate::{simulate_workspace, SimulateRequest},
+    test_runner::{format_test_report_text, run_workspace_tests},
     uimori::{
         list_uimori_library, pull_from_uimori, push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
@@ -185,6 +186,17 @@ enum Commands {
         /// 샌드박스 Lua 트리거 실행 비활성화
         #[arg(long)]
         no_lua: bool,
+        /// 결과를 JSON 형식으로 출력
+        #[arg(long)]
+        json: bool,
+    },
+    /// `.uifumi/tests/*.yaml` 멀티턴 시나리오 테스트 스위트를 실행합니다. 실패 또는 스위트 누락 시 종료 코드 1을 반환합니다.
+    Test {
+        /// 테스트할 공방 폴더 경로
+        workspace_dir: PathBuf,
+        /// 특정 스위트 YAML 파일 또는 폴더 경로 (생략 시 `.uifumi/tests/` 자동 탐색)
+        #[arg(long)]
+        suite: Option<PathBuf>,
         /// 결과를 JSON 형식으로 출력
         #[arg(long)]
         json: bool,
@@ -617,6 +629,7 @@ fn main() -> ExitCode {
                     prompt_id: None,
                     run_lua: !no_lua,
                     lua_event: lua_event.map(|ev| ev.as_str().into()),
+                    ..Default::default()
                 };
                 simulate_workspace(&workspace_dir, &req).map_err(|e| e.to_string())
             })
@@ -639,6 +652,33 @@ fn main() -> ExitCode {
                     Ok(())
                 }
             }),
+        Commands::Test {
+            workspace_dir,
+            suite,
+            json,
+        } => match run_workspace_tests(&workspace_dir, suite.as_deref(), None) {
+            Ok(report) => {
+                if json {
+                    if let Err(e) = print_json!(&report) {
+                        eprintln!("오류: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                } else {
+                    println!("{}", format_test_report_text(&report));
+                }
+                if report.ok && report.scenario_count > 0 {
+                    Ok(())
+                } else if report.scenario_count == 0 {
+                    Err("실행할 시나리오 테스트(.uifumi/tests/*.yaml)를 찾지 못했습니다.".into())
+                } else {
+                    Err(format!(
+                        "시나리오 테스트 실패 ({}/{} 실패)",
+                        report.failed_scenarios, report.scenario_count
+                    ))
+                }
+            }
+            Err(err) => Err(err.to_string()),
+        },
         Commands::RenameVar {
             workspace_dir,
             old_name,
@@ -831,5 +871,27 @@ mod tests {
         assert!(is_watch_ignored_path(Path::new("ws"), Path::new("ws/.uifumi/uimori-link.json")));
         assert!(is_watch_ignored_path(Path::new("ws"), Path::new("ws/.git/HEAD")));
         assert!(!is_watch_ignored_path(Path::new("ws"), Path::new("ws/lorebook/test.md")));
+
+        let test_cmd = Cli::try_parse_from([
+            "uifumi",
+            "test",
+            "./ws",
+            "--suite",
+            "smoke.yaml",
+            "--json",
+        ])
+        .unwrap();
+        match test_cmd.command {
+            Commands::Test {
+                workspace_dir,
+                suite,
+                json,
+            } => {
+                assert_eq!(workspace_dir, PathBuf::from("./ws"));
+                assert_eq!(suite, Some(PathBuf::from("smoke.yaml")));
+                assert!(json);
+            }
+            _ => panic!("expected test command"),
+        }
     }
 }
