@@ -31,6 +31,107 @@ fn supports_structured_content(version: &str) -> bool {
     version >= "2025-06-18"
 }
 
+fn risu_simulate_tool() -> Value {
+    let chat_history_schema = json!({
+        "type": "array",
+        "description": "멀티턴 대화 이력([{ role, content }])",
+        "items": {
+            "type": "object",
+            "properties": {
+                "role": { "type": "string" },
+                "content": { "type": "string" }
+            },
+            "required": ["role", "content"]
+        }
+    });
+    let cases_schema = json!({
+        "type": "array",
+        "description": "여러 변수·토글·입력 조건을 한 번에 비교할 케이스 오버라이드 목록",
+        "items": {
+            "type": "object",
+            "properties": {
+                "label": { "type": "string", "description": "케이스 식별 라벨" },
+                "message": { "type": "string" },
+                "mode": {
+                    "type": "string",
+                    "enum": ["editdisplay", "editoutput", "editinput", "editprocess"]
+                },
+                "user_name": { "type": "string" },
+                "variables": { "type": "object", "additionalProperties": { "type": "string" } },
+                "toggles": { "type": "object", "additionalProperties": { "type": "string" } },
+                "input_text": { "type": "string" },
+                "prompt_id": { "type": "string" },
+                "run_lua": { "type": "boolean" },
+                "lua_event": {
+                    "type": "string",
+                    "enum": ["start", "input", "output", "display"]
+                },
+                "chat_history": { "type": "array", "items": { "type": "object" } },
+                "persona_prompt": { "type": "string" },
+                "author_note": { "type": "string" },
+                "scan_depth": { "type": "integer" },
+                "enable_recursion": { "type": "boolean" },
+                "seed": { "type": "integer" }
+            }
+        }
+    });
+    json!({
+        "name": "risu_simulate",
+        "description": "공방(.charx/.risum/.risup)의 Lua 트리거, 멀티턴 로어북(스캔 깊이·확률·재귀), 역할별 프롬프트 조립, 1·2차 CBS, 정규식 결과를 단건/배치(cases)로 확인하거나 선언형 멀티턴 시나리오 테스트(.uifumi/tests/*.yaml 또는 inline scenarios)를 실행합니다. action: run(기본) | test",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["run", "test"],
+                    "description": "수행할 작업 (기본 run: 시뮬레이션 실행, test: .uifumi/tests/*.yaml 또는 scenarios 멀티턴 테스트)"
+                },
+                "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
+                "message": { "type": "string", "description": "유저 입력 메시지" },
+                "mode": {
+                    "type": "string",
+                    "enum": ["editdisplay", "editoutput", "editinput", "editprocess"],
+                    "description": "정규식 모드 (기본 editdisplay)"
+                },
+                "user_name": { "type": "string", "description": "유저 표시 이름 (기본 User)" },
+                "variables": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "기본 변수 오버라이드 맵"
+                },
+                "toggles": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "기본 토글 오버라이드 맵"
+                },
+                "input_text": { "type": "string", "description": "변환 대상 원문 (생략 시 .risup은 프롬프트 블록 전체, .charx는 첫 메시지, .risum은 background.html 자동 사용)" },
+                "prompt_id": { "type": "string", "description": ".risup 시뮬레이션 시 특정 프롬프트 블록 ID·파일명·이름만 필터링" },
+                "run_lua": { "type": "boolean", "description": "Lua 트리거 실행 여부 (기본 true)" },
+                "lua_event": {
+                    "type": "string",
+                    "enum": ["start", "input", "output", "display"],
+                    "description": "Lua 실행 이벤트 오버라이드"
+                },
+                "chat_history": chat_history_schema,
+                "persona_prompt": { "type": "string", "description": "유저 페르소나 프롬프트({{persona}}·프롬프트 컴파일용)" },
+                "author_note": { "type": "string", "description": "작가 노트 프롬프트" },
+                "scan_depth": { "type": "integer", "description": "로어북 키워드 스캔 대화 깊이 (기본 10)" },
+                "enable_recursion": { "type": "boolean", "description": "로어북 재귀 스캔 활성화 여부 (기본 true)" },
+                "seed": { "type": "integer", "description": "결정적 주사위·랜덤·로어북 확률용 시드 (기본 0)" },
+                "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs)까지 모두 포함할지 여부 (기본 false)" },
+                "suite_path": { "type": "string", "description": "action=test 시 특정 스위트 YAML 파일 또는 폴더 경로 (생략 시 .uifumi/tests/*.yaml 자동 탐색)" },
+                "scenarios": {
+                    "type": "array",
+                    "description": "action=test 시 파일 대신 직접 전달할 인라인 멀티턴 시나리오 목록",
+                    "items": { "type": "object" }
+                },
+                "cases": cases_schema
+            },
+            "required": ["workspace_dir"]
+        }
+    })
+}
+
 fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -149,68 +250,7 @@ fn tool_definitions() -> Value {
                 }
             }
         }),
-        json!({
-            "name": "risu_simulate",
-            "description": "공방(.charx/.risum/.risup)의 Lua 트리거, 로어북, 1·2차 CBS, 정규식 결과와 추정 토큰 수를 단건 또는 다중 조건(cases)으로 확인합니다.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
-                    "message": { "type": "string", "description": "유저 입력 메시지" },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["editdisplay", "editoutput", "editinput", "editprocess"],
-                        "description": "정규식 모드 (기본 editdisplay)"
-                    },
-                    "user_name": { "type": "string", "description": "유저 표시 이름 (기본 User)" },
-                    "variables": {
-                        "type": "object",
-                        "additionalProperties": { "type": "string" },
-                        "description": "기본 변수 오버라이드 맵"
-                    },
-                    "toggles": {
-                        "type": "object",
-                        "additionalProperties": { "type": "string" },
-                        "description": "기본 토글 오버라이드 맵"
-                    },
-                    "input_text": { "type": "string", "description": "변환 대상 원문 (생략 시 .risup은 프롬프트 블록 전체, .charx는 첫 메시지, .risum은 background.html 자동 사용)" },
-                    "prompt_id": { "type": "string", "description": ".risup 시뮬레이션 시 특정 프롬프트 블록 ID·파일명·이름만 필터링" },
-                    "run_lua": { "type": "boolean", "description": "Lua 트리거 실행 여부 (기본 true)" },
-                    "lua_event": {
-                        "type": "string",
-                        "enum": ["start", "input", "output", "display"],
-                        "description": "Lua 실행 이벤트 오버라이드"
-                    },
-                    "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs)까지 모두 포함할지 여부 (기본 false)" },
-                    "cases": {
-                        "type": "array",
-                        "description": "여러 변수·토글·입력 조건을 한 번에 비교할 케이스 오버라이드 목록",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "label": { "type": "string", "description": "케이스 식별 라벨" },
-                                "message": { "type": "string" },
-                                "mode": {
-                                    "type": "string",
-                                    "enum": ["editdisplay", "editoutput", "editinput", "editprocess"]
-                                },
-                                "user_name": { "type": "string" },
-                                "variables": { "type": "object", "additionalProperties": { "type": "string" } },
-                                "toggles": { "type": "object", "additionalProperties": { "type": "string" } },
-                                "input_text": { "type": "string" },
-                                "prompt_id": { "type": "string" },
-                                "run_lua": { "type": "boolean" },
-                                "lua_event": {
-                                    "type": "string",
-                                    "enum": ["start", "input", "output", "display"]
-                                }
-                            }
-                        }
-                    }
-                },
-                "required": ["workspace_dir"]
-            }
-        }),
+        risu_simulate_tool(),
         json!({
             "name": "risu_assets",
             "description": "공방 에셋의 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제와 이미지 출력 규칙 분석·반영을 수행합니다. action: list | optimize_webp | analyze_wizard | apply_wizard(target?, custom_block?) | import(source_paths, subdir?, convert_webp?) | rename(rel_path+new_name 또는 renames) | delete(rel_path 또는 rel_paths)",
@@ -609,6 +649,28 @@ mod tests {
         let wiz_block = wiz_out["block"].as_str().unwrap();
         assert!(wiz_block.starts_with("<!-- uifumi:asset-output:start -->"));
         assert!(wiz_block.ends_with("<!-- uifumi:asset-output:end -->"));
+
+        let sim_test = call_tool(
+            "risu_simulate",
+            &json!({
+                "action": "test",
+                "workspace_dir": ws_a.to_string_lossy(),
+                "scenarios": [{
+                    "name": "inline_hp_check",
+                    "turns": [{
+                        "user": "hello",
+                        "expect": {
+                            "vars": { "hp": "100" },
+                            "output_contains": ["HP=100"],
+                            "no_unexpanded_cbs": true
+                        }
+                    }]
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(sim_test["ok"], true);
+        assert_eq!(sim_test["passed_scenarios"], 1);
 
         let _ = fs::remove_dir_all(&root);
 

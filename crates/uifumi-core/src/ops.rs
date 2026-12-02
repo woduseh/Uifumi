@@ -15,10 +15,11 @@ use crate::{
     },
     refactor::rename_workspace_variable,
     simulate::{
-        simulate_workspace, simulate_workspace_batch, SimulateCaseOverride, SimulateRequest,
-        SimulateResult,
+        simulate_workspace, simulate_workspace_batch, SimChatMessage, SimulateCaseOverride,
+        SimulateRequest, SimulateResult,
     },
     store::notify_studio_workspace_changed,
+    test_runner::{run_workspace_tests, TestScenario},
     uimori::{
         list_uimori_library, pull_from_uimori, push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
@@ -49,6 +50,10 @@ fn default_action_diagnose() -> String {
 
 fn default_sim_mode() -> String {
     "editdisplay".into()
+}
+
+fn default_sim_action() -> String {
+    "run".into()
 }
 
 fn default_user_name() -> String {
@@ -179,6 +184,18 @@ pub fn format_simulate_payload(res: SimulateResult, include_all_stages: bool) ->
         obj.insert(
             "prompt_blocks".into(),
             serde_json::to_value(&res.prompt_blocks).map_err(|e| e.to_string())?,
+        );
+    }
+    if !res.compiled_messages.is_empty() {
+        obj.insert(
+            "compiled_messages".into(),
+            serde_json::to_value(&res.compiled_messages).map_err(|e| e.to_string())?,
+        );
+    }
+    if !res.unexpanded_cbs.is_empty() {
+        obj.insert(
+            "unexpanded_cbs".into(),
+            serde_json::to_value(&res.unexpanded_cbs).map_err(|e| e.to_string())?,
         );
     }
     if res.after_lua != res.before_text {
@@ -669,10 +686,24 @@ pub struct SimulateCaseInput {
     pub run_lua: Option<bool>,
     #[serde(default)]
     pub lua_event: Option<String>,
+    #[serde(default)]
+    pub chat_history: Option<Vec<SimChatMessage>>,
+    #[serde(default)]
+    pub persona_prompt: Option<String>,
+    #[serde(default)]
+    pub author_note: Option<String>,
+    #[serde(default)]
+    pub scan_depth: Option<usize>,
+    #[serde(default)]
+    pub enable_recursion: Option<bool>,
+    #[serde(default)]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SimulateOpRequest {
+    #[serde(default = "default_sim_action")]
+    pub action: String,
     #[serde(default)]
     pub workspace_dir: Option<String>,
     #[serde(default)]
@@ -694,58 +725,101 @@ pub struct SimulateOpRequest {
     #[serde(default)]
     pub lua_event: Option<String>,
     #[serde(default)]
+    pub chat_history: Vec<SimChatMessage>,
+    #[serde(default)]
+    pub persona_prompt: Option<String>,
+    #[serde(default)]
+    pub author_note: Option<String>,
+    #[serde(default)]
+    pub scan_depth: Option<usize>,
+    #[serde(default = "default_true")]
+    pub enable_recursion: bool,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
     pub include_all_stages: bool,
     #[serde(default)]
     pub cases: Option<Vec<SimulateCaseInput>>,
+    #[serde(default)]
+    pub suite_path: Option<String>,
+    #[serde(default)]
+    pub scenarios: Option<Vec<TestScenario>>,
 }
 
 pub fn execute_simulate_op(req: SimulateOpRequest) -> Result<Value, String> {
     let ws = Path::new(require_non_empty(req.workspace_dir.as_deref(), "workspace_dir")?);
-    let base_req = SimulateRequest {
-        message: req.message,
-        mode: req.mode,
-        user_name: req.user_name,
-        variables: req.variables,
-        toggles: req.toggles,
-        input_text: req.input_text,
-        prompt_id: req.prompt_id.filter(|s| !s.is_empty()),
-        run_lua: req.run_lua,
-        lua_event: req.lua_event,
-    };
+    match req.action.as_str() {
+        "test" => {
+            let suite = req
+                .suite_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(Path::new);
+            let report = run_workspace_tests(ws, suite, req.scenarios.as_deref())
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "run" => {
+            let base_req = SimulateRequest {
+                message: req.message,
+                mode: req.mode,
+                user_name: req.user_name,
+                variables: req.variables,
+                toggles: req.toggles,
+                input_text: req.input_text,
+                prompt_id: req.prompt_id.filter(|s| !s.is_empty()),
+                run_lua: req.run_lua,
+                lua_event: req.lua_event,
+                chat_history: req.chat_history,
+                persona_prompt: req.persona_prompt,
+                author_note: req.author_note,
+                scan_depth: req.scan_depth,
+                enable_recursion: req.enable_recursion,
+                seed: req.seed,
+            };
 
-    if let Some(cases_arr) = req.cases {
-        if cases_arr.is_empty() {
-            return Err("cases 배열이 비어 있습니다.".into());
-        }
-        let parsed_cases: Vec<SimulateCaseOverride> = cases_arr
-            .into_iter()
-            .map(|c| SimulateCaseOverride {
-                label: c.label,
-                message: c.message,
-                mode: c.mode,
-                user_name: c.user_name,
-                variables: c.variables,
-                toggles: c.toggles,
-                input_text: c.input_text,
-                prompt_id: c.prompt_id.filter(|s| !s.is_empty()),
-                run_lua: c.run_lua,
-                lua_event: c.lua_event,
-            })
-            .collect();
-        let batch =
-            simulate_workspace_batch(ws, &base_req, &parsed_cases).map_err(|e| e.to_string())?;
-        let mut out_cases = Vec::with_capacity(batch.len());
-        for (label, sim_res) in batch {
-            let mut entry = format_simulate_payload(sim_res, req.include_all_stages)?;
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("label".into(), Value::String(label));
+            if let Some(cases_arr) = req.cases {
+                if cases_arr.is_empty() {
+                    return Err("cases 배열이 비어 있습니다.".into());
+                }
+                let parsed_cases: Vec<SimulateCaseOverride> = cases_arr
+                    .into_iter()
+                    .map(|c| SimulateCaseOverride {
+                        label: c.label,
+                        message: c.message,
+                        mode: c.mode,
+                        user_name: c.user_name,
+                        variables: c.variables,
+                        toggles: c.toggles,
+                        input_text: c.input_text,
+                        prompt_id: c.prompt_id.filter(|s| !s.is_empty()),
+                        run_lua: c.run_lua,
+                        lua_event: c.lua_event,
+                        chat_history: c.chat_history,
+                        persona_prompt: c.persona_prompt,
+                        author_note: c.author_note,
+                        scan_depth: c.scan_depth,
+                        enable_recursion: c.enable_recursion,
+                        seed: c.seed,
+                    })
+                    .collect();
+                let batch = simulate_workspace_batch(ws, &base_req, &parsed_cases)
+                    .map_err(|e| e.to_string())?;
+                let mut out_cases = Vec::with_capacity(batch.len());
+                for (label, sim_res) in batch {
+                    let mut entry = format_simulate_payload(sim_res, req.include_all_stages)?;
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("label".into(), Value::String(label));
+                    }
+                    out_cases.push(entry);
+                }
+                Ok(json!({ "case_count": out_cases.len(), "cases": out_cases }))
+            } else {
+                let out = simulate_workspace(ws, &base_req).map_err(|e| e.to_string())?;
+                format_simulate_payload(out, req.include_all_stages)
             }
-            out_cases.push(entry);
         }
-        Ok(json!({ "case_count": out_cases.len(), "cases": out_cases }))
-    } else {
-        let out = simulate_workspace(ws, &base_req).map_err(|e| e.to_string())?;
-        format_simulate_payload(out, req.include_all_stages)
+        other => Err(format!("지원하지 않는 risu_simulate 액션입니다: {other}")),
     }
 }
 

@@ -17,6 +17,7 @@ pub mod sections;
 pub mod session;
 pub mod simulate;
 pub mod store;
+pub mod test_runner;
 pub mod uimori;
 pub mod watcher;
 pub mod workspace;

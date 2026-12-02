@@ -14,6 +14,7 @@ use crate::{
     refactor::rename_variable_in_doc,
     simulate::{simulate_document, simulate_single_regex, SimulateRequest},
     store::WorkspaceStore,
+    test_runner::run_document_tests,
     uimori::{
         find_linked_workspace, get_uimori_link, list_uimori_library, pull_from_uimori,
         push_to_uimori, UimoriPullRequest, UimoriPushRequest,
@@ -368,6 +369,24 @@ pub struct OpenInOsParams {
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RunTestsParams {
+    #[cfg_attr(not(test), serde(alias = "workspace_dir"))]
+    pub workspace_dir: String,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "suite_path"))]
+    #[cfg_attr(test, ts(optional))]
+    pub suite_path: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub document: Option<WorkspaceDocument>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<WorkspacePatch>>", optional))]
+    pub patches: Vec<WorkspacePatch>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "cmd", content = "params", rename_all = "snake_case")]
 pub enum RpcRequest {
     OpenArchiveUnpack(UnpackParams),
@@ -388,6 +407,7 @@ pub enum RpcRequest {
     DiffTargets(DiffParams),
     DiagnoseWorkspace(DiagnoseParams),
     SimulateWorkspace(SimulateParams),
+    RunWorkspaceTests(RunTestsParams),
     ManageAssets(ManageAssetsParams),
     SearchDanbooru(DanbooruParams),
     InspectDroppedPath(InspectPathParams),
@@ -750,6 +770,24 @@ impl StudioSession {
                 };
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(out).map_err(|e| e.to_string())?,
+                ))
+            }
+            RpcRequest::RunWorkspaceTests(p) => {
+                let doc = match p.document {
+                    Some(doc) => doc,
+                    None => self
+                        .store
+                        .read_document_with_patches(&p.workspace_dir, &p.patches)?,
+                };
+                let suite = p
+                    .suite_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(Path::new);
+                let report = run_document_tests(&doc, Path::new(&p.workspace_dir), suite, None)
+                    .map_err(|e| e.to_string())?;
+                Ok(DispatchOutcome::ok(
+                    serde_json::to_value(report).map_err(|e| e.to_string())?,
                 ))
             }
             RpcRequest::ManageAssets(p) => match p.action.as_str() {

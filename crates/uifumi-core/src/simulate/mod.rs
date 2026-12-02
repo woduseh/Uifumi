@@ -3,22 +3,41 @@ pub(crate) mod cbs_eval;
 pub use cbs_eval::eval_cbs_text;
 
 use crate::{
+    cbs::{normalize_fn, parse_cbs_cst, CbsNode},
     codec_charx::normalize_regex_type,
     lua_eval::{run_sandboxed_lua, TriggerTrace},
     workspace::{load_workspace, ArtifactKind, LorebookItem, RegexItem, WorkspaceDocument},
     Result,
 };
-use cbs_eval::eval_cbs_text_with_temp;
+use cbs_eval::{eval_cbs_text_with_env, eval_cbs_text_with_temp, splitmix64, CbsEnv};
 use fancy_regex::RegexBuilder as FancyRegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{Arc, OnceLock, RwLock},
 };
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SimChatMessage {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CompiledPromptMessage {
+    pub role: String,
+    pub content: String,
+    pub source: String,
+    pub estimated_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +66,24 @@ pub struct SimulateRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub lua_event: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub chat_history: Vec<SimChatMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub persona_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub author_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub scan_depth: Option<usize>,
+    #[serde(default = "default_true")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub enable_recursion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable, type = "number"))]
+    pub seed: Option<u64>,
 }
 
 impl Default for SimulateRequest {
@@ -61,6 +98,12 @@ impl Default for SimulateRequest {
             prompt_id: None,
             run_lua: true,
             lua_event: None,
+            chat_history: Vec::new(),
+            persona_prompt: None,
+            author_note: None,
+            scan_depth: None,
+            enable_recursion: true,
+            seed: None,
         }
     }
 }
@@ -124,6 +167,18 @@ pub struct SimulateCaseOverride {
     pub run_lua: Option<bool>,
     #[serde(default)]
     pub lua_event: Option<String>,
+    #[serde(default)]
+    pub chat_history: Option<Vec<SimChatMessage>>,
+    #[serde(default)]
+    pub persona_prompt: Option<String>,
+    #[serde(default)]
+    pub author_note: Option<String>,
+    #[serde(default)]
+    pub scan_depth: Option<usize>,
+    #[serde(default)]
+    pub enable_recursion: Option<bool>,
+    #[serde(default)]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +188,12 @@ pub struct SimulateResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub prompt_blocks: Vec<SimulatedPromptBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub compiled_messages: Vec<CompiledPromptMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub unexpanded_cbs: Vec<String>,
     pub before_text: String,
     pub after_lua: String,
     pub after_cbs: String,
@@ -684,6 +745,21 @@ pub fn simulate_document_batch(
                     .or_else(|| base_req.prompt_id.clone()),
                 run_lua: c.run_lua.unwrap_or(base_req.run_lua),
                 lua_event: c.lua_event.clone().or_else(|| base_req.lua_event.clone()),
+                chat_history: c
+                    .chat_history
+                    .clone()
+                    .unwrap_or_else(|| base_req.chat_history.clone()),
+                persona_prompt: c
+                    .persona_prompt
+                    .clone()
+                    .or_else(|| base_req.persona_prompt.clone()),
+                author_note: c
+                    .author_note
+                    .clone()
+                    .or_else(|| base_req.author_note.clone()),
+                scan_depth: c.scan_depth.or(base_req.scan_depth),
+                enable_recursion: c.enable_recursion.unwrap_or(base_req.enable_recursion),
+                seed: c.seed.or(base_req.seed),
             };
             let label = if c.label.trim().is_empty() {
                 format!("case_{}", idx + 1)
@@ -706,6 +782,244 @@ fn matches_prompt_filter(block: &crate::workspace::PromptBlockItem, filter: &str
         || block.name.as_deref() == Some(f)
 }
 
+fn normalize_prompt_role(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user" => "user",
+        "assistant" | "char" | "bot" | "model" => "assistant",
+        _ => "system",
+    }
+}
+
+fn lore_extra_bool(lore: &LorebookItem, camel: &str, snake: &str) -> bool {
+    let direct = lore
+        .extra
+        .get(snake)
+        .or_else(|| lore.extra.get(camel))
+        .and_then(|v| v.as_bool());
+    if let Some(b) = direct {
+        return b;
+    }
+    lore.extra
+        .get("extensions")
+        .and_then(|e| e.as_object())
+        .and_then(|ext| ext.get(camel).or_else(|| ext.get(snake)))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn lore_scan_depth(lore: &LorebookItem, default_depth: usize) -> usize {
+    let direct = lore
+        .extra
+        .get("scan_depth")
+        .or_else(|| lore.extra.get("scanDepth"))
+        .and_then(|v| v.as_u64());
+    if let Some(d) = direct {
+        return d as usize;
+    }
+    lore.extra
+        .get("extensions")
+        .and_then(|e| e.as_object())
+        .and_then(|ext| ext.get("scanDepth").or_else(|| ext.get("scan_depth")))
+        .and_then(|v| v.as_u64())
+        .map(|d| d as usize)
+        .unwrap_or(default_depth)
+}
+
+fn lore_depth_role(lore: &LorebookItem) -> &'static str {
+    let raw = lore
+        .extra
+        .get("role")
+        .or_else(|| {
+            lore.extra
+                .get("extensions")
+                .and_then(|e| e.as_object())
+                .and_then(|ext| ext.get("role"))
+        });
+    match raw {
+        Some(serde_json::Value::String(s)) => normalize_prompt_role(s),
+        Some(serde_json::Value::Number(n)) => match n.as_i64() {
+            Some(1) => "user",
+            Some(2) => "assistant",
+            _ => "system",
+        },
+        _ => "system",
+    }
+}
+
+fn lore_passes_probability(lore: &LorebookItem, seed: u64) -> bool {
+    if lore.use_probability == Some(false) || lore.probability >= 100 {
+        return true;
+    }
+    if lore.probability <= 0 {
+        return lore.use_probability != Some(true);
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
+    for part in [&lore.id, &lore.file_path, &lore.comment, &lore.keys] {
+        for &b in part.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let roll = (splitmix64(hash) % 100) as i64;
+    roll < lore.probability
+}
+
+fn match_lore_entry(lore: &LorebookItem, hay: &str, lower_hay: &str) -> Option<String> {
+    if lore.always_active || lore.mode == "constant" {
+        return Some("alwaysActive".to_string());
+    }
+    let primary = match_lore_keys(hay, lower_hay, &lore.keys, lore.use_regex)?;
+    if lore.selective && !lore.secondary_keys.trim().is_empty() {
+        let logic = lore.selective_logic.unwrap_or(0);
+        match_secondary_lore_keys(
+            hay,
+            lower_hay,
+            &lore.secondary_keys,
+            lore.use_regex,
+            logic,
+        )
+        .map(|sec| {
+            if sec.is_empty() {
+                primary
+            } else {
+                format!("{primary} + {sec}")
+            }
+        })
+    } else {
+        Some(primary)
+    }
+}
+
+fn push_compiled_msg(
+    out: &mut Vec<CompiledPromptMessage>,
+    role: &str,
+    source: impl Into<String>,
+    content: String,
+) {
+    if content.trim().is_empty() {
+        return;
+    }
+    let tok = estimate_tokens(&content);
+    out.push(CompiledPromptMessage {
+        role: normalize_prompt_role(role).to_string(),
+        content,
+        source: source.into(),
+        estimated_tokens: tok,
+    });
+}
+
+fn slice_chat_range(
+    turns: &[CompiledPromptMessage],
+    range_start: Option<i64>,
+    range_end: Option<&serde_json::Value>,
+) -> Vec<CompiledPromptMessage> {
+    let len = turns.len() as isize;
+    let start = match range_start {
+        Some(n) if n < 0 => (len + n as isize).max(0) as usize,
+        Some(n) => (n as usize).min(turns.len()),
+        None => 0,
+    };
+    let end = match range_end {
+        Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("end") => turns.len(),
+        Some(serde_json::Value::Number(num)) => {
+            let n = num.as_i64().unwrap_or(len as i64);
+            if n < 0 {
+                (len + n as isize).max(0) as usize
+            } else {
+                (n as usize).min(turns.len())
+            }
+        }
+        _ => turns.len(),
+    };
+    if start < end {
+        turns[start..end].to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+fn record_unexpanded_cbs(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn collect_unexpanded_cbs_from_nodes(
+    text: &str,
+    nodes: &[CbsNode],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    for node in nodes {
+        match node {
+            CbsNode::Text { .. } | CbsNode::Comment { .. } => {}
+            CbsNode::StrayCloser { span, .. } | CbsNode::StrayElse { span } => {
+                record_unexpanded_cbs(span.slice(text), seen, out);
+            }
+            CbsNode::Block {
+                open_span,
+                close_span,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if close_span.is_none() {
+                    record_unexpanded_cbs(open_span.slice(text), seen, out);
+                }
+                collect_unexpanded_cbs_from_nodes(text, then_body, seen, out);
+                if let Some(eb) = else_body {
+                    collect_unexpanded_cbs_from_nodes(text, eb, seen, out);
+                }
+            }
+            CbsNode::Macro {
+                span,
+                inner_span,
+                segments,
+                closed,
+            } => {
+                if !closed {
+                    record_unexpanded_cbs(span.slice(text), seen, out);
+                    continue;
+                }
+                let head = if let Some(first) = segments.first() {
+                    normalize_fn(first.span.slice(text))
+                } else {
+                    normalize_fn(inner_span.slice(text))
+                };
+                if matches!(
+                    head.as_str(),
+                    "raw" | "img" | "image" | "video" | "audio" | "bgm" | "emotion" | "asset"
+                ) {
+                    continue;
+                }
+                record_unexpanded_cbs(span.slice(text), seen, out);
+            }
+        }
+    }
+}
+
+fn collect_unexpanded_cbs(
+    after_regex: &str,
+    compiled_messages: &[CompiledPromptMessage],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if after_regex.contains("{{") {
+        let nodes = parse_cbs_cst(after_regex);
+        collect_unexpanded_cbs_from_nodes(after_regex, &nodes, &mut seen, &mut out);
+    }
+    for msg in compiled_messages {
+        if msg.content.contains("{{") {
+            let nodes = parse_cbs_cst(&msg.content);
+            collect_unexpanded_cbs_from_nodes(&msg.content, &nodes, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
 pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> SimulateResult {
     let mut vars = parse_default_vars(&doc.variables);
     for (k, v) in &req.variables {
@@ -716,6 +1030,36 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
     let mut toggles = parse_default_toggles(&doc.toggles);
     for (k, v) in &req.toggles {
         toggles.insert(k.clone(), v.clone());
+    }
+
+    let persona = req.persona_prompt.as_deref().unwrap_or("");
+    let ai_model = doc.manifest.ai_model.as_deref().unwrap_or("");
+    let max_context = doc.manifest.max_context.unwrap_or(0);
+    let seed = req.seed.unwrap_or(0);
+    let mut call_counter = 0u64;
+
+    macro_rules! eval_cbs {
+        ($src:expr, $vars_ref:expr, $temp_ref:expr, $slot:expr) => {
+            eval_cbs_text_with_env(
+                $src,
+                CbsEnv {
+                    char_name: &doc.manifest.name,
+                    user_name: &req.user_name,
+                    char_desc: &doc.description,
+                    persona,
+                    ai_model,
+                    max_context,
+                    chat_history: &req.chat_history,
+                    current_message: &req.message,
+                    default_slot: $slot,
+                    seed,
+                    call_counter: &mut call_counter,
+                },
+                $vars_ref,
+                $temp_ref,
+                &toggles,
+            )
+        };
     }
 
     let use_risup_prompts = doc.kind == ArtifactKind::Risup
@@ -778,6 +1122,7 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         };
 
     let mut active_lore: Vec<ActivatedLore> = Vec::new();
+    let mut rendered_lore_entries: Vec<(&LorebookItem, String)> = Vec::new();
     let lore_sorted: Vec<&LorebookItem> = {
         let mut v: Vec<&LorebookItem> = doc
             .lorebook
@@ -788,45 +1133,39 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         v
     };
 
-    let lower_message = req.message.to_lowercase();
-    for lore in lore_sorted {
-        let reason = if lore.always_active || lore.mode == "constant" {
-            Some("alwaysActive".to_string())
-        } else if let Some(primary) =
-            match_lore_keys(&req.message, &lower_message, &lore.keys, lore.use_regex)
-        {
-            if lore.selective && !lore.secondary_keys.trim().is_empty() {
-                let logic = lore.selective_logic.unwrap_or(0);
-                match_secondary_lore_keys(
-                    &req.message,
-                    &lower_message,
-                    &lore.secondary_keys,
-                    lore.use_regex,
-                    logic,
-                )
-                .map(|sec| {
-                    if sec.is_empty() {
-                        primary
-                    } else {
-                        format!("{primary} + {sec}")
-                    }
-                })
-            } else {
-                Some(primary)
-            }
-        } else {
-            None
-        };
+    let mut scan_msgs: Vec<&str> = req
+        .chat_history
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
+    if !req.message.is_empty() {
+        scan_msgs.push(req.message.as_str());
+    }
+    let default_scan_depth = req.scan_depth.unwrap_or(10);
+    let mut activated_indices: HashSet<usize> = HashSet::new();
+    let mut frontier_texts: Vec<String> = Vec::new();
 
-        if let Some(reason) = reason {
-            let evaluated = eval_cbs_text_with_temp(
-                &lore.content,
-                &doc.manifest.name,
-                &req.user_name,
-                &mut vars,
-                &mut temp_vars,
-                &toggles,
-            );
+    for (idx, lore) in lore_sorted.iter().enumerate() {
+        let entry_depth = lore_scan_depth(lore, default_scan_depth);
+        let hay = if lore.always_active || lore.mode == "constant" {
+            String::new()
+        } else if entry_depth == 0 || scan_msgs.is_empty() {
+            req.message.clone()
+        } else {
+            let start = scan_msgs.len().saturating_sub(entry_depth);
+            scan_msgs[start..].join("\n")
+        };
+        let lower_hay = hay.to_lowercase();
+
+        if let Some(reason) = match_lore_entry(lore, &hay, &lower_hay) {
+            if !lore_passes_probability(lore, seed) {
+                continue;
+            }
+            activated_indices.insert(idx);
+            let evaluated = eval_cbs!(&lore.content, &mut vars, &mut temp_vars, "");
+            if !lore_extra_bool(lore, "preventRecursion", "prevent_recursion") {
+                frontier_texts.push(evaluated.clone());
+            }
             active_lore.push(ActivatedLore {
                 comment: lore.comment.clone(),
                 file_path: lore.file_path.clone(),
@@ -834,6 +1173,45 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
                 reason,
                 estimated_tokens: estimate_tokens(&evaluated),
             });
+            rendered_lore_entries.push((lore, evaluated));
+        }
+    }
+
+    if req.enable_recursion {
+        for round in 1..=4usize {
+            if frontier_texts.is_empty() {
+                break;
+            }
+            let rec_hay = frontier_texts.join("\n");
+            let rec_lower = rec_hay.to_lowercase();
+            let mut next_frontier = Vec::new();
+
+            for (idx, lore) in lore_sorted.iter().enumerate() {
+                if activated_indices.contains(&idx)
+                    || lore_extra_bool(lore, "excludeRecursion", "exclude_recursion")
+                {
+                    continue;
+                }
+                if let Some(reason) = match_lore_entry(lore, &rec_hay, &rec_lower) {
+                    if !lore_passes_probability(lore, seed) {
+                        continue;
+                    }
+                    activated_indices.insert(idx);
+                    let evaluated = eval_cbs!(&lore.content, &mut vars, &mut temp_vars, "");
+                    if !lore_extra_bool(lore, "preventRecursion", "prevent_recursion") {
+                        next_frontier.push(evaluated.clone());
+                    }
+                    active_lore.push(ActivatedLore {
+                        comment: lore.comment.clone(),
+                        file_path: lore.file_path.clone(),
+                        insert_order: lore.insert_order,
+                        reason: format!("recursion({round}):{reason}"),
+                        estimated_tokens: estimate_tokens(&evaluated),
+                    });
+                    rendered_lore_entries.push((lore, evaluated));
+                }
+            }
+            frontier_texts = next_frontier;
         }
     }
 
@@ -852,14 +1230,7 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
                 p.inner_format.as_deref().filter(|s| !s.is_empty())
             };
             if let Some(src) = raw_src {
-                let rendered = eval_cbs_text_with_temp(
-                    src,
-                    &doc.manifest.name,
-                    &req.user_name,
-                    &mut vars,
-                    &mut temp_vars,
-                    &toggles,
-                );
+                let rendered = eval_cbs!(src, &mut vars, &mut temp_vars, "");
                 let active = !rendered.trim().is_empty();
                 let tok = if active {
                     estimate_tokens(&rendered)
@@ -894,14 +1265,7 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
         }
         rendered_chunks.join("\n\n")
     } else {
-        eval_cbs_text_with_temp(
-            &after_lua,
-            &doc.manifest.name,
-            &req.user_name,
-            &mut vars,
-            &mut temp_vars,
-            &toggles,
-        )
+        eval_cbs!(&after_lua, &mut vars, &mut temp_vars, "")
     };
 
     let mut current = after_cbs.clone();
@@ -932,17 +1296,241 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
     }
 
     let after_regex = if !applied_regex.is_empty() && current.contains("{{") {
-        eval_cbs_text_with_temp(
-            &current,
-            &doc.manifest.name,
-            &req.user_name,
-            &mut vars,
-            &mut temp_vars,
-            &toggles,
-        )
+        eval_cbs!(&current, &mut vars, &mut temp_vars, "")
     } else {
         current
     };
+
+    let mut before_char_lore = Vec::new();
+    let mut after_char_lore = Vec::new();
+    let mut depth_lore: Vec<(usize, &'static str, String)> = Vec::new();
+    for (lore, text) in &rendered_lore_entries {
+        if text.trim().is_empty() {
+            continue;
+        }
+        match lore.position.as_str() {
+            "after_char" => after_char_lore.push(text.clone()),
+            "at_depth" => depth_lore.push((
+                lore.depth.max(0) as usize,
+                lore_depth_role(lore),
+                text.clone(),
+            )),
+            _ => before_char_lore.push(text.clone()),
+        }
+    }
+
+    let mut compile_vars = vars.clone();
+    let mut compile_temp = temp_vars.clone();
+
+    let mut base_turns: Vec<CompiledPromptMessage> = Vec::new();
+    for msg in &req.chat_history {
+        push_compiled_msg(&mut base_turns, &msg.role, "chat_history", msg.content.clone());
+    }
+    if !req.message.is_empty() {
+        push_compiled_msg(&mut base_turns, "user", "user_message", req.message.clone());
+    } else if base_turns.is_empty() && doc.kind != ArtifactKind::Risup && !doc.first_message.is_empty() {
+        let fm = eval_cbs!(&doc.first_message, &mut compile_vars, &mut compile_temp, "");
+        push_compiled_msg(&mut base_turns, "assistant", "first_message", fm);
+    }
+
+    let mut depth_buckets: BTreeMap<usize, Vec<(&'static str, String)>> = BTreeMap::new();
+    for (d, role, text) in &depth_lore {
+        let pos = base_turns.len().saturating_sub(*d);
+        depth_buckets
+            .entry(pos)
+            .or_default()
+            .push((*role, text.clone()));
+    }
+    let mut conversation_turns: Vec<CompiledPromptMessage> =
+        Vec::with_capacity(base_turns.len() + depth_lore.len());
+    for idx in 0..=base_turns.len() {
+        if let Some(injected) = depth_buckets.get(&idx) {
+            for (role, text) in injected {
+                push_compiled_msg(&mut conversation_turns, role, "lorebook:at_depth", text.clone());
+            }
+        }
+        if let Some(turn) = base_turns.get(idx) {
+            conversation_turns.push(turn.clone());
+        }
+    }
+
+    let mut compiled_messages: Vec<CompiledPromptMessage> = Vec::new();
+    let eval_desc = eval_cbs!(&doc.description, &mut compile_vars, &mut compile_temp, "");
+    let eval_global_note = eval_cbs!(&doc.global_note, &mut compile_vars, &mut compile_temp, "");
+    let eval_persona = eval_cbs!(persona, &mut compile_vars, &mut compile_temp, "");
+    let eval_author_note = eval_cbs!(
+        req.author_note.as_deref().unwrap_or(""),
+        &mut compile_vars,
+        &mut compile_temp,
+        ""
+    );
+    let all_non_depth_lore = before_char_lore
+        .iter()
+        .chain(after_char_lore.iter())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    if doc.kind == ArtifactKind::Risup && !doc.prompts.is_empty() {
+        let pid = req.prompt_id.as_deref().unwrap_or("");
+        for p in doc
+            .prompts
+            .iter()
+            .filter(|p| matches_prompt_filter(p, pid))
+        {
+            let btype = p.block_type.to_ascii_lowercase();
+            let role = p.role.as_deref().unwrap_or("system");
+            let source = p
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if !p.id.is_empty() {
+                    p.id.as_str()
+                } else {
+                    p.block_type.as_str()
+                });
+            macro_rules! wrap_slot {
+                ($slot_val:expr) => {{
+                    let sv: &str = $slot_val;
+                    if sv.trim().is_empty() {
+                        String::new()
+                    } else if let Some(fmt) =
+                        p.inner_format.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        eval_cbs!(fmt, &mut compile_vars, &mut compile_temp, sv)
+                    } else {
+                        sv.to_string()
+                    }
+                }};
+            }
+            match btype.as_str() {
+                "chat" => {
+                    for m in slice_chat_range(
+                        &conversation_turns,
+                        p.range_start,
+                        p.range_end.as_ref(),
+                    ) {
+                        compiled_messages.push(m);
+                    }
+                }
+                "description" => {
+                    let text = wrap_slot!(&eval_desc);
+                    push_compiled_msg(&mut compiled_messages, role, source, text);
+                }
+                "persona" => {
+                    let text = wrap_slot!(&eval_persona);
+                    push_compiled_msg(&mut compiled_messages, role, source, text);
+                }
+                "lorebook" => {
+                    let text = wrap_slot!(&all_non_depth_lore);
+                    push_compiled_msg(&mut compiled_messages, role, source, text);
+                }
+                "authornote" => {
+                    let text = wrap_slot!(&eval_author_note);
+                    push_compiled_msg(&mut compiled_messages, role, source, text);
+                }
+                "memory" | "posteverything" | "globalnote" => {
+                    let base = if !p.text.is_empty() {
+                        eval_cbs!(&p.text, &mut compile_vars, &mut compile_temp, "")
+                    } else {
+                        eval_global_note.clone()
+                    };
+                    let text = wrap_slot!(&base);
+                    push_compiled_msg(&mut compiled_messages, role, source, text);
+                }
+                _ => {
+                    if !p.text.is_empty() {
+                        let rendered =
+                            eval_cbs!(&p.text, &mut compile_vars, &mut compile_temp, "");
+                        push_compiled_msg(&mut compiled_messages, role, source, rendered);
+                    }
+                }
+            }
+        }
+    } else if doc.kind == ArtifactKind::Risup && !doc.manifest.formatting_order.is_empty() {
+        let eval_jb = eval_cbs!(&doc.first_message, &mut compile_vars, &mut compile_temp, "");
+        for slot in &doc.manifest.formatting_order {
+            let Some(name) = slot.as_str() else {
+                continue;
+            };
+            match name {
+                "main" => push_compiled_msg(&mut compiled_messages, "system", "main", eval_desc.clone()),
+                "description" => {
+                    push_compiled_msg(&mut compiled_messages, "system", "description", eval_desc.clone());
+                }
+                "personaPrompt" => {
+                    push_compiled_msg(&mut compiled_messages, "system", "persona", eval_persona.clone());
+                }
+                "lorebook" => {
+                    push_compiled_msg(
+                        &mut compiled_messages,
+                        "system",
+                        "lorebook",
+                        all_non_depth_lore.clone(),
+                    );
+                }
+                "chats" => {
+                    if conversation_turns.len() > 1 {
+                        compiled_messages
+                            .extend(conversation_turns[..conversation_turns.len() - 1].iter().cloned());
+                    }
+                }
+                "lastChat" => {
+                    if let Some(last) = conversation_turns.last() {
+                        compiled_messages.push(last.clone());
+                    }
+                }
+                "jailbreak" => {
+                    push_compiled_msg(&mut compiled_messages, "system", "jailbreak", eval_jb.clone());
+                }
+                "globalNote" => {
+                    push_compiled_msg(
+                        &mut compiled_messages,
+                        "system",
+                        "global_note",
+                        eval_global_note.clone(),
+                    );
+                }
+                "authorNote" => {
+                    push_compiled_msg(
+                        &mut compiled_messages,
+                        "system",
+                        "author_note",
+                        eval_author_note.clone(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    } else {
+        if !before_char_lore.is_empty() {
+            push_compiled_msg(
+                &mut compiled_messages,
+                "system",
+                "lorebook:before_char",
+                before_char_lore.join("\n\n"),
+            );
+        }
+        push_compiled_msg(&mut compiled_messages, "system", "description", eval_desc);
+        push_compiled_msg(&mut compiled_messages, "system", "persona", eval_persona);
+        if !after_char_lore.is_empty() {
+            push_compiled_msg(
+                &mut compiled_messages,
+                "system",
+                "lorebook:after_char",
+                after_char_lore.join("\n\n"),
+            );
+        }
+        push_compiled_msg(&mut compiled_messages, "system", "global_note", eval_global_note);
+        compiled_messages.extend(conversation_turns);
+        push_compiled_msg(&mut compiled_messages, "system", "author_note", eval_author_note);
+        if doc.kind == ArtifactKind::Risup && !doc.first_message.is_empty() {
+            let eval_jb = eval_cbs!(&doc.first_message, &mut compile_vars, &mut compile_temp, "");
+            push_compiled_msg(&mut compiled_messages, "system", "jailbreak", eval_jb);
+        }
+    }
+
+    let unexpanded_cbs = collect_unexpanded_cbs(&after_regex, &compiled_messages);
 
     let lore_tokens: usize = active_lore.iter().map(|l| l.estimated_tokens).sum();
     let estimated_tokens = estimate_tokens(&after_regex) + lore_tokens;
@@ -950,6 +1538,8 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
     SimulateResult {
         active_lore,
         prompt_blocks,
+        compiled_messages,
+        unexpanded_cbs,
         before_text,
         after_lua,
         after_cbs,
@@ -1229,5 +1819,248 @@ mod tests {
             "Core v6\n\nThink step by step (v6)"
         );
         assert!(on_res.estimated_tokens > off_res.estimated_tokens);
+    }
+
+    #[test]
+    fn evaluates_extended_cbs_context_math_string_array_and_dict_macros() {
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            manifest: WorkspaceManifest {
+                name: "Nia".into(),
+                ai_model: Some("gemini-pro".into()),
+                max_context: Some(128_000),
+                ..Default::default()
+            },
+            description: "Brave librarian".into(),
+            first_message: concat!(
+                "last={{lastmessage}}|char={{lastcharmessage}}|idx={{chatindex}}|",
+                "desc={{chardesc}}|persona={{persona}}|model={{model}}|ctx={{maxcontext}}|",
+                "math={{round::3.6}}/{{floor::3.9}}/{{ceil::3.1}}/{{abs::-7}}/{{min::9::2::5}}/{{max::9::2::5}}/{{pow::2::4}}|",
+                "str={{length::안녕!}}/{{contains::hello world::world}}/{{startswith::abc::ab}}/{{endswith::abc::bc}}|",
+                "arr={{settempvar::a::{{split::red,blue,green::,}}}}{{arraylength::{{gettempvar::a}}}}:{{arrayelement::{{gettempvar::a}}::-1}}:",
+                "{{arrayincludes::{{arraypush::{{gettempvar::a}}::gold}}::gold}}:",
+                "{{join::{{arraypop::{{gettempvar::a}}}}::-}}|",
+                "dict={{settempvar::d::{{makedict::hp::10::mp::5}}}}{{dictelement::{{dictset::{{gettempvar::d}}::hp::25}}::hp}}|",
+                "dice={{roll::2d6}}|rand={{randint::1::10}}|pick0={{random::alpha::beta::gamma}}"
+            )
+            .into(),
+            ..Default::default()
+        };
+
+        let req = SimulateRequest {
+            message: "Open the gate".into(),
+            user_name: "Jaeyeon".into(),
+            persona_prompt: Some("Night traveler".into()),
+            chat_history: vec![
+                SimChatMessage {
+                    role: "user".into(),
+                    content: "Hello".into(),
+                },
+                SimChatMessage {
+                    role: "assistant".into(),
+                    content: "Welcome back".into(),
+                },
+            ],
+            seed: Some(42),
+            ..Default::default()
+        };
+
+        let res1 = simulate_document(&doc, &req);
+        let res2 = simulate_document(&doc, &req);
+        assert_eq!(res1.after_cbs, res2.after_cbs);
+        assert!(res1.after_cbs.contains("last=Open the gate|char=Welcome back|idx=2|"));
+        assert!(res1.after_cbs.contains("desc=Brave librarian|persona=Night traveler|model=gemini-pro|ctx=128000|"));
+        assert!(res1.after_cbs.contains("math=4/3/4/7/2/9/16|"));
+        assert!(res1.after_cbs.contains("str=3/1/1/1|"));
+        assert!(res1.after_cbs.contains("arr=3:green:1:red-blue|"));
+        assert!(res1.after_cbs.contains("dict=25|"));
+        assert!(res1.unexpanded_cbs.is_empty(), "unexpected: {:?}", res1.unexpanded_cbs);
+
+        let zero_seed = simulate_document(
+            &doc,
+            &SimulateRequest {
+                seed: Some(0),
+                ..req.clone()
+            },
+        );
+        assert!(zero_seed.after_cbs.ends_with("|pick0=alpha"));
+    }
+
+    #[test]
+    fn multiturn_lorebook_supports_scan_depth_recursion_probability_and_at_depth_injection() {
+        let mut excl_extra = serde_json::Map::new();
+        excl_extra.insert("excludeRecursion".into(), serde_json::Value::Bool(true));
+
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            manifest: WorkspaceManifest {
+                name: "Nia".into(),
+                ..Default::default()
+            },
+            description: "Library keeper".into(),
+            lorebook: vec![
+                LorebookItem {
+                    id: "l_old".into(),
+                    comment: "OldHistoryOnly".into(),
+                    keys: "ancient_seal".into(),
+                    insert_order: 10,
+                    mode: "normal".into(),
+                    position: "before_char".into(),
+                    probability: 100,
+                    content: "Seal info".into(),
+                    ..Default::default()
+                },
+                LorebookItem {
+                    id: "l_root".into(),
+                    comment: "Tower".into(),
+                    keys: "tower".into(),
+                    insert_order: 20,
+                    mode: "normal".into(),
+                    position: "before_char".into(),
+                    probability: 100,
+                    content: "Inside the tower sleeps a dragon.".into(),
+                    ..Default::default()
+                },
+                LorebookItem {
+                    id: "l_rec".into(),
+                    comment: "Dragon".into(),
+                    keys: "dragon".into(),
+                    insert_order: 30,
+                    mode: "normal".into(),
+                    position: "at_depth".into(),
+                    depth: 1,
+                    probability: 100,
+                    content: "Dragon depth note".into(),
+                    ..Default::default()
+                },
+                LorebookItem {
+                    id: "l_excl".into(),
+                    comment: "ExcludedRec".into(),
+                    keys: "dragon".into(),
+                    insert_order: 40,
+                    mode: "normal".into(),
+                    position: "after_char".into(),
+                    probability: 100,
+                    content: "Should not fire recursively".into(),
+                    extra: excl_extra,
+                    ..Default::default()
+                },
+                LorebookItem {
+                    id: "l_zero".into(),
+                    comment: "ZeroProb".into(),
+                    keys: "tower".into(),
+                    insert_order: 50,
+                    mode: "normal".into(),
+                    position: "before_char".into(),
+                    probability: 0,
+                    use_probability: Some(true),
+                    content: "Never triggers".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let res = simulate_document(
+            &doc,
+            &SimulateRequest {
+                message: "Let us enter the tower".into(),
+                chat_history: vec![
+                    SimChatMessage {
+                        role: "user".into(),
+                        content: "Mentioned ancient_seal long ago".into(),
+                    },
+                    SimChatMessage {
+                        role: "assistant".into(),
+                        content: "Middle turn".into(),
+                    },
+                ],
+                scan_depth: Some(2),
+                enable_recursion: true,
+                seed: Some(7),
+                ..Default::default()
+            },
+        );
+
+        let names: Vec<&str> = res.active_lore.iter().map(|l| l.comment.as_str()).collect();
+        assert_eq!(names, vec!["Tower", "Dragon"]);
+        assert!(res.active_lore[1].reason.starts_with("recursion(1):"));
+
+        let depth_idx = res
+            .compiled_messages
+            .iter()
+            .position(|m| m.source == "lorebook:at_depth")
+            .expect("at_depth lore must be injected into compiled_messages");
+        let user_idx = res
+            .compiled_messages
+            .iter()
+            .position(|m| m.source == "user_message")
+            .expect("user_message must be present");
+        assert_eq!(depth_idx + 1, user_idx);
+    }
+
+    #[test]
+    fn risup_prompt_compiler_handles_inner_format_chat_ranges_and_unexpanded_cbs() {
+        use crate::workspace::PromptBlockItem;
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Risup,
+            manifest: WorkspaceManifest {
+                name: "PresetA".into(),
+                ..Default::default()
+            },
+            description: "Main char desc".into(),
+            prompts: vec![
+                PromptBlockItem {
+                    id: "p_sys".into(),
+                    block_type: "plain".into(),
+                    role: Some("system".into()),
+                    name: Some("Sys".into()),
+                    text: "System {{img::banner}} {{unknown_macro_xyz}}".into(),
+                    ..Default::default()
+                },
+                PromptBlockItem {
+                    id: "p_desc".into(),
+                    block_type: "description".into(),
+                    role: Some("system".into()),
+                    name: Some("Desc".into()),
+                    inner_format: Some("<char>{{slot}}</char>".into()),
+                    ..Default::default()
+                },
+                PromptBlockItem {
+                    id: "p_chat".into(),
+                    block_type: "chat".into(),
+                    range_start: Some(-2),
+                    range_end: Some(serde_json::Value::String("end".into())),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let res = simulate_document(
+            &doc,
+            &SimulateRequest {
+                message: "Turn 3".into(),
+                chat_history: vec![
+                    SimChatMessage {
+                        role: "user".into(),
+                        content: "Turn 1".into(),
+                    },
+                    SimChatMessage {
+                        role: "assistant".into(),
+                        content: "Turn 2".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(res.compiled_messages.len(), 4);
+        assert_eq!(res.compiled_messages[1].content, "<char>Main char desc</char>");
+        assert_eq!(res.compiled_messages[2].role, "assistant");
+        assert_eq!(res.compiled_messages[2].content, "Turn 2");
+        assert_eq!(res.compiled_messages[3].role, "user");
+        assert_eq!(res.compiled_messages[3].content, "Turn 3");
+        assert_eq!(res.unexpanded_cbs, vec!["{{unknown_macro_xyz}}".to_string()]);
     }
 }
