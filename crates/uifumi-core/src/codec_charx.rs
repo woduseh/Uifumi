@@ -146,7 +146,49 @@ pub fn normalize_regex_entry(entry: &mut Value) {
     }
 }
 
+pub fn deterministic_module_id(seed_name: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"uifumi:charx:module:");
+    hasher.update(seed_name.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
+fn is_default_ccv3_lore_extension(key: &str, val: &Value) -> bool {
+    match (key, val) {
+        (
+            "depth" | "selectiveLogic" | "probability" | "useProbability" | "displayIndex",
+            _,
+        ) => true,
+        ("addMemo", Value::Bool(true)) => true,
+        ("excludeRecursion" | "groupOverride" | "vectorized", Value::Bool(false)) => true,
+        ("group" | "automationId", Value::String(s)) if s.is_empty() => true,
+        ("groupWeight", Value::Number(n)) if n.as_i64() == Some(100) => true,
+        (
+            "scanDepth" | "caseSensitive" | "matchWholeWords" | "useGroupScoring" | "role",
+            Value::Null,
+        ) => true,
+        _ => false,
+    }
+}
+
 pub fn risu_lore_to_ccv3(entry: &Value, index: usize) -> Value {
+    let force_str_id = entry
+        .get("__uifumi_ccv3_id_str__")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    risu_lore_to_ccv3_with_id_hint(entry, index, force_str_id)
+}
+
+pub fn risu_lore_to_ccv3_with_id_hint(
+    entry: &Value,
+    index: usize,
+    force_str_id: bool,
+) -> Value {
     let split_csv = |s: &str| -> Vec<Value> {
         s.split(',')
             .map(|k| k.trim())
@@ -256,7 +298,19 @@ pub fn risu_lore_to_ccv3(entry: &Value, index: usize) -> Value {
     map.insert("insertion_order".into(), json!(insert_order));
     map.insert("name".into(), Value::String(comment.clone()));
     map.insert("priority".into(), json!(insert_order));
-    map.insert("id".into(), json!(index));
+    let id_val = match entry.get("id").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() && !s.starts_with("lore_") => {
+            if force_str_id {
+                Value::String(s.to_string())
+            } else if let Ok(n) = s.parse::<i64>() {
+                json!(n)
+            } else {
+                Value::String(s.to_string())
+            }
+        }
+        _ => json!(index),
+    };
+    map.insert("id".into(), id_val);
     map.insert("comment".into(), Value::String(comment));
     map.insert("selective".into(), Value::Bool(selective));
     map.insert("secondary_keys".into(), Value::Array(secondary_keys));
@@ -303,6 +357,9 @@ pub fn ccv3_lore_to_risu(entry: &Value) -> Value {
     if let Some(id) = entry.get("id") {
         if let Some(s) = id.as_str() {
             map.insert("id".into(), Value::String(s.to_string()));
+            if s.parse::<i64>().is_ok() {
+                map.insert("__uifumi_ccv3_id_str__".into(), Value::Bool(true));
+            }
         } else if !id.is_null() {
             map.insert("id".into(), Value::String(id.to_string()));
         }
@@ -406,8 +463,14 @@ pub fn ccv3_lore_to_risu(entry: &Value) -> Value {
         }
     }
     if let Some(ext_obj) = ext {
-        if !ext_obj.is_empty() {
-            map.insert("extensions".into(), Value::Object(ext_obj.clone()));
+        let mut custom_ext = Map::new();
+        for (k, v) in ext_obj {
+            if !is_default_ccv3_lore_extension(k, v) {
+                custom_ext.insert(k.clone(), v.clone());
+            }
+        }
+        if !custom_ext.is_empty() {
+            map.insert("extensions".into(), Value::Object(custom_ext));
         }
     }
     Value::Object(map)
@@ -626,8 +689,12 @@ pub fn build_charx_bytes(archive: &CharxArchive) -> Result<Vec<u8>> {
     {
         let mut zip = ZipWriter::new(&mut cursor);
 
-        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default());
+        let stored = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .last_modified_time(zip::DateTime::default());
 
         for extra in &archive.extra_entries {
             let p = normalize_zip_path(&extra.path);
@@ -656,7 +723,7 @@ pub fn build_charx_bytes(archive: &CharxArchive) -> Result<Vec<u8>> {
                 "module": {
                     "name": format!("{name} Module"),
                     "description": format!("Module for {name}"),
-                    "id": Uuid::new_v4().to_string(),
+                    "id": deterministic_module_id(name),
                     "trigger": [],
                     "regex": [],
                     "lorebook": [],
@@ -981,8 +1048,12 @@ pub fn build_charx_streaming_to_writer<W: Write + Seek>(
 ) -> Result<()> {
     let mut zip = ZipWriter::new(writer);
 
-    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default());
+    let stored = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default());
 
     for extra in extra_entries {
         let p = normalize_zip_path(&extra.path);
@@ -1018,7 +1089,7 @@ pub fn build_charx_streaming_to_writer<W: Write + Seek>(
             "module": {
                 "name": format!("{name} Module"),
                 "description": format!("Module for {name}"),
-                "id": Uuid::new_v4().to_string(),
+                "id": deterministic_module_id(name),
                 "trigger": [],
                 "regex": [],
                 "lorebook": [],

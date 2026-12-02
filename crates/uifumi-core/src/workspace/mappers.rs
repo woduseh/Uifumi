@@ -127,6 +127,7 @@ pub(crate) fn lore_item_to_risu_value(item: &LorebookItem) -> Value {
     let mut map = item.extra.clone();
     let had_empty_id = map.remove("__uifumi_empty_id__").is_some();
     let had_null_insertorder = map.remove("__uifumi_null_insertorder__").is_some();
+    map.remove("__uifumi_ccv3_id_str__");
     let insert_order_val = if had_null_insertorder && item.insert_order == 100 {
         Value::Null
     } else {

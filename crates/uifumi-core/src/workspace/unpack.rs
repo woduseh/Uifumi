@@ -64,7 +64,7 @@ pub fn init_workspace(
         version: "1.0.0".to_string(),
         creator: String::new(),
         tags: Vec::new(),
-        module_id: if kind == ArtifactKind::Risum {
+        module_id: if matches!(kind, ArtifactKind::Charx | ArtifactKind::Risum) {
             Some(Uuid::new_v4().to_string())
         } else {
             None

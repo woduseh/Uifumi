@@ -66,12 +66,25 @@ pub(crate) fn strip_promoted_charx(
     }
 
     if let Some(mod_val) = module_json.as_mut() {
+        present_keys.insert("charx.has_module".into());
         let target = if mod_val.get("module").is_some() {
             mod_val.get_mut("module")
         } else {
             Some(mod_val)
         };
         if let Some(m) = target.and_then(|v| v.as_object_mut()) {
+            if let Some(id_val) = m.remove("id") {
+                present_keys.insert("charx.module.id".into());
+                if id_val.as_str() == Some("") {
+                    present_keys.insert("charx.module.empty_id".into());
+                }
+            }
+            if let Some(ns_val) = m.remove("namespace") {
+                present_keys.insert("charx.module.namespace".into());
+                if ns_val.as_str() == Some("") {
+                    present_keys.insert("charx.module.empty_namespace".into());
+                }
+            }
             for key in [
                 "lorebook",
                 "regex",

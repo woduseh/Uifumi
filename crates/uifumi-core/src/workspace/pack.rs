@@ -1,7 +1,7 @@
 use crate::{
     codec_charx::{
-        build_charx_bytes, build_charx_streaming_to_writer, risu_lore_to_ccv3, sanitize_rel_path,
-        CharxArchive, CharxAsset,
+        build_charx_bytes, build_charx_streaming_to_writer, deterministic_module_id,
+        risu_lore_to_ccv3_with_id_hint, sanitize_rel_path, CharxArchive, CharxAsset,
     },
     codec_risum::{build_risum, build_risum_streaming_to_writer},
     codec_risup::{build_risup, RisupArchive},
@@ -23,7 +23,6 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
-use uuid::Uuid;
 
 fn ensure_object_mut<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
     let entry = parent
@@ -124,7 +123,14 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
     let lore_ccv3: Vec<Value> = lore_risu
         .iter()
         .enumerate()
-        .map(|(i, e)| risu_lore_to_ccv3(e, i))
+        .map(|(i, e)| {
+            let force_str_id = doc.lorebook[i]
+                .extra
+                .get("__uifumi_ccv3_id_str__")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            risu_lore_to_ccv3_with_id_hint(e, i, force_str_id)
+        })
         .collect();
     let regex_vals: Vec<Value> = doc.regex_scripts.iter().map(regex_item_to_value).collect();
     let merged_triggers = rebuild_triggers(&doc.lua_triggers, &doc.trigger_scripts);
@@ -253,7 +259,7 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
                 "module": {
                     "name": format!("{} Module", doc.manifest.name),
                     "description": format!("Module for {}", doc.manifest.name),
-                    "id": doc.manifest.module_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    "id": doc.manifest.module_id.clone().unwrap_or_else(|| deterministic_module_id(&doc.manifest.name)),
                     "trigger": [],
                     "regex": [],
                     "lorebook": [],
@@ -267,6 +273,27 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
         Some(&mut module_json)
     };
     if let Some(m) = target_mod.and_then(|v| v.as_object_mut()) {
+        if let Some(ref mid) = doc.manifest.module_id {
+            m.insert("id".into(), Value::String(mid.clone()));
+        } else if raw.present_keys.contains("charx.module.empty_id") {
+            m.insert("id".into(), Value::String(String::new()));
+        } else if raw.present_keys.contains("charx.has_module")
+            && !raw.present_keys.contains("charx.module.id")
+        {
+            m.remove("id");
+        } else {
+            m.insert(
+                "id".into(),
+                Value::String(deterministic_module_id(&doc.manifest.name)),
+            );
+        }
+        if let Some(ref ns) = doc.manifest.module_namespace {
+            m.insert("namespace".into(), Value::String(ns.clone()));
+        } else if raw.present_keys.contains("charx.module.empty_namespace") {
+            m.insert("namespace".into(), Value::String(String::new()));
+        } else {
+            m.remove("namespace");
+        }
         m.insert("lorebook".into(), Value::Array(lore_risu));
         m.insert("regex".into(), Value::Array(regex_vals));
         m.insert("trigger".into(), Value::Array(merged_triggers));
@@ -389,7 +416,7 @@ pub fn build_risum_doc_value(doc: &WorkspaceDocument, raw: &RawSidecar) -> Value
                 "module": {
                     "name": doc.manifest.name.clone(),
                     "description": doc.description.clone(),
-                    "id": doc.manifest.module_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    "id": doc.manifest.module_id.clone().unwrap_or_else(|| deterministic_module_id(&doc.manifest.name)),
                     "trigger": [],
                     "regex": [],
                     "lorebook": [],
