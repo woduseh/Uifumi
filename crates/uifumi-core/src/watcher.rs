@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         mpsc::{self, RecvTimeoutError},
         Arc, Mutex,
@@ -110,7 +110,48 @@ impl Drop for SelfWriteGuard {
 }
 
 pub fn canonical_or_raw(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if path.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return path.to_path_buf();
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    normalized
 }
 
 pub fn normalize_path_for_prefix(path: &Path) -> String {

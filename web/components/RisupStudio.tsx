@@ -105,11 +105,18 @@ export function RisupStudio({
   };
 
   if (mode === 'toggles') {
+    const togglesDiags = filterFindingsForFile(findings, 'toggles.txt');
+    const togglesFocus =
+      focusRequest?.file === 'toggles.txt' && focusRequest.line
+        ? { line: focusRequest.line, nonce: focusRequest.nonce }
+        : null;
+    const isRisup = doc.kind === 'risup';
+
     return (
       <div className="sheet-scroll">
         <div className="sheet-inner">
           <div className="welcome-tabs-row">
-            <h2>커스텀 토글 및 기본 변수</h2>
+            <h2>{isRisup ? '커스텀 토글 및 기본 변수' : '커스텀 토글'}</h2>
             <div className="segmented" role="tablist" aria-label="토글 편집 방식">
               <button
                 type="button"
@@ -278,19 +285,24 @@ export function RisupStudio({
               onChange={(val) => onChange((p) => ({ ...p, toggles: val }))}
               language="plain"
               bordered
+              diagnostics={togglesDiags}
+              focusLine={togglesFocus}
+              onJumpFile={onJumpFile}
             />
           )}
 
-          <div className="field-row">
-            <label>템플릿 기본 변수 (variables.txt)</label>
-            <CodeEditor
-              docKey={`${doc.workspace_dir}:risup-vars`}
-              value={doc.variables}
-              onChange={(val) => onChange((p) => ({ ...p, variables: val }))}
-              language="plain"
-              bordered
-            />
-          </div>
+          {isRisup && (
+            <div className="field-row">
+              <label>템플릿 기본 변수 (variables.txt)</label>
+              <CodeEditor
+                docKey={`${doc.workspace_dir}:risup-vars`}
+                value={doc.variables}
+                onChange={(val) => onChange((p) => ({ ...p, variables: val }))}
+                language="plain"
+                bordered
+              />
+            </div>
+          )}
         </div>
       </div>
     );

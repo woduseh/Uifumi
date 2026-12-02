@@ -1,5 +1,4 @@
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -14,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use uifumi_core::{
     assets::get_or_create_thumbnail,
     session::StudioSession,
+    store::{studio_instance_info_path, StudioForwardPayload, StudioInstanceInfo},
     uimori::{parse_uifumi_uri, UimoriDeepLink},
     watcher::{
         canonical_or_raw, normalize_rel, run_debouncer_loop, SelfWriteGuard, SelfWriteTracker,
@@ -262,34 +262,8 @@ async fn pick_asset_files_cmd(window: WebviewWindow) -> Vec<String> {
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StudioInstanceInfo {
-    pid: u32,
-    port: u16,
-    nonce: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StudioForwardPayload {
-    nonce: String,
-    deep_link: Option<UimoriDeepLink>,
-}
-
-fn instance_info_path() -> Option<PathBuf> {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("Uifumi").join("studio-instance.json"));
-        }
-    }
-    std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".uifumi").join("studio-instance.json"))
-}
-
 fn try_forward_to_existing_instance(deep_link: Option<&UimoriDeepLink>) -> bool {
-    let Some(path) = instance_info_path() else {
+    let Some(path) = studio_instance_info_path() else {
         return false;
     };
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -310,6 +284,7 @@ fn try_forward_to_existing_instance(deep_link: Option<&UimoriDeepLink>) -> bool 
     let payload = StudioForwardPayload {
         nonce: info.nonce,
         deep_link: deep_link.cloned(),
+        changed_workspace: None,
     };
     let Ok(line) = serde_json::to_string(&payload) else {
         return false;
@@ -331,7 +306,7 @@ fn start_single_instance_listener(app: AppHandle) {
         return;
     };
     let nonce = Uuid::new_v4().simple().to_string();
-    if let Some(path) = instance_info_path() {
+    if let Some(path) = studio_instance_info_path() {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -367,6 +342,17 @@ fn start_single_instance_listener(app: AppHandle) {
             }
             let _ = stream.write_all(b"OK\n");
             let _ = stream.flush();
+
+            if let Some(changed) = msg.changed_workspace {
+                let _ = app.emit(
+                    "workspace:external-change",
+                    json!({
+                        "workspaceDir": changed.workspace_dir,
+                        "changedPaths": changed.changed_paths
+                    }),
+                );
+                continue;
+            }
 
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();

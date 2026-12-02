@@ -42,13 +42,29 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
       { id: 'sec-overview', title: '개요', subtitle: '기본 정보 및 설명', section: 'overview' },
     ];
     if (doc.kind === 'charx') {
-      list.push({
-        id: 'sec-first',
-        title: '첫 메시지',
-        subtitle: 'first-message.md',
-        section: 'greetings',
-        file: 'first-message.md',
-      });
+      list.push(
+        {
+          id: 'sec-example',
+          title: '대사 예시',
+          subtitle: 'example-message.md',
+          section: 'overview',
+          file: 'example-message.md',
+        },
+        {
+          id: 'sec-vars',
+          title: '기본 변수',
+          subtitle: 'variables.txt',
+          section: 'overview',
+          file: 'variables.txt',
+        },
+        {
+          id: 'sec-first',
+          title: '첫 메시지',
+          subtitle: 'first-message.md',
+          section: 'greetings',
+          file: 'first-message.md',
+        },
+      );
       doc.greetings.forEach((g, idx) => {
         list.push({
           id: `greet-${g.id || idx}`,
@@ -57,6 +73,22 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
           section: 'greetings',
           file: g.file_path,
         });
+      });
+    } else if (doc.kind === 'risum') {
+      list.push({
+        id: 'sec-vars',
+        title: '기본 변수',
+        subtitle: 'variables.txt',
+        section: 'overview',
+        file: 'variables.txt',
+      });
+    } else if (doc.kind === 'risup') {
+      list.push({
+        id: 'sec-jailbreak',
+        title: '보조 / 탈옥 프롬프트',
+        subtitle: 'jailbreak.md',
+        section: 'overview',
+        file: 'jailbreak.md',
       });
     }
     doc.lorebook.forEach((l, idx) => {
@@ -102,8 +134,16 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
         title: '토글 및 변수',
         subtitle: 'toggles.txt / variables.txt',
         section: 'toggles',
+        file: 'toggles.txt',
       });
     } else {
+      list.push({
+        id: 'sec-toggles',
+        title: '커스텀 토글',
+        subtitle: 'toggles.txt',
+        section: 'toggles',
+        file: 'toggles.txt',
+      });
       list.push({
         id: 'sec-styles',
         title: '배경 및 스타일',

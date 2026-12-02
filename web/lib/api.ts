@@ -39,18 +39,18 @@ declare global {
 export type RpcCommand = RpcRequest['cmd'];
 export type RpcParams<C extends RpcCommand> = Extract<RpcRequest, { cmd: C }>['params'];
 
-const syncedSessionDocs = new Map<string, WorkspaceDocument>();
+const confirmedServerDocs = new Map<string, WorkspaceDocument>();
 
-export function recordSyncedSessionDoc(doc: WorkspaceDocument | null, workspaceDir?: string) {
+export function recordConfirmedServerDoc(doc: WorkspaceDocument | null, workspaceDir?: string) {
   if (!doc) {
-    if (workspaceDir) syncedSessionDocs.delete(workspaceDir);
+    if (workspaceDir) confirmedServerDocs.delete(workspaceDir);
     return;
   }
-  syncedSessionDocs.set(doc.workspace_dir, doc);
+  confirmedServerDocs.set(doc.workspace_dir, doc);
 }
 
-export function getSyncedSessionDoc(workspaceDir: string): WorkspaceDocument | null {
-  return syncedSessionDocs.get(workspaceDir) ?? null;
+export function getConfirmedServerDoc(workspaceDir: string): WorkspaceDocument | null {
+  return confirmedServerDocs.get(workspaceDir) ?? null;
 }
 
 export function isTauriRuntime(): boolean {
@@ -114,7 +114,7 @@ export async function initWorkspace(workspaceDir: string, kind: ArtifactKind, na
     kind,
     name,
   });
-  recordSyncedSessionDoc(doc);
+  recordConfirmedServerDoc(doc);
   return doc;
 }
 
@@ -122,7 +122,7 @@ export async function loadWorkspace(workspaceDir: string) {
   const doc = await callRpc<'load_workspace', WorkspaceDocument>('load_workspace', {
     workspaceDir,
   });
-  recordSyncedSessionDoc(doc);
+  recordConfirmedServerDoc(doc);
   return doc;
 }
 
@@ -136,7 +136,7 @@ export async function reloadWorkspacePaths(
     changedPaths,
     ...(acceptDiskPaths && acceptDiskPaths.length > 0 ? { acceptDiskPaths } : {}),
   });
-  recordSyncedSessionDoc(doc);
+  recordConfirmedServerDoc(doc);
   return doc;
 }
 
@@ -232,18 +232,15 @@ export async function simulateSingleRegex(
   document?: WorkspaceDocument,
 ) {
   if (document) {
-    const synced = syncedSessionDocs.get(workspaceDir);
-    if (synced && synced.workspace_dir === document.workspace_dir) {
-      const patches = computeWorkspacePatches(synced, document);
-      if (patches.length > 0) {
-        await patchWorkspace(workspaceDir, patches, false);
-        syncedSessionDocs.set(workspaceDir, document);
-      }
+    const base = confirmedServerDocs.get(workspaceDir);
+    if (base && base.workspace_dir === document.workspace_dir) {
+      const patches = computeWorkspacePatches(base, document);
       return callRpc<'simulate_single_regex', { output: string }>('simulate_single_regex', {
         workspaceDir,
         rule,
         sampleText,
         userName,
+        ...(patches.length > 0 ? { patches } : {}),
       });
     }
   }
@@ -262,17 +259,13 @@ export function diffTargets(leftPath: string, rightPath: string) {
 
 export async function diagnoseWorkspace(workspaceDir: string, document?: WorkspaceDocument) {
   if (document) {
-    const synced = syncedSessionDocs.get(workspaceDir);
-    if (synced && synced.workspace_dir === document.workspace_dir) {
-      const patches = computeWorkspacePatches(synced, document);
-      const report = await callRpc<'diagnose_workspace', DiagnosisReport>('diagnose_workspace', {
+    const base = confirmedServerDocs.get(workspaceDir);
+    if (base && base.workspace_dir === document.workspace_dir) {
+      const patches = computeWorkspacePatches(base, document);
+      return callRpc<'diagnose_workspace', DiagnosisReport>('diagnose_workspace', {
         workspaceDir,
         ...(patches.length > 0 ? { patches } : {}),
       });
-      if (patches.length > 0) {
-        syncedSessionDocs.set(workspaceDir, document);
-      }
-      return report;
     }
   }
   return callRpc<'diagnose_workspace', DiagnosisReport>('diagnose_workspace', {
@@ -288,18 +281,14 @@ export async function simulateWorkspace(
   document?: WorkspaceDocument,
 ) {
   if (document) {
-    const synced = syncedSessionDocs.get(workspaceDir);
-    if (synced && synced.workspace_dir === document.workspace_dir) {
-      const patches = computeWorkspacePatches(synced, document);
-      const res = await callRpc<'simulate_workspace', SimulateResult>('simulate_workspace', {
+    const base = confirmedServerDocs.get(workspaceDir);
+    if (base && base.workspace_dir === document.workspace_dir) {
+      const patches = computeWorkspacePatches(base, document);
+      return callRpc<'simulate_workspace', SimulateResult>('simulate_workspace', {
         workspaceDir,
         request,
         ...(patches.length > 0 ? { patches } : {}),
       });
-      if (patches.length > 0) {
-        syncedSessionDocs.set(workspaceDir, document);
-      }
-      return res;
     }
   }
   return callRpc<'simulate_workspace', SimulateResult>('simulate_workspace', {

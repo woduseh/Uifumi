@@ -194,10 +194,10 @@ pub fn optimize_assets_webp(workspace_dir: &Path) -> Result<WebpOptimizeReport> 
     optimize_assets_webp_with_options(workspace_dir, false)
 }
 
-pub fn optimize_assets_webp_with_options(
+fn optimize_assets_webp_disk_only(
     workspace_dir: &Path,
     lossless: bool,
-) -> Result<WebpOptimizeReport> {
+) -> Result<(WebpOptimizeReport, Vec<AssetRefReplacement>)> {
     let assets = scan_assets(workspace_dir)?;
     let mut raw = read_raw_sidecar(workspace_dir);
     let mut converted = 0usize;
@@ -276,20 +276,43 @@ pub fn optimize_assets_webp_with_options(
         write_raw_sidecar(workspace_dir, &raw)?;
     }
 
-    let (updated_files, _) = if !ref_replacements.is_empty() {
-        rewrite_asset_refs_in_workspace(workspace_dir, &ref_replacements)?
-    } else {
-        (Vec::new(), 0)
-    };
+    Ok((
+        WebpOptimizeReport {
+            scanned: assets.len(),
+            converted,
+            saved_bytes,
+            details,
+            updated_files: Vec::new(),
+            renamed_paths,
+        },
+        ref_replacements,
+    ))
+}
 
-    Ok(WebpOptimizeReport {
-        scanned: assets.len(),
-        converted,
-        saved_bytes,
-        details,
-        updated_files,
-        renamed_paths,
-    })
+pub fn optimize_assets_webp_in_doc(
+    workspace_dir: &Path,
+    doc: &mut crate::workspace::WorkspaceDocument,
+    lossless: bool,
+) -> Result<WebpOptimizeReport> {
+    let (mut report, ref_replacements) = optimize_assets_webp_disk_only(workspace_dir, lossless)?;
+    if !ref_replacements.is_empty() {
+        let (updated_files, _) = crate::refactor::rewrite_asset_refs_in_doc(doc, &ref_replacements);
+        report.updated_files = updated_files;
+    }
+    doc.assets = scan_assets(workspace_dir)?;
+    Ok(report)
+}
+
+pub fn optimize_assets_webp_with_options(
+    workspace_dir: &Path,
+    lossless: bool,
+) -> Result<WebpOptimizeReport> {
+    let (mut report, ref_replacements) = optimize_assets_webp_disk_only(workspace_dir, lossless)?;
+    if !ref_replacements.is_empty() {
+        let (updated_files, _) = rewrite_asset_refs_in_workspace(workspace_dir, &ref_replacements)?;
+        report.updated_files = updated_files;
+    }
+    Ok(report)
 }
 
 pub fn analyze_asset_wizard(workspace_dir: &Path) -> Result<AssetWizardAnalysis> {
@@ -448,12 +471,12 @@ fn ensure_wizard_markers(raw: &str) -> String {
     }
 }
 
-pub fn apply_asset_wizard(
+pub fn apply_asset_wizard_in_doc(
     workspace_dir: &Path,
+    doc: &mut crate::workspace::WorkspaceDocument,
     target: &str,
     custom_block: Option<&str>,
 ) -> Result<String> {
-    let mut doc = load_workspace(workspace_dir)?;
     let block = match custom_block {
         Some(b) if !b.trim().is_empty() => ensure_wizard_markers(b),
         _ => analyze_asset_wizard(workspace_dir)?.generated_block,
@@ -518,6 +541,16 @@ pub fn apply_asset_wizard(
         });
     }
 
+    Ok(block)
+}
+
+pub fn apply_asset_wizard(
+    workspace_dir: &Path,
+    target: &str,
+    custom_block: Option<&str>,
+) -> Result<String> {
+    let mut doc = load_workspace(workspace_dir)?;
+    let block = apply_asset_wizard_in_doc(workspace_dir, &mut doc, target, custom_block)?;
     save_workspace(workspace_dir, &doc)?;
     Ok(block)
 }
@@ -790,10 +823,12 @@ pub struct BatchAssetRenameReport {
     pub occurrences: usize,
 }
 
-pub fn rename_workspace_assets_batch(
+type DiskAssetRenames = (Vec<(String, String)>, Vec<AssetRefReplacement>);
+
+fn rename_workspace_assets_disk_only(
     workspace_dir: &Path,
     renames: &[(String, String)],
-) -> Result<BatchAssetRenameReport> {
+) -> Result<DiskAssetRenames> {
     let mut raw = read_raw_sidecar(workspace_dir);
     let mut raw_updated = false;
     let mut renamed = Vec::with_capacity(renames.len());
@@ -885,7 +920,57 @@ pub fn rename_workspace_assets_batch(
     if raw_updated {
         write_raw_sidecar(workspace_dir, &raw)?;
     }
+    Ok((renamed, replacements))
+}
 
+pub fn rename_workspace_assets_batch_in_doc(
+    workspace_dir: &Path,
+    doc: &mut crate::workspace::WorkspaceDocument,
+    renames: &[(String, String)],
+) -> Result<BatchAssetRenameReport> {
+    let (renamed, replacements) = rename_workspace_assets_disk_only(workspace_dir, renames)?;
+    let (updated_files, occurrences) = if !replacements.is_empty() {
+        crate::refactor::rewrite_asset_refs_in_doc(doc, &replacements)
+    } else {
+        (Vec::new(), 0)
+    };
+    doc.assets = scan_assets(workspace_dir)?;
+    Ok(BatchAssetRenameReport {
+        renamed,
+        updated_files,
+        occurrences,
+    })
+}
+
+pub fn rename_workspace_asset_in_doc(
+    workspace_dir: &Path,
+    doc: &mut crate::workspace::WorkspaceDocument,
+    rel_path: &str,
+    new_stem: &str,
+) -> Result<AssetRenameReport> {
+    let batch = rename_workspace_assets_batch_in_doc(
+        workspace_dir,
+        doc,
+        &[(rel_path.to_string(), new_stem.to_string())],
+    )?;
+    let new_rel = batch
+        .renamed
+        .into_iter()
+        .next()
+        .map(|(_, next)| next)
+        .unwrap_or_default();
+    Ok(AssetRenameReport {
+        path: new_rel,
+        updated_files: batch.updated_files,
+        occurrences: batch.occurrences,
+    })
+}
+
+pub fn rename_workspace_assets_batch(
+    workspace_dir: &Path,
+    renames: &[(String, String)],
+) -> Result<BatchAssetRenameReport> {
+    let (renamed, replacements) = rename_workspace_assets_disk_only(workspace_dir, renames)?;
     let (updated_files, occurrences) = if !replacements.is_empty() {
         rewrite_asset_refs_in_workspace(workspace_dir, &replacements)?
     } else {

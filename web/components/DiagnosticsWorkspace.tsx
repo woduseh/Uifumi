@@ -24,6 +24,7 @@ interface DiagnosticsWorkspaceProps {
   onClose: () => void;
   onSwitchToDock: () => void;
   onRefreshDiagnosis: () => void;
+  onFlushSave: () => Promise<boolean>;
   onSyncDocument: (nextDoc?: WorkspaceDocument) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
   onJumpFile: (file: string, line?: number) => void;
@@ -51,6 +52,7 @@ export function DiagnosticsWorkspace({
   onClose,
   onSwitchToDock,
   onRefreshDiagnosis,
+  onFlushSave,
   onSyncDocument,
   onNotify,
   onJumpFile,
@@ -106,6 +108,11 @@ export function DiagnosticsWorkspace({
   const runDoctor = async () => {
     setDoctorBusy(true);
     try {
+      const saved = await onFlushSave();
+      if (!saved) {
+        onNotify('저장되지 않은 변경 또는 외부 충돌을 먼저 해결해 주세요.', true);
+        return;
+      }
       const rep = await doctorTarget(doc.workspace_dir);
       setDoctorReport(rep);
       if (rep.ok) {
@@ -131,6 +138,14 @@ export function DiagnosticsWorkspace({
     }
     setRenameBusy(true);
     try {
+      const saved = await onFlushSave();
+      if (!saved) {
+        onNotify(
+          '미저장 변경 또는 외부 편집 충돌을 먼저 해결한 뒤 변수 이름을 변경해 주세요.',
+          true,
+        );
+        return;
+      }
       const rep = await renameVariable(doc.workspace_dir, oldName, next);
       await onSyncDocument(rep.document);
       setRenamingVar(null);
