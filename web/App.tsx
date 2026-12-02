@@ -428,7 +428,9 @@ export function App() {
         else if (file.startsWith('styles/')) setSection('styles');
         else if (file.startsWith('prompts/')) setSection('prompts');
         else if (file === 'toggles.txt') setSection('toggles');
-        else setSection('overview');
+        else if (file === 'variables.txt' && docRef.current?.kind === 'risup') {
+          setSection('toggles');
+        } else setSection('overview');
       });
     },
     [docRef, emitFocusFile],
@@ -672,6 +674,7 @@ export function App() {
               });
             }}
             onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
+            onFlushSave={() => flushSave(false)}
             onSyncDocument={syncBackendDocument}
             onNotify={showNotice}
             onJumpFile={handleJumpFile}
@@ -793,6 +796,7 @@ export function App() {
                     webpLossless={webpLossless}
                     onChangeConvertWebp={setConvertWebpOnImport}
                     onChangeWebpLossless={setWebpLossless}
+                    onFlushSave={() => flushSave(false)}
                     onSyncDocument={syncBackendDocument}
                     onNotify={showNotice}
                   />

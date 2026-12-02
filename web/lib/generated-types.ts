@@ -337,6 +337,7 @@ export interface SimSingleRegexParams {
   userName?: string;
   document?: WorkspaceDocument;
   workspaceDir?: string;
+  patches?: Array<WorkspacePatch>;
 }
 
 export interface SimulateParams {

@@ -5,8 +5,9 @@ use crate::{
         model::{
             ArtifactKind, GreetingItem, GreetingOrderFile, GreetingOrderRecord,
             IncrementalSaveReport, LoreFolderRecord, LoreOrderFile, LorebookItem, LuaOrderFile,
-            LuaOrderRecord, LuaTriggerItem, PromptBlockItem, RawSidecar, RegexItem, SaveConflict,
-            SimpleOrderFile, WorkspaceDocument, WORKSPACE_FORMAT_VERSION,
+            LuaOrderRecord, LuaTriggerItem, PromptBlockItem, RawSidecar, RegexItem, RootTextField,
+            SaveConflict, SimpleOrderFile, WorkspaceDocument, WorkspacePatch,
+            WORKSPACE_FORMAT_VERSION,
         },
         slug::{assign_stable_dirname, assign_stable_filename, sanitize_slug, write_atomic},
         triggers::LUA_TRIGGER_SLOT_KEY,
@@ -288,11 +289,317 @@ fn prune_empty_dirs_under(dir: &Path, keep_dirs: &HashSet<PathBuf>) {
     }
 }
 
-fn normalize_disk_bytes_for_cas(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn normalize_disk_bytes_for_cas(bytes: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(bytes) {
         Ok(s) => normalize_lf(s).into_bytes(),
         Err(_) => bytes.to_vec(),
     }
+}
+
+pub(crate) fn read_normalized_disk_file(workspace_dir: &Path, rel: &str) -> Option<Vec<u8>> {
+    let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    fs::read(&target)
+        .ok()
+        .map(|b| normalize_disk_bytes_for_cas(&b))
+}
+
+pub(crate) fn collect_normalized_managed_disk_files_under(
+    workspace_dir: &Path,
+    rel_dir: &str,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut raw = BTreeMap::new();
+    let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if dir.is_dir() {
+        collect_managed_recursive(workspace_dir, rel_dir, &dir, &mut raw);
+    }
+    raw.into_iter()
+        .map(|(k, v)| (k, normalize_disk_bytes_for_cas(&v)))
+        .collect()
+}
+
+pub(crate) fn try_render_fast_patch_files(
+    doc_before: &WorkspaceDocument,
+    doc_after: &WorkspaceDocument,
+    patches: &[WorkspacePatch],
+) -> Result<Option<BTreeMap<String, Option<Vec<u8>>>>> {
+    if patches.is_empty()
+        || doc_before
+            .manifest
+            .format_version
+            .is_some_and(|v| v < WORKSPACE_FORMAT_VERSION)
+        || doc_before.kind != doc_after.kind
+    {
+        return Ok(None);
+    }
+
+    let mut delta: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    for patch in patches {
+        match patch {
+            WorkspacePatch::SetManifest { .. } => {
+                let mut m = doc_after.manifest.clone();
+                m.kind = Some(doc_after.kind);
+                m.format_version = Some(WORKSPACE_FORMAT_VERSION);
+                let yaml = serialize_yaml_safe(&m)?;
+                delta.insert("uifumi.yaml".into(), Some(yaml.into_bytes()));
+            }
+            WorkspacePatch::SetRootField { field, .. } => {
+                let mapped: Option<(&'static str, &str, bool)> = match (doc_after.kind, field) {
+                    (ArtifactKind::Charx, RootTextField::Description) => {
+                        Some(("description.md", &doc_after.description, true))
+                    }
+                    (ArtifactKind::Charx, RootTextField::FirstMessage) => {
+                        Some(("first-message.md", &doc_after.first_message, true))
+                    }
+                    (ArtifactKind::Charx, RootTextField::GlobalNote) => {
+                        Some(("global-note.md", &doc_after.global_note, false))
+                    }
+                    (ArtifactKind::Charx, RootTextField::CreatorNotes) => {
+                        Some(("creator-notes.md", &doc_after.creator_notes, false))
+                    }
+                    (ArtifactKind::Charx, RootTextField::ExampleMessage) => {
+                        Some(("example-message.md", &doc_after.example_message, false))
+                    }
+                    (ArtifactKind::Charx, RootTextField::Variables) => {
+                        Some(("variables.txt", &doc_after.variables, false))
+                    }
+                    (ArtifactKind::Charx, RootTextField::Toggles) => {
+                        Some(("toggles.txt", &doc_after.toggles, false))
+                    }
+                    (ArtifactKind::Charx, RootTextField::BackgroundHtml) => {
+                        Some(("styles/background.html", &doc_after.background_html, false))
+                    }
+                    (ArtifactKind::Risum, RootTextField::Description) => {
+                        Some(("description.md", &doc_after.description, true))
+                    }
+                    (ArtifactKind::Risum, RootTextField::Variables) => {
+                        Some(("variables.txt", &doc_after.variables, false))
+                    }
+                    (ArtifactKind::Risum, RootTextField::Toggles) => {
+                        Some(("toggles.txt", &doc_after.toggles, false))
+                    }
+                    (ArtifactKind::Risum, RootTextField::BackgroundHtml) => {
+                        Some(("styles/background.html", &doc_after.background_html, false))
+                    }
+                    (ArtifactKind::Risup, RootTextField::Description) => {
+                        Some(("main-prompt.md", &doc_after.description, false))
+                    }
+                    (ArtifactKind::Risup, RootTextField::FirstMessage) => {
+                        Some(("jailbreak.md", &doc_after.first_message, false))
+                    }
+                    (ArtifactKind::Risup, RootTextField::GlobalNote) => {
+                        Some(("global-note.md", &doc_after.global_note, false))
+                    }
+                    (ArtifactKind::Risup, RootTextField::Toggles) => {
+                        Some(("toggles.txt", &doc_after.toggles, true))
+                    }
+                    (ArtifactKind::Risup, RootTextField::Variables) => {
+                        Some(("variables.txt", &doc_after.variables, true))
+                    }
+                    _ => None,
+                };
+                if let Some((rel, content, keep_if_empty)) = mapped {
+                    let lf = normalize_lf(content);
+                    if !keep_if_empty && lf.is_empty() {
+                        delta.insert(rel.to_string(), None);
+                    } else {
+                        delta.insert(rel.to_string(), Some(lf.into_bytes()));
+                    }
+                }
+            }
+            WorkspacePatch::SetIllustrationProfiles { .. } => {
+                if let Some(ref profiles) = doc_after.illustration_profiles {
+                    let mut json_text = serde_json::to_string_pretty(profiles)?;
+                    json_text.push('\n');
+                    delta.insert("illustration-profiles.json".into(), Some(json_text.into_bytes()));
+                } else {
+                    delta.insert("illustration-profiles.json".into(), None);
+                }
+            }
+            WorkspacePatch::UpsertGreeting { index, .. } => {
+                let (Some(before), Some(after)) =
+                    (doc_before.greetings.get(*index), doc_after.greetings.get(*index))
+                else {
+                    return Ok(None);
+                };
+                if before.file_path.is_empty()
+                    || before.file_path != after.file_path
+                    || before.id != after.id
+                    || before.title != after.title
+                {
+                    return Ok(None);
+                }
+                delta.insert(
+                    after.file_path.clone(),
+                    Some(normalize_lf(&after.content).into_bytes()),
+                );
+            }
+            WorkspacePatch::UpsertLorebookItem { index, .. } => {
+                let (Some(before), Some(after)) =
+                    (doc_before.lorebook.get(*index), doc_after.lorebook.get(*index))
+                else {
+                    return Ok(None);
+                };
+                if before.mode == "folder"
+                    || after.mode == "folder"
+                    || before.file_path.is_empty()
+                    || before.file_path != after.file_path
+                    || before.id != after.id
+                    || before.folder_id != after.folder_id
+                    || before.comment != after.comment
+                {
+                    return Ok(None);
+                }
+                let rendered = render_frontmatter(&after.as_frontmatter_ref(), &after.content)?;
+                delta.insert(after.file_path.clone(), Some(rendered.into_bytes()));
+            }
+            WorkspacePatch::UpsertLuaTrigger { index, .. } => {
+                let (Some(before), Some(after)) = (
+                    doc_before.lua_triggers.get(*index),
+                    doc_after.lua_triggers.get(*index),
+                ) else {
+                    return Ok(None);
+                };
+                if before.file_path.is_empty()
+                    || before.file_path != after.file_path
+                    || before.id != after.id
+                    || before.name != after.name
+                    || before.event != after.event
+                    || before.trigger_id != after.trigger_id
+                    || before.low_level_access != after.low_level_access
+                    || before.conditions != after.conditions
+                    || before.extra != after.extra
+                {
+                    return Ok(None);
+                }
+                delta.insert(
+                    after.file_path.clone(),
+                    Some(normalize_lf(&after.content).into_bytes()),
+                );
+            }
+            WorkspacePatch::UpsertRegexScript { index, .. } => {
+                let (Some(before), Some(after)) = (
+                    doc_before.regex_scripts.get(*index),
+                    doc_after.regex_scripts.get(*index),
+                ) else {
+                    return Ok(None);
+                };
+                if before.file_path.is_empty()
+                    || before.file_path != after.file_path
+                    || before.id != after.id
+                    || before.comment != after.comment
+                {
+                    return Ok(None);
+                }
+                let yaml = serialize_yaml_safe(&after.as_file_ref())?;
+                delta.insert(after.file_path.clone(), Some(yaml.into_bytes()));
+            }
+            WorkspacePatch::UpsertPromptBlock { index, .. } => {
+                let (Some(before), Some(after)) =
+                    (doc_before.prompts.get(*index), doc_after.prompts.get(*index))
+                else {
+                    return Ok(None);
+                };
+                if before.file_path.is_empty()
+                    || before.file_path != after.file_path
+                    || before.id != after.id
+                    || before.block_type != after.block_type
+                    || before.name != after.name
+                {
+                    return Ok(None);
+                }
+                let rendered = render_frontmatter(&after.as_frontmatter_ref(), &after.text)?;
+                delta.insert(after.file_path.clone(), Some(rendered.into_bytes()));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(delta))
+}
+
+pub(crate) fn save_delta_files_with_cas(
+    workspace_dir: &Path,
+    baseline: &mut BTreeMap<String, Vec<u8>>,
+    delta: &BTreeMap<String, Option<Vec<u8>>>,
+    force_paths: &HashSet<String>,
+) -> Result<(Vec<String>, Vec<String>, Vec<SaveConflict>)> {
+    fs::create_dir_all(workspace_dir)?;
+    let mut written = Vec::new();
+    let mut deleted = Vec::new();
+    let mut conflicts = Vec::new();
+
+    for (rel, next_opt) in delta {
+        let base_opt = baseline.get(rel);
+        let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let forced = force_paths.contains(rel);
+
+        match next_opt {
+            Some(bytes) => {
+                if base_opt == Some(bytes) {
+                    continue;
+                }
+                if !forced {
+                    let disk_norm = read_normalized_disk_file(workspace_dir, rel);
+                    if disk_norm.as_ref() == Some(bytes) {
+                        baseline.insert(rel.clone(), bytes.clone());
+                        continue;
+                    }
+                    let disk_matches_base = match (&disk_norm, base_opt) {
+                        (Some(d), Some(b)) => d == b,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !disk_matches_base {
+                        conflicts.push(SaveConflict {
+                            path: rel.clone(),
+                            baseline: bytes_to_lossy_text(base_opt.map(Vec::as_slice)),
+                            ours: bytes_to_lossy_text(Some(bytes.as_slice())),
+                            disk: bytes_to_lossy_text(disk_norm.as_deref()),
+                            disk_deleted: disk_norm.is_none(),
+                            ours_deleted: false,
+                        });
+                        continue;
+                    }
+                }
+                write_atomic(&target, bytes)?;
+                baseline.insert(rel.clone(), bytes.clone());
+                written.push(rel.clone());
+            }
+            None => {
+                let Some(base_bytes) = base_opt.cloned() else {
+                    continue;
+                };
+                if !forced {
+                    let disk_norm = read_normalized_disk_file(workspace_dir, rel);
+                    match disk_norm {
+                        None => {
+                            baseline.remove(rel);
+                            deleted.push(rel.clone());
+                            continue;
+                        }
+                        Some(ref d) if d != &base_bytes => {
+                            conflicts.push(SaveConflict {
+                                path: rel.clone(),
+                                baseline: bytes_to_lossy_text(Some(base_bytes.as_slice())),
+                                ours: String::new(),
+                                disk: bytes_to_lossy_text(Some(d.as_slice())),
+                                disk_deleted: false,
+                                ours_deleted: true,
+                            });
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if target.exists() {
+                    let _ = fs::remove_file(&target);
+                }
+                baseline.remove(rel);
+                deleted.push(rel.clone());
+            }
+        }
+    }
+
+    Ok((written, deleted, conflicts))
 }
 
 fn bytes_to_lossy_text(bytes: Option<&[u8]>) -> String {

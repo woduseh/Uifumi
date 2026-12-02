@@ -413,8 +413,8 @@ fn rewrite_var_in_trigger_scripts(
     count
 }
 
-pub fn rename_workspace_variable(
-    workspace_dir: &Path,
+pub fn rename_variable_in_doc(
+    doc: &mut WorkspaceDocument,
     old_name: &str,
     new_name: &str,
 ) -> Result<VarRenameReport> {
@@ -436,7 +436,6 @@ pub fn rename_workspace_variable(
         ));
     }
 
-    let mut doc = load_workspace(workspace_dir)?;
     let mut updated = BTreeSet::new();
     let mut total = 0usize;
     let (desc_label, first_label) = root_doc_labels(doc.kind);
@@ -498,16 +497,25 @@ pub fn rename_workspace_variable(
         updated.insert("scripts/triggers.json".into());
     }
 
-    if total > 0 {
-        save_workspace(workspace_dir, &doc)?;
-    }
-
     Ok(VarRenameReport {
         old_name: old_trimmed.to_string(),
         new_name: new_trimmed.to_string(),
         updated_files: updated.into_iter().collect(),
         occurrences: total,
     })
+}
+
+pub fn rename_workspace_variable(
+    workspace_dir: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Result<VarRenameReport> {
+    let mut doc = load_workspace(workspace_dir)?;
+    let report = rename_variable_in_doc(&mut doc, old_name, new_name)?;
+    if report.occurrences > 0 {
+        save_workspace(workspace_dir, &doc)?;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ interface AssetsStudioProps {
   webpLossless: boolean;
   onChangeConvertWebp: (val: boolean) => void;
   onChangeWebpLossless: (val: boolean) => void;
+  onFlushSave: () => Promise<boolean>;
   onSyncDocument: (nextDoc?: WorkspaceDocument) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -54,6 +55,7 @@ export function AssetsStudio({
   webpLossless,
   onChangeConvertWebp,
   onChangeWebpLossless,
+  onFlushSave,
   onSyncDocument,
   onNotify,
 }: AssetsStudioProps) {
@@ -99,12 +101,21 @@ export function AssetsStudio({
     }
   };
 
+  const ensureSavedBeforeAssetMutation = async (): Promise<boolean> => {
+    const saved = await onFlushSave();
+    if (!saved) {
+      onNotify('미저장 변경 또는 외부 편집 충돌을 먼저 해결한 뒤 에셋 작업을 실행해 주세요.', true);
+    }
+    return saved;
+  };
+
   const handleAddFiles = async () => {
     if (isTauriRuntime()) {
       const picked = await pickAssetFiles();
       if (!picked.length) return;
       setBusy(true);
       try {
+        if (!(await ensureSavedBeforeAssetMutation())) return;
         const res = await importAssetFiles(
           doc.workspace_dir,
           picked,
@@ -131,6 +142,7 @@ export function AssetsStudio({
     if (!arr.length) return;
     setBusy(true);
     try {
+      if (!(await ensureSavedBeforeAssetMutation())) return;
       const items = await Promise.all(
         arr.map(async (f) => ({
           filename: f.name,
@@ -158,6 +170,7 @@ export function AssetsStudio({
   const handleOptimize = async () => {
     setBusy(true);
     try {
+      if (!(await ensureSavedBeforeAssetMutation())) return;
       const report = await optimizeAssetsWebp(doc.workspace_dir, webpLossless);
       await onSyncDocument(report.document);
       const refNote =
@@ -189,6 +202,7 @@ export function AssetsStudio({
     if (!renaming) return;
     setBusy(true);
     try {
+      if (!(await ensureSavedBeforeAssetMutation())) return;
       const rep = await renameAsset(doc.workspace_dir, renaming.path, newName);
       await onSyncDocument(rep.document);
       setRenaming(null);
@@ -207,6 +221,7 @@ export function AssetsStudio({
   const handleDelete = async (asset: AssetEntry) => {
     setBusy(true);
     try {
+      if (!(await ensureSavedBeforeAssetMutation())) return;
       const rep = await deleteAsset(doc.workspace_dir, asset.path);
       await onSyncDocument(rep.document);
       onNotify(`에셋을 삭제했습니다: ${asset.name}.${asset.ext}`);
@@ -233,6 +248,7 @@ export function AssetsStudio({
     if (!wizard) return;
     setBusy(true);
     try {
+      if (!(await ensureSavedBeforeAssetMutation())) return;
       const rep = await applyAssetWizard(doc.workspace_dir, wizardTarget, wizard.generated_block);
       await onSyncDocument(rep.document);
       setWizard(null);

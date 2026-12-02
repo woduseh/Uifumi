@@ -479,7 +479,10 @@ export function LorebookStudio({
 
             {propsOpen && (
               <div className="props-panel">
-                <div className="props-grid">
+                <div
+                  className="props-grid"
+                  style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))' }}
+                >
                   <div className="field-row">
                     <label htmlFor="lore-comment">항목 이름</label>
                     <input
@@ -523,9 +526,96 @@ export function LorebookStudio({
                       onChange={(val) => updateActive({ folder_id: val || null })}
                     />
                   </div>
+
+                  <div className="field-row">
+                    <label htmlFor="lore-position">삽입 위치</label>
+                    <Select
+                      id="lore-position"
+                      value={active.position || 'before_char'}
+                      options={[
+                        { value: 'before_char', label: '캐릭터 앞 (before_char)' },
+                        { value: 'after_char', label: '캐릭터 뒤 (after_char)' },
+                        { value: 'at_depth', label: '깊이 지정 (at_depth)' },
+                        ...(active.position &&
+                        !['before_char', 'after_char', 'at_depth'].includes(active.position)
+                          ? [{ value: active.position, label: active.position }]
+                          : []),
+                      ]}
+                      onChange={(val) => updateActive({ position: val })}
+                    />
+                  </div>
+
+                  <div className="field-row">
+                    <label htmlFor="lore-depth">삽입 깊이 (Depth)</label>
+                    <input
+                      id="lore-depth"
+                      type="number"
+                      className="text-input"
+                      value={active.depth}
+                      onChange={(e) => updateActive({ depth: Number(e.target.value) })}
+                    />
+                  </div>
+
+                  <div className="field-row">
+                    <label htmlFor="lore-prob">발동 확률 (%)</label>
+                    <input
+                      id="lore-prob"
+                      type="number"
+                      min={0}
+                      max={100}
+                      className="text-input"
+                      value={active.probability}
+                      onChange={(e) => {
+                        const prob = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                        updateActive({
+                          probability: prob,
+                          ...(prob < 100 ? { use_probability: true } : {}),
+                        });
+                      }}
+                    />
+                  </div>
                 </div>
 
+                {active.selective && (
+                  <div className="props-grid" style={{ marginTop: 10 }}>
+                    <div className="field-row">
+                      <label htmlFor="lore-second-keys">보조 키워드 (쉼표 구분)</label>
+                      <input
+                        id="lore-second-keys"
+                        className="text-input"
+                        value={active.secondary_keys}
+                        onChange={(e) => updateActive({ secondary_keys: e.target.value })}
+                      />
+                    </div>
+                    <div className="field-row">
+                      <label htmlFor="lore-sel-logic">보조 매칭 논리</label>
+                      <Select
+                        id="lore-sel-logic"
+                        value={String(active.selective_logic ?? 0)}
+                        options={[
+                          { value: '0', label: '하나라도 포함 (AND ANY)' },
+                          { value: '3', label: '모두 포함 (AND ALL)' },
+                          { value: '2', label: '하나라도 있으면 제외 (NOT ANY)' },
+                          { value: '1', label: '모두 있을 때만 제외 (NOT ALL)' },
+                        ]}
+                        onChange={(val) => updateActive({ selective_logic: Number(val) })}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div className="props-switches">
+                  <label className="prop-check">
+                    <input
+                      type="checkbox"
+                      checked={active.enabled !== false}
+                      onChange={(e) =>
+                        updateActive({ enabled: e.target.checked ? undefined : false })
+                      }
+                    />
+                    <span>항목 활성</span>
+                  </label>
+
                   <label className="prop-check">
                     <input
                       type="checkbox"
@@ -533,6 +623,15 @@ export function LorebookStudio({
                       onChange={(e) => updateActive({ always_active: e.target.checked })}
                     />
                     <span>상시 활성</span>
+                  </label>
+
+                  <label className="prop-check">
+                    <input
+                      type="checkbox"
+                      checked={active.selective}
+                      onChange={(e) => updateActive({ selective: e.target.checked })}
+                    />
+                    <span>보조 키워드 조건</span>
                   </label>
 
                   <label className="prop-check">

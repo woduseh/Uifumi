@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   diagnoseWorkspace,
-  getSyncedSessionDoc,
+  getConfirmedServerDoc,
   initWorkspace,
   isTauriRuntime,
   loadWorkspace,
   packWorkspace,
   patchWorkspace,
-  recordSyncedSessionDoc,
+  recordConfirmedServerDoc,
   reloadWorkspacePaths,
   subscribeExternalChanges,
   unpackArchive,
@@ -136,7 +136,7 @@ export function useWorkspaceSession({
 
         setSaveState('saving');
         try {
-          const synced = getSyncedSessionDoc(toSave.workspace_dir);
+          const synced = getConfirmedServerDoc(toSave.workspace_dir);
           const patches = computeWorkspacePatches(synced, toSave);
           const res = await patchWorkspace(toSave.workspace_dir, patches, true, forcePaths);
           if (
@@ -158,7 +158,7 @@ export function useWorkspaceSession({
               }
             }
           }
-          recordSyncedSessionDoc(savedDoc);
+          recordConfirmedServerDoc(savedDoc);
 
           if (res.conflicts.length > 0) {
             setConflicts(res.conflicts);
@@ -342,7 +342,7 @@ export function useWorkspaceSession({
       saveTimerRef.current = null;
     }
     const prevDir = docRef.current?.workspace_dir;
-    recordSyncedSessionDoc(null, prevDir);
+    recordConfirmedServerDoc(null, prevDir);
     docRef.current = null;
     baseDocRef.current = null;
     savedRevRef.current = docRevRef.current;
@@ -357,7 +357,7 @@ export function useWorkspaceSession({
     (diskDoc: WorkspaceDocument, toastOnExternal = false) => {
       const gen = sessionGenRef.current;
       const current = docRef.current;
-      recordSyncedSessionDoc(diskDoc);
+      recordConfirmedServerDoc(diskDoc);
       if (!current || current.workspace_dir !== diskDoc.workspace_dir) {
         baseDocRef.current = diskDoc;
         docRef.current = diskDoc;
@@ -443,7 +443,7 @@ export function useWorkspaceSession({
         const remaining = conflictsRef.current.filter((c) => !accepted.has(c.path));
         baseDocRef.current = fresh;
         docRef.current = fresh;
-        recordSyncedSessionDoc(fresh);
+        recordConfirmedServerDoc(fresh);
         if (remaining.length === 0) {
           docRevRef.current += 1;
           savedRevRef.current = docRevRef.current;

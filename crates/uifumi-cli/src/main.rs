@@ -26,7 +26,7 @@ use uifumi_core::{
         list_uimori_library, pull_from_uimori, push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
     watcher::{canonical_or_raw, normalize_rel},
-    workspace::{init_workspace, pack_from_dir, unpack_to_dir, ArtifactKind},
+    workspace::{init_workspace, pack_from_dir, ArtifactKind},
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -113,12 +113,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// 아카이브(.charx/.risum/.risup/PNG/JSON)를 평문 공방 폴더로 해체합니다.
     Unpack {
         /// 원본 아카이브 파일 경로
         input: PathBuf,
         /// 해체 결과를 저장할 공방 폴더 경로
         target_dir: PathBuf,
+        /// 해체 후 무손실 왕복 무결성 검증을 함께 수행
+        #[arg(long)]
+        verify: bool,
     },
     /// 평문 공방 폴더를 원본 규격 아카이브로 제본합니다.
     Pack {
@@ -405,9 +407,26 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res: Result<(), String> = match cli.command {
-        Commands::Unpack { input, target_dir } => unpack_to_dir(&input, &target_dir)
-            .map_err(|e| e.to_string())
-            .and_then(|summary| print_json!(&summary)),
+        Commands::Unpack {
+            input,
+            target_dir,
+            verify,
+        } => {
+            let req = uifumi_core::ops::UnpackOpRequest {
+                action: "unpack".into(),
+                source_path: Some(input.to_string_lossy().to_string()),
+                target_dir: Some(target_dir.to_string_lossy().to_string()),
+                verify,
+                ..Default::default()
+            };
+            uifumi_core::ops::execute_unpack_op(req, |url, tok, env| {
+                (
+                    uimori_env::resolve_uimori_url(url),
+                    uimori_env::resolve_uimori_token(tok, env),
+                )
+            })
+            .and_then(|val| print_json!(&val))
+        }
         Commands::Pack {
             workspace_dir,
             output,
@@ -626,7 +645,15 @@ fn main() -> ExitCode {
             new_name,
         } => rename_workspace_variable(&workspace_dir, &old_name, &new_name)
             .map_err(|e| e.to_string())
-            .and_then(|report| print_json!(&report)),
+            .and_then(|report| {
+                if !report.updated_files.is_empty() {
+                    uifumi_core::store::notify_studio_workspace_changed(
+                        &workspace_dir,
+                        &report.updated_files,
+                    );
+                }
+                print_json!(&report)
+            }),
         Commands::Diff { left, right, json } => diff_targets(&left, &right)
             .map_err(|e| e.to_string())
             .and_then(|report| {
@@ -642,7 +669,17 @@ fn main() -> ExitCode {
             lossless,
         } => optimize_assets_webp_with_options(&workspace_dir, lossless)
             .map_err(|e| e.to_string())
-            .and_then(|report| print_json!(&report)),
+            .and_then(|report| {
+                let mut touched = report.updated_files.clone();
+                for (o, n) in &report.renamed_paths {
+                    touched.push(o.clone());
+                    touched.push(n.clone());
+                }
+                if !touched.is_empty() {
+                    uifumi_core::store::notify_studio_workspace_changed(&workspace_dir, &touched);
+                }
+                print_json!(&report)
+            }),
         Commands::PushUimori {
             workspace_dir,
             url,
@@ -693,7 +730,10 @@ fn main() -> ExitCode {
                 &target_dir,
             )
             .map_err(|e| e.to_string())
-            .and_then(|out| print_json!(&out))
+            .and_then(|out| {
+                uifumi_core::store::notify_studio_workspace_changed(&target_dir, &[]);
+                print_json!(&out)
+            })
         }
         Commands::Mcp => mcp::run_stdio_server().map_err(|e| e.to_string()),
         Commands::Serve { port } => serve::run_http_bridge(port).map_err(|e| e.to_string()),

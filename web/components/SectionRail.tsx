@@ -62,6 +62,7 @@ export function sectionsForKind(kind: ArtifactKind, counts: SectionCounts): Sect
         count: counts.scripts,
         icon: <Code2 size={16} />,
       },
+      { id: 'toggles', label: '커스텀 토글', icon: <Sliders size={16} /> },
       { id: 'styles', label: '배경 및 스타일', icon: <Palette size={16} /> },
       {
         id: 'assets',
@@ -92,6 +93,7 @@ export function sectionsForKind(kind: ArtifactKind, counts: SectionCounts): Sect
       count: counts.scripts,
       icon: <Code2 size={16} />,
     },
+    { id: 'toggles', label: '커스텀 토글', icon: <Sliders size={16} /> },
     { id: 'styles', label: '스타일', icon: <Palette size={16} /> },
     {
       id: 'assets',
