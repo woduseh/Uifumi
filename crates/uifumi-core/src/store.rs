@@ -4,10 +4,10 @@ use crate::{
     uimori::UimoriDeepLink,
     watcher::canonical_or_raw,
     workspace::{
-        collect_normalized_managed_disk_files_under, load_workspace, materialize_workspace_files,
-        read_normalized_disk_file, reload_workspace_paths, save_delta_files_with_cas,
-        save_workspace_incremental_with_options, try_render_fast_patch_files, SaveConflict,
-        WorkspaceDocument, WorkspacePatch,
+        collect_normalized_managed_disk_files, collect_normalized_managed_disk_files_under,
+        load_workspace, materialize_workspace_files, read_normalized_disk_file,
+        reload_workspace_paths, save_delta_files_with_cas, save_workspace_incremental_with_options,
+        try_render_fast_patch_files, SaveConflict, WorkspaceDocument, WorkspacePatch,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -109,7 +109,7 @@ impl WorkspaceStore {
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         let baselines = match baselines_override {
             Some(b) => b,
-            None => match materialize_workspace_files(doc) {
+            None => match initial_baselines_for_workspace(Path::new(workspace_dir), doc) {
                 Ok(b) => b,
                 Err(_) => return,
             },
@@ -167,8 +167,9 @@ impl WorkspaceStore {
     pub fn load_into_store(&self, workspace_dir: &str) -> Result<WorkspaceDocument, String> {
         let lock = self.slot(workspace_dir);
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
-        let doc = load_workspace(Path::new(workspace_dir)).map_err(|e| e.to_string())?;
-        let baselines = materialize_workspace_files(&doc).map_err(|e| e.to_string())?;
+        let ws_path = Path::new(workspace_dir);
+        let doc = load_workspace(ws_path).map_err(|e| e.to_string())?;
+        let baselines = initial_baselines_for_workspace(ws_path, &doc)?;
         self.mark_opened_root(workspace_dir);
         if let Some(existing) = guard.as_mut() {
             existing.document = doc.clone();
@@ -204,7 +205,7 @@ impl WorkspaceStore {
 
         if combined_paths.is_empty() || guard.is_none() {
             let doc = load_workspace(ws_path).map_err(|e| e.to_string())?;
-            let baselines = materialize_workspace_files(&doc).map_err(|e| e.to_string())?;
+            let baselines = initial_baselines_for_workspace(ws_path, &doc)?;
             self.mark_opened_root(workspace_dir);
             if let Some(existing) = guard.as_mut() {
                 existing.document = doc.clone();
@@ -491,6 +492,17 @@ impl WorkspaceStore {
     }
 }
 
+fn initial_baselines_for_workspace(
+    ws_path: &Path,
+    doc: &WorkspaceDocument,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    if ws_path.join("uifumi.yaml").is_file() {
+        Ok(collect_normalized_managed_disk_files(ws_path))
+    } else {
+        materialize_workspace_files(doc).map_err(|e| e.to_string())
+    }
+}
+
 fn ensure_entry_loaded(
     ws_path: &Path,
     slot: &mut Option<WorkspaceEntry>,
@@ -499,7 +511,7 @@ fn ensure_entry_loaded(
         return Ok(());
     }
     let doc = load_workspace(ws_path).map_err(|e| e.to_string())?;
-    let baselines = materialize_workspace_files(&doc).map_err(|e| e.to_string())?;
+    let baselines = initial_baselines_for_workspace(ws_path, &doc)?;
     *slot = Some(WorkspaceEntry {
         document: doc,
         disk_baselines: baselines,

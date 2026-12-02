@@ -14,8 +14,8 @@ pub use materialize::{
     save_workspace_incremental, save_workspace_incremental_with_options, write_raw_sidecar,
 };
 pub(crate) use materialize::{
-    collect_normalized_managed_disk_files_under, read_normalized_disk_file,
-    save_delta_files_with_cas, try_render_fast_patch_files,
+    collect_normalized_managed_disk_files, collect_normalized_managed_disk_files_under,
+    read_normalized_disk_file, save_delta_files_with_cas, try_render_fast_patch_files,
 };
 pub use model::{
     ArtifactKind, AssetEntry, GreetingItem, IncrementalSaveReport, LorebookItem, LuaTriggerItem,
