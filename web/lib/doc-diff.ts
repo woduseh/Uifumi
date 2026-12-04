@@ -12,16 +12,26 @@ function findSingleChangedIndex<T>(prev: T[], next: T[]): number | null {
   return changedIdx >= 0 ? changedIdx : null;
 }
 
-const ROOT_FIELDS: Array<{ key: keyof WorkspaceDocument; field: RootTextField }> = [
-  { key: 'description', field: 'description' },
-  { key: 'first_message', field: 'first_message' },
-  { key: 'global_note', field: 'global_note' },
-  { key: 'creator_notes', field: 'creator_notes' },
-  { key: 'example_message', field: 'example_message' },
-  { key: 'variables', field: 'variables' },
-  { key: 'toggles', field: 'toggles' },
-  { key: 'background_html', field: 'background_html' },
-];
+type StringDocKey = {
+  [K in keyof WorkspaceDocument]: WorkspaceDocument[K] extends string ? K : never;
+}[keyof WorkspaceDocument];
+
+export const ROOT_FIELD_KEYS = {
+  description: 'description',
+  first_message: 'first_message',
+  global_note: 'global_note',
+  creator_notes: 'creator_notes',
+  example_message: 'example_message',
+  variables: 'variables',
+  toggles: 'toggles',
+  background_html: 'background_html',
+} as const satisfies Record<RootTextField, StringDocKey>;
+
+export type RootTextFieldKey = (typeof ROOT_FIELD_KEYS)[RootTextField];
+
+const ROOT_FIELDS = (
+  Object.entries(ROOT_FIELD_KEYS) as Array<[RootTextField, RootTextFieldKey]>
+).map(([field, key]) => ({ key, field }));
 
 export function computeWorkspacePatches(
   prev: WorkspaceDocument | null,
@@ -30,7 +40,7 @@ export function computeWorkspacePatches(
   if (!prev || prev.workspace_dir !== next.workspace_dir) {
     const full: WorkspacePatch[] = [{ op: 'set_manifest', manifest: next.manifest }];
     for (const { key, field } of ROOT_FIELDS) {
-      full.push({ op: 'set_root_field', field, value: next[key] as string });
+      full.push({ op: 'set_root_field', field, value: next[key] });
     }
     full.push(
       { op: 'set_greetings', greetings: next.greetings },
@@ -57,7 +67,7 @@ export function computeWorkspacePatches(
 
   for (const { key, field } of ROOT_FIELDS) {
     if (prev[key] !== next[key]) {
-      patches.push({ op: 'set_root_field', field, value: next[key] as string });
+      patches.push({ op: 'set_root_field', field, value: next[key] });
     }
   }
 

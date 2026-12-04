@@ -152,10 +152,16 @@ proptest! {
         name in "[A-Za-z0-9가-힣 _-]{1,20}",
         first_mes in "[A-Za-z0-9가-힣 \\n\\{\\}:]{0,60}",
         lore_body in "[A-Za-z0-9가-힣 \\n]{0,60}",
+        vendor_note in "[A-Za-z0-9가-힣 _-]{1,24}",
+        xmeta_val in "[A-Za-z0-9_-]{1,24}",
+        extra_bytes in prop::collection::vec(any::<u8>(), 4..64),
         asset_bytes in prop::collection::vec(any::<u8>(), 16..256),
     ) {
         let stage = tempfile::tempdir().unwrap();
         let charx_path = stage.path().join("prop.charx");
+
+        let mut x_meta = BTreeMap::new();
+        x_meta.insert("0".into(), json!({ "type": "custom", "tag": xmeta_val }));
 
         let archive = CharxArchive {
             card: json!({
@@ -168,7 +174,12 @@ proptest! {
                     "character_book": { "entries": [] },
                     "extensions": {
                         "risuai": {
-                            "defaultVariables": "hp=100\n"
+                            "defaultVariables": "hp=100\n",
+                            "unknownRisuField": vendor_note
+                        },
+                        "unknownVendor": {
+                            "flag": true,
+                            "note": vendor_note
                         }
                     }
                 }
@@ -179,6 +190,7 @@ proptest! {
                     "name": "PropMod",
                     "description": "",
                     "id": "prop-mod-1",
+                    "unknownModuleField": { "v": vendor_note },
                     "lorebook": [{
                         "id": "lore_prop_1",
                         "key": "alpha",
@@ -201,8 +213,11 @@ proptest! {
                 path: "assets/other/blob.bin".into(),
                 data: asset_bytes,
             }],
-            x_meta: BTreeMap::new(),
-            extra_entries: vec![],
+            x_meta,
+            extra_entries: vec![CharxAsset {
+                path: "extra/vendor.dat".into(),
+                data: extra_bytes,
+            }],
         };
 
         let bytes = build_charx_bytes(&archive).unwrap();
@@ -220,6 +235,7 @@ proptest! {
     #[test]
     fn risum_codec_roundtrip_invariants(
         mod_name in "[A-Za-z0-9가-힣 _-]{1,20}",
+        vendor_ext in "[A-Za-z0-9_-]{1,24}",
         blob_a in prop::collection::vec(any::<u8>(), 8..256),
         blob_b in prop::collection::vec(any::<u8>(), 8..256),
     ) {
@@ -232,6 +248,7 @@ proptest! {
                 "name": mod_name,
                 "description": "proptest risum",
                 "id": "risum-prop-id",
+                "customVendorMeta": { "token": vendor_ext, "nested": [1, 2] },
                 "lorebook": [],
                 "regex": [],
                 "trigger": [],
@@ -257,6 +274,7 @@ proptest! {
     fn risup_codec_roundtrip_invariants(
         preset_name in "[A-Za-z0-9가-힣 _-]{1,20}",
         main_prompt in "[A-Za-z0-9가-힣 \\n]{0,60}",
+        vendor_ext in "[A-Za-z0-9_-]{1,24}",
         mode_idx in 0u8..3u8,
     ) {
         let compression_mode = match mode_idx {
@@ -275,7 +293,8 @@ proptest! {
                 "temperature": 80,
                 "maxContext": 4096,
                 "maxResponse": 512,
-                "customPromptTemplateToggle": "mode=모드=check\n"
+                "customPromptTemplateToggle": "mode=모드=check\n",
+                "unknownPresetExt": { "tag": vendor_ext, "enabled": true }
             }),
             envelope_extras,
             compression_mode,
@@ -286,6 +305,10 @@ proptest! {
         prop_assert_eq!(parsed.compression_mode, compression_mode);
         prop_assert_eq!(&parsed.preset["name"], &archive.preset["name"]);
         prop_assert_eq!(&parsed.preset["mainPrompt"], &archive.preset["mainPrompt"]);
+        prop_assert_eq!(
+            &parsed.preset["unknownPresetExt"],
+            &archive.preset["unknownPresetExt"]
+        );
 
         let stage = tempfile::tempdir().unwrap();
         let risup_path = stage.path().join("prop.risup");

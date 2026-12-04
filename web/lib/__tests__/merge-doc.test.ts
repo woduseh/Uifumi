@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { ROOT_FIELD_KEYS, type RootTextFieldKey } from '../doc-diff';
 import { mergeExternalWorkspace } from '../merge-doc';
-import type { LorebookItem, WorkspaceDocument } from '../types';
+import type { LorebookItem, RootTextField, WorkspaceDocument } from '../types';
 
 function makeDoc(overrides: Partial<WorkspaceDocument> = {}): WorkspaceDocument {
   return {
@@ -116,5 +117,25 @@ describe('mergeExternalWorkspace', () => {
       { id: 'p1', name: 'Bot', baseAppearance: '1girl' },
     ]);
     expect(res.updatedLabels).toContain('삽화 프로필');
+  });
+
+  it('merges disk edits and reports conflicts for every RootTextField variant', () => {
+    for (const [field, key] of Object.entries(ROOT_FIELD_KEYS) as Array<
+      [RootTextField, RootTextFieldKey]
+    >) {
+      const base = makeDoc({ [key]: `base_${field}` });
+      const untouchedCurrent = makeDoc({ [key]: `base_${field}` });
+      const diskChanged = makeDoc({ [key]: `disk_${field}` });
+
+      const cleanMerge = mergeExternalWorkspace(base, untouchedCurrent, diskChanged);
+      expect(cleanMerge.conflicts).toEqual([]);
+      expect(cleanMerge.merged[key]).toBe(`disk_${field}`);
+      expect(cleanMerge.updatedLabels.length).toBeGreaterThan(0);
+
+      const guiChanged = makeDoc({ [key]: `gui_${field}` });
+      const conflictMerge = mergeExternalWorkspace(base, guiChanged, diskChanged);
+      expect(conflictMerge.merged[key]).toBe(`gui_${field}`);
+      expect(conflictMerge.conflicts.length).toBe(1);
+    }
   });
 });

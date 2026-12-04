@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { applyResolvedPaths, computeWorkspacePatches } from '../doc-diff';
-import type { LorebookItem, WorkspaceDocument } from '../types';
+import {
+  ROOT_FIELD_KEYS,
+  type RootTextFieldKey,
+  applyResolvedPaths,
+  computeWorkspacePatches,
+} from '../doc-diff';
+import type { LorebookItem, RootTextField, WorkspaceDocument } from '../types';
 
 function makeDoc(): WorkspaceDocument {
   const loreA: LorebookItem = {
@@ -98,5 +103,16 @@ describe('doc-diff', () => {
     expect(computeWorkspacePatches(added, cleared)).toEqual([
       { op: 'set_illustration_profiles', illustration_profiles: undefined },
     ]);
+  });
+
+  it('emits set_root_field patch for every RootTextField variant', () => {
+    const prev = makeDoc();
+    for (const [field, key] of Object.entries(ROOT_FIELD_KEYS) as Array<
+      [RootTextField, RootTextFieldKey]
+    >) {
+      const value = `updated_${field}`;
+      const next: WorkspaceDocument = { ...prev, [key]: value };
+      expect(computeWorkspacePatches(prev, next)).toEqual([{ op: 'set_root_field', field, value }]);
+    }
   });
 });
