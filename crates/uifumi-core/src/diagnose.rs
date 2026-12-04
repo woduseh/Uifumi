@@ -1,12 +1,16 @@
 use crate::{
     cbs::{analyze_cbs, Severity},
     codec_charx::normalize_regex_type,
+    diagnose_rules::{
+        check_background_html_rules, check_lore_hygiene, check_lore_order_dangling_folders,
+        check_raw_sidecar_rules, check_regex_runtime_rules, check_toggles_and_variables,
+    },
     lua_analysis::{analyze_lua_detailed, LuaVarWritePattern},
     simulate::{
         compile_cached_regex, parse_default_toggles, parse_default_vars, parse_lore_decorators,
         parse_lore_regex_spec,
     },
-    workspace::{load_workspace, ArtifactKind, WorkspaceDocument},
+    workspace::{load_workspace, read_raw_sidecar, ArtifactKind, WorkspaceDocument},
     Result,
 };
 use regex::Regex;
@@ -709,7 +713,26 @@ fn root_doc_labels(kind: ArtifactKind) -> (&'static str, &'static str) {
 
 pub fn diagnose_workspace(workspace_dir: &Path) -> Result<DiagnosisReport> {
     let doc = load_workspace(workspace_dir)?;
-    Ok(diagnose_document(&doc))
+    let mut report = diagnose_document(&doc);
+    let raw = read_raw_sidecar(workspace_dir);
+    let mut sidecar_findings = Vec::new();
+    check_raw_sidecar_rules(doc.kind, &raw, &mut sidecar_findings);
+    check_lore_order_dangling_folders(workspace_dir, &mut sidecar_findings);
+    if !sidecar_findings.is_empty() {
+        report.findings.extend(sidecar_findings);
+        report.error_count = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .count();
+        report.warning_count = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .count();
+        report.ok = report.error_count == 0;
+    }
+    Ok(report)
 }
 
 pub(crate) fn parallel_map<T, R, F>(items: &[T], f: F) -> Vec<R>
@@ -933,6 +956,7 @@ fn text_unit_hash(text: &str, mode: TextCheckMode) -> u64 {
 struct CachedTextUnit {
     hash: u64,
     cbs_findings: Vec<DiagnosticFinding>,
+    nondeterministic_macros: Vec<(usize, String)>,
     defined_chat_vars: Vec<String>,
     defined_temp_vars: Vec<String>,
     var_refs: Vec<(String, VarLocation)>,
@@ -961,6 +985,7 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
         return CachedTextUnit {
             hash,
             cbs_findings: Vec::new(),
+            nondeterministic_macros: Vec::new(),
             defined_chat_vars: Vec::new(),
             defined_temp_vars: Vec::new(),
             var_refs: Vec::new(),
@@ -970,6 +995,7 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
     }
 
     let analysis = analyze_cbs(text);
+    let nondeterministic_macros = analysis.nondeterministic_macros;
     let mut cbs_findings = Vec::with_capacity(analysis.issues.len());
     for issue in analysis.issues {
         cbs_findings.push(DiagnosticFinding {
@@ -1049,6 +1075,7 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
     CachedTextUnit {
         hash,
         cbs_findings,
+        nondeterministic_macros,
         defined_chat_vars,
         defined_temp_vars,
         var_refs,
@@ -1076,6 +1103,17 @@ fn analyze_lua_unit(file: &str, code: &str) -> CachedLuaUnit {
 
     match analyze_lua_detailed(code) {
         Ok(report) => {
+            for lint in report.lints {
+                findings.push(DiagnosticFinding {
+                    section: "lua".into(),
+                    code: lint.code.into(),
+                    severity: lint.severity,
+                    file: file.to_string(),
+                    line: lint.line,
+                    column: lint.column,
+                    message: lint.message,
+                });
+            }
             for pat in report.dynamic_writes {
                 if !dynamic_writes.contains(&pat) {
                     dynamic_writes.push(pat);
@@ -1170,7 +1208,8 @@ fn merge_text_unit(
     }
 }
 
-fn check_text_block_cached(
+#[allow(clippy::too_many_arguments)]
+fn check_text_block_cached_inner(
     cache_key: String,
     file: String,
     text: &str,
@@ -1178,6 +1217,7 @@ fn check_text_block_cached(
     asset_keys: &HashSet<String>,
     cache: Option<&mut IncrementalDiagnosisCache>,
     acc: &mut DiagnoseAccum,
+    nondet_out: Option<&mut Vec<(usize, String)>>,
 ) {
     if text.is_empty() {
         return;
@@ -1195,11 +1235,31 @@ fn check_text_block_cached(
         }
         if let Some(unit) = cache.text_units.get(&cache_key) {
             merge_text_unit(&file, unit, asset_keys, acc);
+            if let Some(out) = nondet_out {
+                out.extend(unit.nondeterministic_macros.iter().cloned());
+            }
         }
     } else {
         let unit = analyze_text_unit(&file, text, mode);
         merge_text_unit(&file, &unit, asset_keys, acc);
+        if let Some(out) = nondet_out {
+            out.extend(unit.nondeterministic_macros);
+        }
     }
+}
+
+fn check_text_block_cached(
+    cache_key: String,
+    file: String,
+    text: &str,
+    mode: TextCheckMode,
+    asset_keys: &HashSet<String>,
+    cache: Option<&mut IncrementalDiagnosisCache>,
+    acc: &mut DiagnoseAccum,
+) {
+    check_text_block_cached_inner(
+        cache_key, file, text, mode, asset_keys, cache, acc, None,
+    );
 }
 
 pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
@@ -1282,6 +1342,8 @@ fn diagnose_document_inner(
             &mut acc,
         );
     }
+    check_background_html_rules(doc.kind, &doc.background_html, &mut acc.findings);
+    check_toggles_and_variables(&doc.toggles, &doc.variables, &mut acc.findings);
 
     for (idx, g) in doc.greetings.iter().enumerate() {
         check_text_block_cached(
@@ -1294,6 +1356,7 @@ fn diagnose_document_inner(
             &mut acc,
         );
     }
+    let mut nondet_by_lore: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
     for (idx, lore) in doc.lorebook.iter().enumerate() {
         if lore.mode != "folder" {
             let file = if lore.file_path.is_empty() {
@@ -1301,7 +1364,8 @@ fn diagnose_document_inner(
             } else {
                 lore.file_path.clone()
             };
-            check_text_block_cached(
+            let mut nondet = Vec::new();
+            check_text_block_cached_inner(
                 format!("lore:{idx}:{file}"),
                 file.clone(),
                 &lore.content,
@@ -1309,7 +1373,11 @@ fn diagnose_document_inner(
                 &asset_keys,
                 cache.as_deref_mut(),
                 &mut acc,
+                Some(&mut nondet),
             );
+            if !nondet.is_empty() {
+                nondet_by_lore.insert(idx, nondet);
+            }
             let parsed_decs = parse_lore_decorators(&lore.content);
             for (dec_line, dec_name) in parsed_decs.unknown {
                 acc.findings.push(DiagnosticFinding {
@@ -1410,6 +1478,7 @@ fn diagnose_document_inner(
             }
         }
     }
+    check_lore_hygiene(doc, &nondet_by_lore, &mut acc.findings);
     for (idx, p) in doc.prompts.iter().enumerate() {
         let file = if p.file_path.is_empty() {
             format!("prompts/{}", p.id)
@@ -1563,6 +1632,7 @@ fn diagnose_document_inner(
                 Ok(_) => {}
             }
         }
+        check_regex_runtime_rules(&file, &norm_type, &rule.out_pattern, &mut acc.findings);
         check_text_block_cached(
             format!("regex_out:{idx}:{file}"),
             file,
@@ -1977,5 +2047,172 @@ mod tests {
             .collect();
         assert_eq!(rx_errs.len(), 1);
         assert_eq!(rx_errs[0].file, "lorebook/badflag.md");
+    }
+
+    #[test]
+    fn diagnoses_promoted_runtime_ui_css_toggles_lore_and_sidecar_rules() {
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Risum,
+            description: "{{#when::foo::is::null}}bad{{/when}}".into(),
+            background_html: r#"<style>
+/* :root { --ignored: 1; } */
+:root { --accent: red; }
+@media (min-width: 600px) {
+  .card { width: 520px; }
+}
+.ok-box { width: 520px; max-width: 100%; }
+</style>
+<script>alert(1)</script>"#
+                .into(),
+            toggles: "dup=One\ndup=Two\nbad_sel=Mode=select=OnlyOne\n==divider\n=Group=group\n==groupEnd\n"
+                .into(),
+            variables: "{{setdefaultvar::hp::100}}\nmp=50\n".into(),
+            lorebook: vec![
+                LorebookItem {
+                    id: "f_always".into(),
+                    mode: "folder".into(),
+                    always_active: true,
+                    comment: "Always Folder".into(),
+                    ..Default::default()
+                },
+                LorebookItem {
+                    file_path: "lorebook/01.md".into(),
+                    comment: "Entry 1".into(),
+                    folder_id: Some("f_always".into()),
+                    always_active: false,
+                    content: "@@indicator phi\n@@position before\nBody".into(),
+                    ..Default::default()
+                },
+                LorebookItem {
+                    file_path: "lorebook/02.md".into(),
+                    comment: "Always Lore".into(),
+                    folder_id: Some("missing_folder".into()),
+                    always_active: true,
+                    content: "Roll {{roll::1d6}}".into(),
+                    ..Default::default()
+                },
+            ],
+            regex_scripts: vec![
+                RegexItem {
+                    file_path: "scripts/regex/01_disp.yaml".into(),
+                    regex_type: "editdisplay".into(),
+                    in_pattern: "foo".into(),
+                    out_pattern: "<div class=\"x\">\n<style>.a{}</style></div>".into(),
+                    ..Default::default()
+                },
+                RegexItem {
+                    file_path: "scripts/regex/02_proc.yaml".into(),
+                    regex_type: "editprocess".into(),
+                    in_pattern: "bar".into(),
+                    out_pattern: "@@unknown_dir {{chat_index}}".into(),
+                    ..Default::default()
+                },
+                RegexItem {
+                    file_path: "scripts/regex/03_disabled.yaml".into(),
+                    regex_type: "disabled".into(),
+                    in_pattern: "baz".into(),
+                    out_pattern: "<script>ignored()</script>".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let rep = diagnose_document(&doc);
+        assert!(!rep.ok);
+        let has = |code: &str, sev: Severity| {
+            rep.findings
+                .iter()
+                .any(|f| f.code == code && f.severity == sev)
+        };
+        assert!(has("cbs.literal-var-is-null", Severity::Error));
+        assert!(has("ui.forbidden-element", Severity::Error));
+        assert!(has("ui.shadow-dom-root-selector", Severity::Warning));
+        assert!(has("ui.fixed-wide-pixel-width", Severity::Warning));
+        assert!(has("ui.generic-module-class", Severity::Warning));
+        assert!(has("toggles.duplicate-key", Severity::Error));
+        assert!(has("toggles.invalid-syntax", Severity::Error));
+        assert!(has("variables.cbs-syntax", Severity::Warning));
+        assert!(has("lore.generic-or-empty-comment", Severity::Warning));
+        assert!(has("lore.deprecated-indicator-phi", Severity::Warning));
+        assert!(has("lore.uimori-unsupported-decorator", Severity::Warning));
+        assert!(has("lore.folder-order-mismatch", Severity::Warning));
+        assert!(has("lore.constant-nondeterministic-cbs", Severity::Warning));
+        assert!(has(
+            "lore.folder-always-active-with-conditional-child",
+            Severity::Warning
+        ));
+        assert!(has("regex.editdisplay-multiline-html", Severity::Warning));
+        assert!(has("regex.editdisplay-inline-style", Severity::Warning));
+        assert!(has("regex.editprocess-cache-bust", Severity::Warning));
+        assert!(has("regex.unsupported-at-directive", Severity::Warning));
+
+        // Commented-out :root must NOT produce a second finding
+        assert_eq!(
+            rep.findings
+                .iter()
+                .filter(|f| f.code == "ui.shadow-dom-root-selector")
+                .count(),
+            1
+        );
+        // .ok-box has max-width: 100%, so only .card inside @media should trigger fixed-width
+        assert_eq!(
+            rep.findings
+                .iter()
+                .filter(|f| f.code == "ui.fixed-wide-pixel-width")
+                .count(),
+            1
+        );
+        // Disabled regex script must NOT trigger ui.forbidden-element
+        assert!(
+            !rep.findings
+                .iter()
+                .any(|f| f.file == "scripts/regex/03_disabled.yaml")
+        );
+
+        // Raw sidecar checks: module.forbidden-cjs (nested module.cjs) & translation-guide.invalid-schema
+        let mut sidecar_findings = Vec::new();
+        let raw = crate::workspace::RawSidecar {
+            module_json: Some(serde_json::json!({ "module": { "cjs": "module.exports = {};" } })),
+            card: Some(serde_json::json!({
+                "data": {
+                    "extensions": {
+                        "uimori": {
+                            "translationGuide": {
+                                "schemaVersion": 2,
+                                "terms": [{ "source": "x", "target": "" }]
+                            }
+                        }
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+        check_raw_sidecar_rules(ArtifactKind::Risum, &raw, &mut sidecar_findings);
+        check_raw_sidecar_rules(ArtifactKind::Charx, &raw, &mut sidecar_findings);
+        assert!(sidecar_findings
+            .iter()
+            .any(|f| f.code == "module.forbidden-cjs" && f.severity == Severity::Error));
+        assert!(sidecar_findings
+            .iter()
+            .any(|f| f.code == "translation-guide.invalid-schema" && f.severity == Severity::Error));
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("lorebook")).unwrap();
+        fs::write(
+            tmp.path().join("uifumi.yaml"),
+            "format_version: 2\nkind: charx\nname: tmp\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("lorebook/_order.yaml"),
+            "folders:\n  - id: f1\n    name: Main\norder:\n  - folder:f1\n  - folder:ghost\n",
+        )
+        .unwrap();
+        let ws_rep = diagnose_workspace(tmp.path()).unwrap();
+        assert!(ws_rep
+            .findings
+            .iter()
+            .any(|f| f.code == "lore.folder-order-mismatch" && f.file == "lorebook/_order.yaml"));
     }
 }

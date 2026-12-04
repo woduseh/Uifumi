@@ -1,11 +1,14 @@
+use crate::cbs::Severity;
 use full_moon::{
     ast::{
-        Assignment, BinOp, Call, Expression, FunctionArgs, FunctionCall, FunctionDeclaration,
-        Index, Prefix, Suffix, Var,
+        Assignment, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionBody,
+        FunctionCall, FunctionDeclaration, Index, LastStmt, Parameter, Prefix, Stmt, Suffix, Var,
     },
+    node::Node,
     visitors::Visitor,
 };
 use regex::{Captures, Regex};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaVarHit {
@@ -107,10 +110,20 @@ impl LuaVarWritePattern {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaLint {
+    pub code: &'static str,
+    pub severity: Severity,
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LuaAnalysisReport {
     pub hits: Vec<LuaVarHit>,
     pub dynamic_writes: Vec<LuaVarWritePattern>,
+    pub lints: Vec<LuaLint>,
 }
 
 enum ConcatPart {
@@ -286,6 +299,718 @@ fn is_risu_callback_name(name: &str) -> bool {
     matches!(name, "onStart" | "onInput" | "onOutput" | "onButtonClick")
 }
 
+fn is_blocked_uimori_global(name: &str) -> bool {
+    matches!(
+        name,
+        "sleep"
+            | "request"
+            | "generateImage"
+            | "similarity"
+            | "getCharacterImage"
+            | "getPersonaImage"
+            | "setName"
+            | "setDescription"
+            | "setCharacterFirstMessage"
+            | "setBackgroundEmbedding"
+            | "loadLoreBooks"
+            | "upsertLocalLoreBook"
+            | "log"
+            | "logMain"
+    )
+}
+
+fn is_promise_api(name: &str) -> bool {
+    matches!(
+        name,
+        "alertInput" | "alertSelect" | "alertConfirm" | "getTokens" | "hash" | "simpleLLM"
+    )
+}
+
+fn is_editdisplay_forbidden_api(name: &str) -> bool {
+    matches!(
+        name,
+        "addChat"
+            | "setChat"
+            | "setChatRole"
+            | "insertChat"
+            | "removeChat"
+            | "cutChat"
+            | "setFullChat"
+            | "LLM"
+            | "axLLM"
+            | "simpleLLM"
+    )
+}
+
+fn extract_string_arg(source: &str, expr: &Expression) -> Option<String> {
+    if let Expression::String(tok) = expr {
+        let t = tok.token();
+        let s = t.start_position().bytes();
+        let e = t.end_position().bytes();
+        if s < e && e <= source.len() {
+            return unquote_lua_literal(&source[s..e]).map(|(v, _, _)| v);
+        }
+    }
+    None
+}
+
+fn extract_single_call_string(source: &str, args: &FunctionArgs) -> Option<String> {
+    match args {
+        FunctionArgs::String(tok) => {
+            let t = tok.token();
+            let s = t.start_position().bytes();
+            let e = t.end_position().bytes();
+            if s < e && e <= source.len() {
+                return unquote_lua_literal(&source[s..e]).map(|(v, _, _)| v);
+            }
+            None
+        }
+        FunctionArgs::Parentheses { arguments, .. } => {
+            let first = arguments.iter().next()?;
+            extract_string_arg(source, first)
+        }
+        _ => None,
+    }
+}
+
+struct EditDisplayNamedFinder<'a> {
+    source: &'a str,
+    named_handlers: HashSet<String>,
+}
+
+impl Visitor for EditDisplayNamedFinder<'_> {
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        let Prefix::Name(tok) = call.prefix() else {
+            return;
+        };
+        if tok.token().to_string() != "listenEdit" {
+            return;
+        }
+        let Some(Suffix::Call(Call::AnonymousCall(FunctionArgs::Parentheses {
+            arguments, ..
+        }))) = call.suffixes().next()
+        else {
+            return;
+        };
+        let mut it = arguments.iter();
+        let (Some(first), Some(second)) = (it.next(), it.next()) else {
+            return;
+        };
+        if extract_string_arg(self.source, first).as_deref() == Some("editDisplay") {
+            match second {
+                Expression::Var(Var::Name(fn_tok)) => {
+                    self.named_handlers.insert(fn_tok.token().to_string());
+                }
+                Expression::FunctionCall(inner_call) => {
+                    if let Prefix::Name(p) = inner_call.prefix() {
+                        if p.token().to_string() == "async" {
+                            if let Some(Suffix::Call(Call::AnonymousCall(
+                                FunctionArgs::Parentheses { arguments: inner_args, .. },
+                            ))) = inner_call.suffixes().next()
+                            {
+                                if let Some(Expression::Var(Var::Name(fn_tok))) =
+                                    inner_args.iter().next()
+                                {
+                                    self.named_handlers.insert(fn_tok.token().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct HookReadCollector<'a> {
+    source: &'a str,
+    hooks: HashSet<String>,
+}
+
+impl Visitor for HookReadCollector<'_> {
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        if let Prefix::Name(tok) = call.prefix() {
+            if tok.token().to_string() == "rawget" {
+                if let Some(Suffix::Call(Call::AnonymousCall(FunctionArgs::Parentheses {
+                    arguments,
+                    ..
+                }))) = call.suffixes().next()
+                {
+                    let mut it = arguments.iter();
+                    if let (Some(Expression::Var(Var::Name(tbl))), Some(key_expr)) =
+                        (it.next(), it.next())
+                    {
+                        if tbl.token().to_string() == "_G" {
+                            if let Some(n) = extract_string_arg(self.source, key_expr) {
+                                if is_risu_callback_name(&n) {
+                                    self.hooks.insert(n);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_var(&mut self, var: &Var) {
+        match var {
+            Var::Name(tok) => {
+                let name = tok.token().to_string();
+                if is_risu_callback_name(&name) {
+                    self.hooks.insert(name);
+                }
+            }
+            Var::Expression(ve) => {
+                if let Prefix::Name(ptok) = ve.prefix() {
+                    if ptok.token().to_string() == "_G" {
+                        if let Some(Suffix::Index(idx)) = ve.suffixes().next() {
+                            match idx {
+                                Index::Dot { name, .. } => {
+                                    let n = name.token().to_string();
+                                    if is_risu_callback_name(&n) {
+                                        self.hooks.insert(n);
+                                    }
+                                }
+                                Index::Brackets { expression, .. } => {
+                                    if let Some(n) = extract_string_arg(self.source, expression) {
+                                        if is_risu_callback_name(&n) {
+                                            self.hooks.insert(n);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct LuaLintAnalyzer<'a> {
+    source: &'a str,
+    named_edit_display: HashSet<String>,
+    scopes: Vec<HashSet<String>>,
+    backed_up_hooks: HashSet<String>,
+    edit_display_depth: usize,
+    lints: Vec<LuaLint>,
+}
+
+impl<'a> LuaLintAnalyzer<'a> {
+    fn new(source: &'a str, named_edit_display: HashSet<String>) -> Self {
+        Self {
+            source,
+            named_edit_display,
+            scopes: vec![HashSet::new()],
+            backed_up_hooks: HashSet::new(),
+            edit_display_depth: 0,
+            lints: Vec::new(),
+        }
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|s| s.contains(name))
+    }
+
+    fn declare_local(&mut self, name: String) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name);
+        }
+    }
+
+    fn record_hook_reads_in_expr(&mut self, expr: &Expression) {
+        let mut rc = HookReadCollector {
+            source: self.source,
+            hooks: HashSet::new(),
+        };
+        full_moon::visitors::Visit::visit(expr, &mut rc);
+        self.backed_up_hooks.extend(rc.hooks);
+    }
+
+    fn pos_of<N: Node>(node: &N) -> (usize, usize) {
+        node.start_position()
+            .map(|p| (p.line().max(1), p.character().max(1)))
+            .unwrap_or((1, 1))
+    }
+
+    fn check_global_hook_write(&mut self, hook: &str, line: usize, column: usize) {
+        if !self.backed_up_hooks.contains(hook) {
+            self.lints.push(LuaLint {
+                code: "lua.unchained-global-hook",
+                severity: Severity::Warning,
+                line,
+                column,
+                message: format!(
+                    "전역 훅 '{hook}'을 이전 핸들러 백업 없이 덮어쓰고 있습니다. 다중 모듈 공존을 위해 기존 _G.{hook}을 체이닝하세요."
+                ),
+            });
+        }
+    }
+
+    fn visit_block_scoped(&mut self, block: &Block, is_chunk_root: bool) {
+        self.scopes.push(HashSet::new());
+        for stmt in block.stmts() {
+            self.visit_stmt(stmt, is_chunk_root);
+        }
+        if let Some(last) = block.last_stmt() {
+            match last {
+                LastStmt::Return(ret) => {
+                    for expr in ret.returns() {
+                        self.visit_expr(expr);
+                    }
+                }
+                LastStmt::Break(_) => {}
+                _ => {}
+            }
+        }
+        self.scopes.pop();
+    }
+
+    fn visit_func_body(&mut self, body: &FunctionBody, in_edit_display: bool) {
+        self.scopes.push(HashSet::new());
+        for param in body.parameters() {
+            if let Parameter::Name(tok) = param {
+                self.declare_local(tok.token().to_string());
+            }
+        }
+        if in_edit_display {
+            self.edit_display_depth += 1;
+        }
+        for stmt in body.block().stmts() {
+            self.visit_stmt(stmt, false);
+        }
+        if let Some(LastStmt::Return(ret)) = body.block().last_stmt() {
+            for expr in ret.returns() {
+                self.visit_expr(expr);
+            }
+        }
+        if in_edit_display {
+            self.edit_display_depth -= 1;
+        }
+        self.scopes.pop();
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt, is_chunk_root: bool) {
+        match stmt {
+            Stmt::LocalAssignment(la) => {
+                let names: Vec<String> = la.names().iter().map(|t| t.token().to_string()).collect();
+                for (idx, expr) in la.expressions().iter().enumerate() {
+                    if is_chunk_root {
+                        self.record_hook_reads_in_expr(expr);
+                    }
+                    let is_ed_fn = names
+                        .get(idx)
+                        .is_some_and(|n| self.named_edit_display.contains(n));
+                    if is_ed_fn {
+                        self.edit_display_depth += 1;
+                        self.visit_expr(expr);
+                        self.edit_display_depth -= 1;
+                        continue;
+                    }
+                    self.visit_expr(expr);
+                }
+                for name in names {
+                    self.declare_local(name);
+                }
+            }
+            Stmt::LocalFunction(lf) => {
+                let name = lf.name().token().to_string();
+                self.declare_local(name.clone());
+                let is_ed = self.named_edit_display.contains(&name);
+                self.visit_func_body(lf.body(), is_ed);
+            }
+            Stmt::FunctionDeclaration(fd) => {
+                let fname = fd.name();
+                let mut is_ed = false;
+                if fname.method_name().is_none() {
+                    let parts: Vec<String> = fname
+                        .names()
+                        .iter()
+                        .map(|t| t.token().to_string())
+                        .collect();
+                    if parts.len() == 1 {
+                        is_ed = self.named_edit_display.contains(&parts[0]);
+                        if is_chunk_root && is_risu_callback_name(&parts[0]) && !self.is_local(&parts[0]) {
+                            let (line, col) = Self::pos_of(fd);
+                            self.check_global_hook_write(&parts[0], line, col);
+                        }
+                    } else if parts.len() == 2 && parts[0] == "_G" && is_chunk_root && is_risu_callback_name(&parts[1]) {
+                        let (line, col) = Self::pos_of(fd);
+                        self.check_global_hook_write(&parts[1], line, col);
+                    }
+                }
+                self.visit_func_body(fd.body(), is_ed);
+            }
+            Stmt::Assignment(assign) => {
+                let vars: Vec<&Var> = assign.variables().iter().collect();
+                for (idx, expr) in assign.expressions().iter().enumerate() {
+                    if is_chunk_root {
+                        self.record_hook_reads_in_expr(expr);
+                    }
+                    let is_ed_fn = matches!(
+                        vars.get(idx),
+                        Some(Var::Name(tok)) if self.named_edit_display.contains(&tok.token().to_string())
+                    );
+                    if is_ed_fn {
+                        self.edit_display_depth += 1;
+                        self.visit_expr(expr);
+                        self.edit_display_depth -= 1;
+                        continue;
+                    }
+                    self.visit_expr(expr);
+                }
+                for var in vars {
+                    if let Var::Expression(ve) = var {
+                        self.visit_prefix(ve.prefix());
+                        for suf in ve.suffixes() {
+                            self.visit_suffix(suf);
+                        }
+                    }
+                    if is_chunk_root {
+                        let target_hook = match var {
+                            Var::Name(tok) => {
+                                let n = tok.token().to_string();
+                                if is_risu_callback_name(&n) && !self.is_local(&n) {
+                                    Some(n)
+                                } else {
+                                    None
+                                }
+                            }
+                            Var::Expression(ve) => match ve.prefix() {
+                                Prefix::Name(ptok) if ptok.token().to_string() == "_G" => {
+                                    let mut sufs = ve.suffixes();
+                                    match (sufs.next(), sufs.next()) {
+                                        (Some(Suffix::Index(Index::Dot { name, .. })), None) => {
+                                            let n = name.token().to_string();
+                                            is_risu_callback_name(&n).then_some(n)
+                                        }
+                                        (
+                                            Some(Suffix::Index(Index::Brackets { expression, .. })),
+                                            None,
+                                        ) => extract_string_arg(self.source, expression)
+                                            .filter(|n| is_risu_callback_name(n)),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(hook) = target_hook {
+                            let (line, col) = Self::pos_of(assign);
+                            self.check_global_hook_write(&hook, line, col);
+                        }
+                    }
+                }
+            }
+            Stmt::FunctionCall(call) => self.visit_call(call),
+            Stmt::Do(d) => self.visit_block_scoped(d.block(), false),
+            Stmt::While(w) => {
+                self.visit_expr(w.condition());
+                self.visit_block_scoped(w.block(), false);
+            }
+            Stmt::Repeat(r) => {
+                self.scopes.push(HashSet::new());
+                for s in r.block().stmts() {
+                    self.visit_stmt(s, false);
+                }
+                self.visit_expr(r.until());
+                self.scopes.pop();
+            }
+            Stmt::If(if_stmt) => {
+                self.visit_expr(if_stmt.condition());
+                self.visit_block_scoped(if_stmt.block(), false);
+                if let Some(else_ifs) = if_stmt.else_if() {
+                    for ei in else_ifs {
+                        self.visit_expr(ei.condition());
+                        self.visit_block_scoped(ei.block(), false);
+                    }
+                }
+                if let Some(else_blk) = if_stmt.else_block() {
+                    self.visit_block_scoped(else_blk, false);
+                }
+            }
+            Stmt::NumericFor(nf) => {
+                self.visit_expr(nf.start());
+                self.visit_expr(nf.end());
+                if let Some(step) = nf.step() {
+                    self.visit_expr(step);
+                }
+                self.scopes.push(HashSet::new());
+                self.declare_local(nf.index_variable().token().to_string());
+                for s in nf.block().stmts() {
+                    self.visit_stmt(s, false);
+                }
+                if let Some(LastStmt::Return(ret)) = nf.block().last_stmt() {
+                    for expr in ret.returns() {
+                        self.visit_expr(expr);
+                    }
+                }
+                self.scopes.pop();
+            }
+            Stmt::GenericFor(gf) => {
+                for expr in gf.expressions() {
+                    self.visit_expr(expr);
+                }
+                self.scopes.push(HashSet::new());
+                for name in gf.names() {
+                    self.declare_local(name.token().to_string());
+                }
+                for s in gf.block().stmts() {
+                    self.visit_stmt(s, false);
+                }
+                if let Some(LastStmt::Return(ret)) = gf.block().last_stmt() {
+                    for expr in ret.returns() {
+                        self.visit_expr(expr);
+                    }
+                }
+                self.scopes.pop();
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_prefix(&mut self, prefix: &Prefix) {
+        if let Prefix::Expression(expr) = prefix {
+            self.visit_expr(expr);
+        }
+    }
+
+    fn visit_args(&mut self, args: &FunctionArgs) {
+        match args {
+            FunctionArgs::Parentheses { arguments, .. } => {
+                for expr in arguments {
+                    self.visit_expr(expr);
+                }
+            }
+            FunctionArgs::TableConstructor(tc) => {
+                for field in tc.fields() {
+                    match field {
+                        Field::ExpressionKey { key, value, .. } => {
+                            self.visit_expr(key);
+                            self.visit_expr(value);
+                        }
+                        Field::NameKey { value, .. } | Field::NoKey(value) => {
+                            self.visit_expr(value);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_suffix(&mut self, suf: &Suffix) {
+        match suf {
+            Suffix::Call(Call::AnonymousCall(args)) => self.visit_args(args),
+            Suffix::Call(Call::MethodCall(mc)) => self.visit_args(mc.args()),
+            Suffix::Index(Index::Brackets { expression, .. }) => self.visit_expr(expression),
+            _ => {}
+        }
+    }
+
+    fn visit_call(&mut self, call: &FunctionCall) {
+        let sufs: Vec<&Suffix> = call.suffixes().collect();
+        let (line, col) = Self::pos_of(call);
+
+        if let Prefix::Name(name_tok) = call.prefix() {
+            let base = name_tok.token().to_string();
+            let shadowed = self.is_local(&base);
+
+            if !shadowed {
+                if let Some(Suffix::Call(Call::AnonymousCall(args))) = sufs.first() {
+                    if is_blocked_uimori_global(&base) {
+                        self.lints.push(LuaLint {
+                            code: "lua.blocked-uimori-api",
+                            severity: Severity::Warning,
+                            line,
+                            column: col,
+                            message: format!(
+                                "'{base}()'는 Uimori Lua 샌드박스에서 차단되어 런타임 오류를 유발합니다."
+                            ),
+                        });
+                    } else if base == "require" {
+                        if let Some(mod_name) = extract_single_call_string(self.source, args) {
+                            if mod_name != "json" {
+                                self.lints.push(LuaLint {
+                                    code: "lua.blocked-uimori-api",
+                                    severity: Severity::Warning,
+                                    line,
+                                    column: col,
+                                    message: format!(
+                                        "Uimori Lua 샌드박스에서는 require(\"json\")만 허용됩니다(현재: \"{mod_name}\")."
+                                    ),
+                                });
+                            }
+                        }
+                    } else if base == "print" {
+                        self.lints.push(LuaLint {
+                            code: "lua.wasm-missing-global",
+                            severity: Severity::Warning,
+                            line,
+                            column: col,
+                            message: "print()는 Uimori WASM Lua 샌드박스에 노출되지 않습니다. 디버그 출력을 제거하세요.".into(),
+                        });
+                    }
+
+                    let has_await_suffix = matches!(
+                        sufs.get(1),
+                        Some(Suffix::Call(Call::MethodCall(mc)))
+                            if mc.name().token().to_string() == "await"
+                    );
+                    if matches!(base.as_str(), "LLM" | "axLLM") && has_await_suffix {
+                        self.lints.push(LuaLint {
+                            code: "lua.double-await-llm",
+                            severity: Severity::Error,
+                            line,
+                            column: col,
+                            message: format!(
+                                "{base}()는 내부적으로 이미 await하므로 ':await()'를 중복 호출하지 마세요."
+                            ),
+                        });
+                    }
+                    if is_promise_api(&base) && !has_await_suffix {
+                        self.lints.push(LuaLint {
+                            code: "lua.missing-await-promise",
+                            severity: Severity::Warning,
+                            line,
+                            column: col,
+                            message: format!(
+                                "{base}()는 Promise를 반환하므로 async() 핸들러 안에서 ':await()'를 붙여 호출하세요."
+                            ),
+                        });
+                    }
+                    if self.edit_display_depth > 0 && is_editdisplay_forbidden_api(&base) {
+                        self.lints.push(LuaLint {
+                            code: "lua.editdisplay-mutation",
+                            severity: Severity::Error,
+                            line,
+                            column: col,
+                            message: format!(
+                                "editDisplay 콜백 안에서는 채팅 변이·LLM API('{base}()')를 호출할 수 없습니다."
+                            ),
+                        });
+                    }
+
+                    // Special-case inline listenEdit("editDisplay", function(...) ... end) or async(function(...) ... end)
+                    if base == "listenEdit" {
+                        if let FunctionArgs::Parentheses { arguments, .. } = args {
+                            let mut it = arguments.iter();
+                            if let (Some(first), Some(second)) = (it.next(), it.next()) {
+                                if extract_string_arg(self.source, first).as_deref()
+                                    == Some("editDisplay")
+                                {
+                                    self.visit_expr(first);
+                                    self.edit_display_depth += 1;
+                                    self.visit_expr(second);
+                                    self.edit_display_depth -= 1;
+                                    for extra in it {
+                                        self.visit_expr(extra);
+                                    }
+                                    for suf in sufs.iter().skip(1) {
+                                        self.visit_suffix(suf);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else if let (
+                    Some(Suffix::Index(Index::Dot { name: field_tok, .. })),
+                    Some(Suffix::Call(Call::AnonymousCall(_))),
+                ) = (sufs.first(), sufs.get(1))
+                {
+                    let field = field_tok.token().to_string();
+                    if base == "math" && field == "randomseed" {
+                        self.lints.push(LuaLint {
+                            code: "lua.blocked-uimori-api",
+                            severity: Severity::Warning,
+                            line,
+                            column: col,
+                            message: "math.randomseed()는 Uimori Lua 샌드박스에서 차단되어 런타임 오류를 유발합니다.".into(),
+                        });
+                    } else if base == "os" && matches!(field.as_str(), "time" | "date") {
+                        self.lints.push(LuaLint {
+                            code: "lua.wasm-missing-global",
+                            severity: Severity::Warning,
+                            line,
+                            column: col,
+                            message: format!(
+                                "os.{field}()는 Uimori WASM Lua에 없습니다. tonumber(cbs(\"{{{{unixtime}}}}\"))을 사용하세요."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        self.visit_prefix(call.prefix());
+        for suf in sufs {
+            self.visit_suffix(suf);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expression) {
+        match expr {
+            Expression::BinaryOperator { lhs, rhs, .. } => {
+                self.visit_expr(lhs);
+                self.visit_expr(rhs);
+            }
+            Expression::Parentheses { expression, .. }
+            | Expression::UnaryOperator { expression, .. } => {
+                self.visit_expr(expression);
+            }
+            Expression::Function(anon) => self.visit_func_body(anon.body(), false),
+            Expression::FunctionCall(call) => self.visit_call(call),
+            Expression::TableConstructor(tc) => {
+                for field in tc.fields() {
+                    match field {
+                        Field::ExpressionKey { key, value, .. } => {
+                            self.visit_expr(key);
+                            self.visit_expr(value);
+                        }
+                        Field::NameKey { value, .. } | Field::NoKey(value) => {
+                            self.visit_expr(value);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Expression::Var(Var::Expression(ve)) => {
+                if let Prefix::Name(ptok) = ve.prefix() {
+                    if ptok.token().to_string() == "os" && !self.is_local("os") {
+                        if let Some(Suffix::Index(Index::Dot { name, .. })) = ve.suffixes().next() {
+                            let f = name.token().to_string();
+                            if matches!(f.as_str(), "time" | "date") {
+                                let (line, col) = Self::pos_of(ve);
+                                self.lints.push(LuaLint {
+                                    code: "lua.wasm-missing-global",
+                                    severity: Severity::Warning,
+                                    line,
+                                    column: col,
+                                    message: format!(
+                                        "os.{f}는 Uimori WASM Lua에 없습니다. tonumber(cbs(\"{{{{unixtime}}}}\"))을 사용하세요."
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                self.visit_prefix(ve.prefix());
+                for suf in ve.suffixes() {
+                    self.visit_suffix(suf);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct LuaCallbackDetector {
     found: bool,
 }
@@ -421,9 +1146,20 @@ fn analyze_lua_detailed_inner(code: &str) -> Result<LuaAnalysisReport, Vec<LuaSy
         dynamic_writes: Vec::new(),
     };
     collector.visit_ast(&ast);
+
+    let mut ed_finder = EditDisplayNamedFinder {
+        source: code,
+        named_handlers: HashSet::new(),
+    };
+    ed_finder.visit_ast(&ast);
+
+    let mut lint_analyzer = LuaLintAnalyzer::new(code, ed_finder.named_handlers);
+    lint_analyzer.visit_block_scoped(ast.nodes(), true);
+
     Ok(LuaAnalysisReport {
         hits: collector.hits,
         dynamic_writes: collector.dynamic_writes,
+        lints: lint_analyzer.lints,
     })
 }
 
@@ -606,5 +1342,91 @@ mod tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn ast_lints_cover_sandbox_shadowing_editdisplay_await_and_hook_chaining() {
+        let shadowed_clean = r#"
+local json = require("json")
+local function log(msg)
+  return msg
+end
+log("safe local shadow")
+local prev_out = _G.onOutput
+function onOutput(id)
+  if prev_out then prev_out(id) end
+  local ok = alertConfirm(
+    id,
+    "Proceed?"
+  ):await()
+  return ok
+end
+"#;
+        let clean_rep = analyze_lua_detailed(shadowed_clean).unwrap();
+        assert!(
+            clean_rep.lints.is_empty(),
+            "expected zero lints for clean chained/shadowed Lua, got: {:?}",
+            clean_rep.lints
+        );
+
+        let buggy = r#"
+local http = require("http")
+log("blocked")
+print("missing")
+local t = os.time()
+math.randomseed(1)
+function onStart(id)
+  local r = LLM(id, build_prompt(id)):await()
+  alertConfirm(id, "no await")
+  return r
+end
+local function named_display(id, text)
+  setChat(id, 0, "bad")
+  return text
+end
+listenEdit("editDisplay", named_display)
+listenEdit("editDisplay", async(function(id, text)
+  addChat(id, "assistant", "bad")
+  return text
+end))
+"#;
+        let rep = analyze_lua_detailed(buggy).unwrap();
+        let codes: Vec<&str> = rep.lints.iter().map(|l| l.code).collect();
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "lua.blocked-uimori-api").count(),
+            3,
+            "require(http), log(), math.randomseed(): {:?}",
+            rep.lints
+        );
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "lua.wasm-missing-global").count(),
+            2,
+            "print(), os.time(): {:?}",
+            rep.lints
+        );
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "lua.unchained-global-hook").count(),
+            1,
+            "unchained onStart: {:?}",
+            rep.lints
+        );
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "lua.double-await-llm").count(),
+            1,
+            "LLM(id, fn(x)):await(): {:?}",
+            rep.lints
+        );
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "lua.missing-await-promise").count(),
+            1,
+            "alertConfirm without :await(): {:?}",
+            rep.lints
+        );
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "lua.editdisplay-mutation").count(),
+            2,
+            "named + inline async editDisplay mutation: {:?}",
+            rep.lints
+        );
     }
 }

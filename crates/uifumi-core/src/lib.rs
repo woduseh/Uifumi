@@ -5,6 +5,7 @@ pub mod codec_risum;
 pub mod codec_risup;
 pub mod danbooru;
 pub mod diagnose;
+mod diagnose_rules;
 pub mod diff;
 pub mod doctor;
 pub mod frontmatter;

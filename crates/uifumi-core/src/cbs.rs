@@ -118,6 +118,7 @@ pub struct VarUsage {
 pub struct CbsTextAnalysis {
     pub issues: Vec<CbsIssue>,
     pub usages: Vec<VarUsage>,
+    pub nondeterministic_macros: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -821,6 +822,9 @@ fn analyze_nodes(
                     local_refs.clear();
                     collect_when_header_refs(text, header_segments, &mut local_refs);
                     push_var_usages(text, line_index, &local_refs, &mut out.usages);
+                    if kind == "when" {
+                        check_when_literal_null_compare(text, line_index, header_segments, out);
+                    }
                     if let (Some(et), Some(cs)) = (else_span, close_span) {
                         let (open_line, _) = line_index.line_col(text, open_span.start);
                         let (close_line, _) = line_index.line_col(text, cs.start);
@@ -888,10 +892,80 @@ fn analyze_nodes(
                 local_refs.clear();
                 collect_macro_var_refs(text, segments, &mut local_refs);
                 push_var_usages(text, line_index, &local_refs, &mut out.usages);
+                if let Some(first_seg) = segments.first() {
+                    if first_seg
+                        .nodes
+                        .iter()
+                        .all(|n| matches!(n, CbsNode::Text { .. }))
+                    {
+                        let name = first_seg.span.slice(text).trim().to_ascii_lowercase();
+                        if matches!(name.as_str(), "roll" | "random" | "randint" | "dice") {
+                            let (line, _) = line_index.line_col(text, span.start);
+                            out.nondeterministic_macros.push((line, name));
+                        }
+                    }
+                }
                 for seg in segments {
                     analyze_nodes(text, line_index, &seg.nodes, out);
                 }
             }
+        }
+    }
+}
+
+fn check_when_literal_null_compare(
+    text: &str,
+    line_index: &LineIndex,
+    header_segments: &[MacroSegment],
+    out: &mut CbsTextAnalysis,
+) {
+    let mut start = 0usize;
+    while start < header_segments.len() {
+        let seg = &header_segments[start];
+        if seg.nodes.iter().all(|n| matches!(n, CbsNode::Text { .. })) {
+            let low = seg.span.slice(text).trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "keep" | "legacy") {
+                start += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let slice = &header_segments[start..];
+    for idx in 0..slice.len().saturating_sub(2) {
+        let lhs = &slice[idx];
+        let op = &slice[idx + 1];
+        let rhs = &slice[idx + 2];
+        if !lhs.nodes.iter().all(|n| matches!(n, CbsNode::Text { .. }))
+            || !op.nodes.iter().all(|n| matches!(n, CbsNode::Text { .. }))
+            || !rhs.nodes.iter().all(|n| matches!(n, CbsNode::Text { .. }))
+        {
+            continue;
+        }
+        let op_str = op.span.slice(text).trim().to_ascii_lowercase();
+        let rhs_str = rhs.span.slice(text).trim().to_ascii_lowercase();
+        if !matches!(op_str.as_str(), "is" | "isnot") || rhs_str != "null" {
+            continue;
+        }
+        let lhs_str = lhs.span.slice(text).trim();
+        let looks_like_var = lhs_str.len() >= 2
+            && lhs_str.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && lhs_str
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && !matches!(lhs_str, "null" | "true" | "false" | "not" | "and" | "or");
+        if looks_like_var {
+            let (line, column) = line_index.line_col(text, lhs.span.start);
+            out.issues.push(CbsIssue {
+                code: "cbs.literal-var-is-null".into(),
+                severity: Severity::Error,
+                line,
+                column,
+                name: Some(lhs_str.to_string()),
+                message: format!(
+                    "'{op_str}'는 리터럴 문자열 '{lhs_str}'과 'null'을 비교합니다. 변수 비교에는 'vis'/'visnot' 또는 '{{{{getvar::{lhs_str}}}}}'을 사용하세요."
+                ),
+            });
         }
     }
 }
@@ -984,5 +1058,27 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == "cbs.multiline-inline-else" && i.line == 2));
+    }
+
+    #[test]
+    fn detects_literal_var_is_null_and_nondeterministic_macros() {
+        let bad = "{{#when::keep::pulse_status::isnot::null}}ok{{/when}}\n{{roll::20}} {{rollp::20}} {{random::a::b}} {{pick::a::b}}";
+        let res = analyze_cbs(bad);
+        assert!(res
+            .issues
+            .iter()
+            .any(|i| i.code == "cbs.literal-var-is-null" && i.severity == Severity::Error));
+        let macro_names: Vec<&str> = res
+            .nondeterministic_macros
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect();
+        assert_eq!(macro_names, vec!["roll", "random"]);
+
+        let ok = "{{#when::pulse_status::visnot::null}}ok{{/when}}{{#when::{{getvar::pulse_status}}::isnot::null}}ok{{/when}}";
+        assert!(!analyze_cbs(ok)
+            .issues
+            .iter()
+            .any(|i| i.code == "cbs.literal-var-is-null"));
     }
 }
