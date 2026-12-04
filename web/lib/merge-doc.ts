@@ -1,4 +1,16 @@
-import type { WorkspaceDocument } from './types';
+import { ROOT_FIELD_KEYS, type RootTextFieldKey } from './doc-diff';
+import type { RootTextField, WorkspaceDocument } from './types';
+
+const ROOT_FIELD_LABELS: Record<RootTextField, string> = {
+  description: '설명',
+  first_message: '첫 메시지',
+  global_note: '글로벌 노트',
+  creator_notes: '제작자 노트',
+  example_message: '예시 대화',
+  variables: '기본 변수',
+  toggles: '토글',
+  background_html: '배경 스타일',
+};
 
 export interface MergeResult {
   merged: WorkspaceDocument;
@@ -134,19 +146,18 @@ export function mergeExternalWorkspace(
   }
 
   const mergedIllustrationProfiles = mergeScalar('illustration_profiles', '삽화 프로필');
+  const mergedRootFields = {} as Record<RootTextFieldKey, string>;
+  for (const [field, key] of Object.entries(ROOT_FIELD_KEYS) as Array<
+    [RootTextField, RootTextFieldKey]
+  >) {
+    mergedRootFields[key] = mergeScalar(key, ROOT_FIELD_LABELS[field]);
+  }
 
   const merged: WorkspaceDocument = {
     workspace_dir: disk.workspace_dir,
     kind: disk.kind,
     manifest: mergeScalar('manifest', 'uifumi.yaml'),
-    description: mergeScalar('description', '설명'),
-    first_message: mergeScalar('first_message', '첫 메시지'),
-    global_note: mergeScalar('global_note', '글로벌 노트'),
-    creator_notes: mergeScalar('creator_notes', '제작자 노트'),
-    example_message: mergeScalar('example_message', '예시 대화'),
-    variables: mergeScalar('variables', '기본 변수'),
-    toggles: mergeScalar('toggles', '토글'),
-    background_html: mergeScalar('background_html', '배경 스타일'),
+    ...mergedRootFields,
     greetings: mergeKeyedArray(
       base.greetings,
       current.greetings,

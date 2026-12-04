@@ -16,6 +16,87 @@ Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 �
 - 6개 도메인 도구: 해체·초기화(`risu_unpack`), 제본·동기화(`risu_pack`), 진단·왕복검증·비교·변수 변경(`risu_diagnose`), 실행 시뮬레이션(`risu_simulate`), 에셋 관리(`risu_assets`), 태그 조회(`danbooru_tag`)를 목적에 맞게 사용합니다.
 - 경로: 서버 작업 디렉터리와 무관하게 절대 경로를 사용합니다.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpTool {
+    RisuUnpack,
+    RisuPack,
+    RisuDiagnose,
+    RisuSimulate,
+    RisuAssets,
+    DanbooruTag,
+}
+
+impl McpTool {
+    const ALL: [Self; 6] = [
+        Self::RisuUnpack,
+        Self::RisuPack,
+        Self::RisuDiagnose,
+        Self::RisuSimulate,
+        Self::RisuAssets,
+        Self::DanbooruTag,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::RisuUnpack => "risu_unpack",
+            Self::RisuPack => "risu_pack",
+            Self::RisuDiagnose => "risu_diagnose",
+            Self::RisuSimulate => "risu_simulate",
+            Self::RisuAssets => "risu_assets",
+            Self::DanbooruTag => "danbooru_tag",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    fn definition(self) -> Value {
+        match self {
+            Self::RisuUnpack => risu_unpack_tool(),
+            Self::RisuPack => risu_pack_tool(),
+            Self::RisuDiagnose => risu_diagnose_tool(),
+            Self::RisuSimulate => risu_simulate_tool(),
+            Self::RisuAssets => risu_assets_tool(),
+            Self::DanbooruTag => danbooru_tag_tool(),
+        }
+    }
+
+    fn call(self, args: &Value) -> Result<Value, String> {
+        let name = self.name();
+        let parse_err = |e: serde_json::Error| format!("도구 인자 파싱 오류({name}): {e}");
+        match self {
+            Self::RisuUnpack => {
+                let req: UnpackOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
+                execute_unpack_op(req, resolve_uimori_auth)
+            }
+            Self::RisuPack => {
+                let req: PackOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
+                execute_pack_op(req, resolve_uimori_auth)
+            }
+            Self::RisuDiagnose => {
+                let req: DiagnoseOpRequest =
+                    serde_json::from_value(args.clone()).map_err(parse_err)?;
+                execute_diagnose_op_with_auth(req, resolve_uimori_auth)
+            }
+            Self::RisuSimulate => {
+                let req: SimulateOpRequest =
+                    serde_json::from_value(args.clone()).map_err(parse_err)?;
+                execute_simulate_op(req)
+            }
+            Self::RisuAssets => {
+                let req: AssetsOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
+                execute_assets_op(req)
+            }
+            Self::DanbooruTag => {
+                let req: DanbooruOpRequest =
+                    serde_json::from_value(args.clone()).map_err(parse_err)?;
+                execute_danbooru_op(req)
+            }
+        }
+    }
+}
+
 fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     match requested {
         Some(ver) => SUPPORTED_PROTOCOL_VERSIONS
@@ -76,7 +157,7 @@ fn risu_simulate_tool() -> Value {
         }
     });
     json!({
-        "name": "risu_simulate",
+        "name": McpTool::RisuSimulate.name(),
         "description": "공방(.charx/.risum/.risup)의 Lua 트리거, 멀티턴 로어북(스캔 깊이·확률·재귀), 역할별 프롬프트 조립, 1·2차 CBS, 정규식 결과를 단건/배치(cases)로 확인하거나 선언형 멀티턴 시나리오 테스트(.uifumi/tests/*.yaml 또는 inline scenarios)를 실행합니다. action: run(기본) | test",
         "inputSchema": {
             "type": "object",
@@ -146,7 +227,7 @@ fn risu_diagnose_tool() -> Value {
         }
     });
     json!({
-        "name": "risu_diagnose",
+        "name": McpTool::RisuDiagnose.name(),
         "description": "공방·아카이브의 정적 오류 진단, 무손실 왕복 검증, 원샷 통합 감사(doctor+diagnose+simulate+test), 구조 비교, 전역 변수명 변경을 수행합니다. action: diagnose | roundtrip | audit(workspace_dir|targets|root_dir|uimori_id|all_uimori) | diff | rename_variable",
         "inputSchema": {
             "type": "object",
@@ -194,181 +275,190 @@ fn risu_diagnose_tool() -> Value {
     })
 }
 
-fn tool_definitions() -> Value {
-    Value::Array(vec![
-        json!({
-            "name": "risu_unpack",
-            "description": "아카이브(.charx/.risum/.risup/PNG/JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. action: unpack(source_path, target_dir) | init(target_dir, kind?, name?) | uimori_list | uimori_pull(target_dir, target_id, resource_kind?)",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["unpack", "init", "uimori_list", "uimori_pull"],
-                        "description": "수행할 작업 (기본 unpack)"
-                    },
-                    "source_path": { "type": "string", "description": "unpack 원본 아카이브 경로" },
-                    "target_dir": { "type": "string", "description": "해체·초기화·풀 결과를 저장할 공방 폴더 경로" },
-                    "verify": { "type": "boolean", "description": "unpack 후 왕복 무결성 검증 여부 (기본 true)" },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["charx", "risum", "risup"],
-                        "description": "init 시 생성할 아티팩트 종류 (기본 charx)"
-                    },
-                    "name": { "type": "string", "description": "init 시 작품 표시 이름 (기본 '새 작품')" },
-                    "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
-                    "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수·레지스트리 조회)" },
-                    "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
-                    "resource_kind": {
-                        "type": "string",
-                        "enum": ["content", "prompt-preset"],
-                        "description": "uimori_pull 리소스 종류 (기본 content)"
-                    },
-                    "target_id": { "type": "string", "description": "uimori_pull 대상 리소스 ID" }
-                }
+fn risu_unpack_tool() -> Value {
+    json!({
+        "name": McpTool::RisuUnpack.name(),
+        "description": "아카이브(.charx/.risum/.risup/PNG/JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. action: unpack(source_path, target_dir) | init(target_dir, kind?, name?) | uimori_list | uimori_pull(target_dir, target_id, resource_kind?)",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["unpack", "init", "uimori_list", "uimori_pull"],
+                    "description": "수행할 작업 (기본 unpack)"
+                },
+                "source_path": { "type": "string", "description": "unpack 원본 아카이브 경로" },
+                "target_dir": { "type": "string", "description": "해체·초기화·풀 결과를 저장할 공방 폴더 경로" },
+                "verify": { "type": "boolean", "description": "unpack 후 왕복 무결성 검증 여부 (기본 true)" },
+                "kind": {
+                    "type": "string",
+                    "enum": ["charx", "risum", "risup"],
+                    "description": "init 시 생성할 아티팩트 종류 (기본 charx)"
+                },
+                "name": { "type": "string", "description": "init 시 작품 표시 이름 (기본 '새 작품')" },
+                "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수·레지스트리 조회)" },
+                "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
+                "resource_kind": {
+                    "type": "string",
+                    "enum": ["content", "prompt-preset"],
+                    "description": "uimori_pull 리소스 종류 (기본 content)"
+                },
+                "target_id": { "type": "string", "description": "uimori_pull 대상 리소스 ID" }
             }
-        }),
-        json!({
-            "name": "risu_pack",
-            "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. action: pack(workspace_dir+output_path 또는 items) | uimori_push(workspace_dir 또는 workspace_dirs)",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["pack", "uimori_push"],
-                        "description": "수행할 작업 (기본 pack)"
-                    },
-                    "workspace_dir": { "type": "string", "description": "단건 공방 폴더 경로" },
-                    "output_path": { "type": "string", "description": "pack 출력 아카이브 경로" },
+        }
+    })
+}
+
+fn risu_pack_tool() -> Value {
+    json!({
+        "name": McpTool::RisuPack.name(),
+        "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. action: pack(workspace_dir+output_path 또는 items) | uimori_push(workspace_dir 또는 workspace_dirs)",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["pack", "uimori_push"],
+                    "description": "수행할 작업 (기본 pack)"
+                },
+                "workspace_dir": { "type": "string", "description": "단건 공방 폴더 경로" },
+                "output_path": { "type": "string", "description": "pack 출력 아카이브 경로" },
+                "items": {
+                    "type": "array",
+                    "description": "배치 pack 목록 ([{ workspace_dir, output_path }])",
                     "items": {
-                        "type": "array",
-                        "description": "배치 pack 목록 ([{ workspace_dir, output_path }])",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "workspace_dir": { "type": "string" },
-                                "output_path": { "type": "string" }
-                            },
-                            "required": ["workspace_dir", "output_path"]
-                        }
-                    },
-                    "workspace_dirs": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "배치 uimori_push 대상 공방 폴더 경로 목록"
-                    },
-                    "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
-                    "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수·레지스트리 조회)" },
-                    "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
-                    "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
-                    "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" }
-                }
-            }
-        }),
-        risu_diagnose_tool(),
-        risu_simulate_tool(),
-        json!({
-            "name": "risu_assets",
-            "description": "공방 에셋의 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제와 이미지 출력 규칙 분석·반영을 수행합니다. action: list | optimize_webp | analyze_wizard | apply_wizard(target?, custom_block?) | import(source_paths, subdir?, convert_webp?) | rename(rel_path+new_name 또는 renames) | delete(rel_path 또는 rel_paths)",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "optimize_webp", "analyze_wizard", "apply_wizard", "import", "rename", "delete"],
-                        "description": "수행할 에셋 작업"
-                    },
-                    "target": {
-                        "type": "string",
-                        "enum": ["global_note", "lorebook"],
-                        "description": "apply_wizard 삽입 대상 (기본 global_note)"
-                    },
-                    "custom_block": {
-                        "type": "string",
-                        "description": "apply_wizard 시 자동 분석 블록 대신 삽입할 커스텀 마크다운 블록(선택 — `<!-- uifumi:asset-output:start -->` 마커가 없으면 자동 감쌈)"
-                    },
-                    "source_paths": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "import할 원본 파일 경로 목록"
-                    },
-                    "subdir": {
-                        "type": "string",
-                        "enum": ["icon", "background", "other"],
-                        "description": "import 저장 하위 폴더 (기본 other)"
-                    },
-                    "convert_webp": {
-                        "type": "boolean",
-                        "description": "import 시 WebP 변환 여부 (기본 false)"
-                    },
-                    "lossless": {
-                        "type": "boolean",
-                        "description": "optimize_webp 또는 import(convert_webp=true) 시 무손실 WebP 사용 여부 (기본 false: 손실 q=85)"
-                    },
-                    "rel_path": {
-                        "type": "string",
-                        "description": "단건 rename/delete 대상 공방 상대 경로 (예: assets/other/smile.png)"
-                    },
-                    "new_name": {
-                        "type": "string",
-                        "description": "단건 rename 새 파일명 또는 스템"
-                    },
-                    "renames": {
-                        "type": "array",
-                        "description": "배치 rename 목록 ([{ rel_path, new_name }]) — 본문 참조도 함께 갱신",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "rel_path": { "type": "string" },
-                                "new_name": { "type": "string" }
-                            },
-                            "required": ["rel_path", "new_name"]
-                        }
-                    },
-                    "rel_paths": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "배치 delete 대상 공방 상대 경로 목록"
+                        "type": "object",
+                        "properties": {
+                            "workspace_dir": { "type": "string" },
+                            "output_path": { "type": "string" }
+                        },
+                        "required": ["workspace_dir", "output_path"]
                     }
                 },
-                "required": ["workspace_dir", "action"]
-            }
-        }),
-        json!({
-            "name": "danbooru_tag",
-            "description": "오프라인 Danbooru 태그 사전에서 태그를 검색하거나 유효성 및 유사 태그를 검증합니다. action: search(query 또는 queries, category?, limit?) | validate(tags)",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["search", "validate"],
-                        "description": "수행할 작업 (search: 태그 검색, validate: 태그 유효성 검증)"
-                    },
-                    "query": { "type": "string", "description": "단건 search 검색어" },
-                    "queries": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "배치 search 검색어 목록"
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "validate 검증할 태그 목록"
-                    },
-                    "category": {
-                        "type": "string",
-                        "enum": ["general", "artist", "copyright", "character", "meta", "rating"],
-                        "description": "search 카테고리 필터"
-                    },
-                    "limit": { "type": "integer", "description": "search 최대 반환 개수 (기본 20)" }
+                "workspace_dirs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "배치 uimori_push 대상 공방 폴더 경로 목록"
                 },
-                "required": ["action"]
+                "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수·레지스트리 조회)" },
+                "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
+                "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
+                "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" }
             }
-        }),
-    ])
+        }
+    })
+}
+
+fn risu_assets_tool() -> Value {
+    json!({
+        "name": McpTool::RisuAssets.name(),
+        "description": "공방 에셋의 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제와 이미지 출력 규칙 분석·반영을 수행합니다. action: list | optimize_webp | analyze_wizard | apply_wizard(target?, custom_block?) | import(source_paths, subdir?, convert_webp?) | rename(rel_path+new_name 또는 renames) | delete(rel_path 또는 rel_paths)",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "optimize_webp", "analyze_wizard", "apply_wizard", "import", "rename", "delete"],
+                    "description": "수행할 에셋 작업"
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["global_note", "lorebook"],
+                    "description": "apply_wizard 삽입 대상 (기본 global_note)"
+                },
+                "custom_block": {
+                    "type": "string",
+                    "description": "apply_wizard 시 자동 분석 블록 대신 삽입할 커스텀 마크다운 블록(선택 — `<!-- uifumi:asset-output:start -->` 마커가 없으면 자동 감쌈)"
+                },
+                "source_paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "import할 원본 파일 경로 목록"
+                },
+                "subdir": {
+                    "type": "string",
+                    "enum": ["icon", "background", "other"],
+                    "description": "import 저장 하위 폴더 (기본 other)"
+                },
+                "convert_webp": {
+                    "type": "boolean",
+                    "description": "import 시 WebP 변환 여부 (기본 false)"
+                },
+                "lossless": {
+                    "type": "boolean",
+                    "description": "optimize_webp 또는 import(convert_webp=true) 시 무손실 WebP 사용 여부 (기본 false: 손실 q=85)"
+                },
+                "rel_path": {
+                    "type": "string",
+                    "description": "단건 rename/delete 대상 공방 상대 경로 (예: assets/other/smile.png)"
+                },
+                "new_name": {
+                    "type": "string",
+                    "description": "단건 rename 새 파일명 또는 스템"
+                },
+                "renames": {
+                    "type": "array",
+                    "description": "배치 rename 목록 ([{ rel_path, new_name }]) — 본문 참조도 함께 갱신",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "rel_path": { "type": "string" },
+                            "new_name": { "type": "string" }
+                        },
+                        "required": ["rel_path", "new_name"]
+                    }
+                },
+                "rel_paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "배치 delete 대상 공방 상대 경로 목록"
+                }
+            },
+            "required": ["workspace_dir", "action"]
+        }
+    })
+}
+
+fn danbooru_tag_tool() -> Value {
+    json!({
+        "name": McpTool::DanbooruTag.name(),
+        "description": "오프라인 Danbooru 태그 사전에서 태그를 검색하거나 유효성 및 유사 태그를 검증합니다. action: search(query 또는 queries, category?, limit?) | validate(tags)",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["search", "validate"],
+                    "description": "수행할 작업 (search: 태그 검색, validate: 태그 유효성 검증)"
+                },
+                "query": { "type": "string", "description": "단건 search 검색어" },
+                "queries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "배치 search 검색어 목록"
+                },
+                "tags": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "validate 검증할 태그 목록"
+                },
+                "category": {
+                    "type": "string",
+                    "enum": ["general", "artist", "copyright", "character", "meta", "rating"],
+                    "description": "search 카테고리 필터"
+                },
+                "limit": { "type": "integer", "description": "search 최대 반환 개수 (기본 20)" }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+fn tool_definitions() -> Value {
+    Value::Array(McpTool::ALL.into_iter().map(McpTool::definition).collect())
 }
 
 fn resolve_uimori_auth(
@@ -383,34 +473,8 @@ fn resolve_uimori_auth(
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
-    let parse_err = |e: serde_json::Error| format!("도구 인자 파싱 오류({name}): {e}");
-    match name {
-        "risu_unpack" => {
-            let req: UnpackOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-            execute_unpack_op(req, resolve_uimori_auth)
-        }
-        "risu_pack" => {
-            let req: PackOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-            execute_pack_op(req, resolve_uimori_auth)
-        }
-        "risu_diagnose" => {
-            let req: DiagnoseOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-            execute_diagnose_op_with_auth(req, resolve_uimori_auth)
-        }
-        "risu_simulate" => {
-            let req: SimulateOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-            execute_simulate_op(req)
-        }
-        "risu_assets" => {
-            let req: AssetsOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-            execute_assets_op(req)
-        }
-        "danbooru_tag" => {
-            let req: DanbooruOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-            execute_danbooru_op(req)
-        }
-        _ => Err(format!("등록되지 않은 도구입니다: {name}")),
-    }
+    let tool = McpTool::from_name(name).ok_or_else(|| format!("등록되지 않은 도구입니다: {name}"))?;
+    tool.call(args)
 }
 
 fn handle_jsonrpc_line(
@@ -588,7 +652,34 @@ mod tests {
     fn tool_schemas_stay_six_tools_and_support_batch_workflows() {
         let tools = tool_definitions();
         let list = tools.as_array().unwrap();
-        assert_eq!(list.len(), 6);
+        let actual_names: Vec<&str> = list
+            .iter()
+            .map(|t| t["name"].as_str().expect("MCP tool must have string name"))
+            .collect();
+        let expected_names: Vec<&str> = McpTool::ALL.into_iter().map(McpTool::name).collect();
+        assert_eq!(
+            actual_names, expected_names,
+            "Uifumi MCP must expose exactly the 6 domain tools (leave file read/write/search to the agent's built-in tools)"
+        );
+        for tool in McpTool::ALL {
+            assert_eq!(McpTool::from_name(tool.name()), Some(tool));
+        }
+        assert_eq!(McpTool::from_name("read_file"), None);
+        for tool in list {
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "MCP tool {} must have a non-empty description",
+                tool["name"]
+            );
+            assert_eq!(
+                tool["inputSchema"]["type"],
+                json!("object"),
+                "MCP tool {} must declare an object inputSchema",
+                tool["name"]
+            );
+        }
 
         let err = call_tool(
             "risu_assets",
@@ -597,9 +688,8 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("source_paths"));
 
-        let root = std::env::temp_dir().join(format!("uifumi_mcp_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let root = stage.path();
         let ws_a = root.join("bot-a");
         let ws_b = root.join("preset-b");
 
@@ -697,8 +787,6 @@ mod tests {
         .unwrap();
         assert_eq!(sim_test["ok"], true);
         assert_eq!(sim_test["passed_scenarios"], 1);
-
-        let _ = fs::remove_dir_all(&root);
 
         let batch_tags = call_tool(
             "danbooru_tag",

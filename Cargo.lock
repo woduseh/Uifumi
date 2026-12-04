@@ -4983,6 +4983,7 @@ dependencies = [
  "clap",
  "notify",
  "serde_json",
+ "tempfile",
  "tiny_http",
  "uifumi-core",
 ]
