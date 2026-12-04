@@ -106,6 +106,61 @@ pub fn pack_from_dir(workspace_dir: &Path, output_file: &Path) -> Result<PackRep
     })
 }
 
+fn apply_promoted_uimori_extensions(
+    container: &mut serde_json::Map<String, Value>,
+    prefix: &str,
+    doc: &WorkspaceDocument,
+    raw: &RawSidecar,
+) {
+    let profiles_key = format!("{prefix}.uimori.illustrationProfiles");
+    let guide_key = format!("{prefix}.uimori.translationGuide");
+
+    if let Some(ref profiles) = doc.illustration_profiles {
+        let exts = ensure_object_mut(container, "extensions");
+        let uimori = ensure_object_mut(exts, "uimori");
+        uimori.insert(
+            "illustrationProfiles".into(),
+            Value::Array(profiles.clone()),
+        );
+    } else if raw.present_keys.contains(&profiles_key) {
+        if let Some(exts) = container.get_mut("extensions").and_then(|v| v.as_object_mut()) {
+            if let Some(uimori) = exts.get_mut("uimori").and_then(|v| v.as_object_mut()) {
+                uimori.remove("illustrationProfiles");
+            }
+        }
+    }
+
+    if let Some(ref guide) = doc.translation_guide {
+        let exts = ensure_object_mut(container, "extensions");
+        let uimori = ensure_object_mut(exts, "uimori");
+        uimori.insert("translationGuide".into(), guide.clone());
+    } else if raw.present_keys.contains(&guide_key) {
+        if let Some(exts) = container.get_mut("extensions").and_then(|v| v.as_object_mut()) {
+            if let Some(uimori) = exts.get_mut("uimori").and_then(|v| v.as_object_mut()) {
+                uimori.remove("translationGuide");
+            }
+        }
+    }
+
+    let remove_extensions = if let Some(exts) =
+        container.get_mut("extensions").and_then(|v| v.as_object_mut())
+    {
+        let remove_uimori = exts
+            .get("uimori")
+            .and_then(|v| v.as_object())
+            .is_some_and(|u| u.is_empty());
+        if remove_uimori {
+            exts.remove("uimori");
+        }
+        exts.is_empty()
+    } else {
+        false
+    };
+    if remove_extensions {
+        container.remove("extensions");
+    }
+}
+
 pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Value, Value) {
     let mut card = raw
         .card
@@ -240,28 +295,7 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
             risuai.remove("virtualscript");
         }
 
-        if let Some(ref profiles) = doc.illustration_profiles {
-            let exts = ensure_object_mut(data, "extensions");
-            let uimori = ensure_object_mut(exts, "uimori");
-            uimori.insert(
-                "illustrationProfiles".into(),
-                Value::Array(profiles.clone()),
-            );
-        } else if raw.present_keys.contains("card.uimori.illustrationProfiles") {
-            if let Some(exts) = data.get_mut("extensions").and_then(|v| v.as_object_mut()) {
-                let remove_uimori = if let Some(uimori) =
-                    exts.get_mut("uimori").and_then(|v| v.as_object_mut())
-                {
-                    uimori.remove("illustrationProfiles");
-                    uimori.is_empty()
-                } else {
-                    false
-                };
-                if remove_uimori {
-                    exts.remove("uimori");
-                }
-            }
-        }
+        apply_promoted_uimori_extensions(data, "card", doc, raw);
     }
 
     let mut module_json = raw
@@ -498,6 +532,7 @@ pub fn build_risum_doc_value(doc: &WorkspaceDocument, raw: &RawSidecar) -> Value
         } else {
             m.remove("backgroundEmbedding");
         }
+        apply_promoted_uimori_extensions(m, "risum", doc, raw);
     }
 
     module_json

@@ -522,6 +522,7 @@ export interface UimoriPushRequest {
   access_token?: string | null;
   create_chat: boolean;
   force_rehash?: boolean;
+  content_kind?: string | null;
 }
 
 export interface UimoriPushResult {
@@ -592,11 +593,13 @@ export interface WorkspaceDocument {
   prompts: Array<PromptBlockItem>;
   assets: Array<AssetEntry>;
   illustration_profiles?: unknown[];
+  translation_guide?: Record<string, unknown>;
 }
 
 export interface WorkspaceManifest {
   format_version?: number;
   kind?: ArtifactKind | null;
+  uimori_kind?: string;
   name: string;
   version?: string;
   creator?: string;
@@ -628,7 +631,8 @@ export type WorkspacePatch =
   | { op: 'set_trigger_scripts'; trigger_scripts: unknown[] }
   | { op: 'set_prompts'; prompts: Array<PromptBlockItem> }
   | { op: 'upsert_prompt_block'; index: number; item: PromptBlockItem }
-  | { op: 'set_illustration_profiles'; illustration_profiles?: unknown[] };
+  | { op: 'set_illustration_profiles'; illustration_profiles?: unknown[] }
+  | { op: 'set_translation_guide'; translation_guide?: Record<string, unknown> };
 
 export interface WorkspaceSummary {
   workspace_dir: string;

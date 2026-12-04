@@ -783,4 +783,183 @@ mod tests {
             Some(external_profiles.as_array().unwrap().clone())
         );
     }
+
+    #[test]
+    fn charx_and_risum_uimori_translation_guide_and_profiles_roundtrip_and_cleanup() {
+        let stage = tempfile::tempdir().unwrap();
+        let guide = json!({
+            "instructions": "존댓말과 고유 호칭을 유지한다.",
+            "terms": [
+                { "source": "Vela", "target": "벨라", "note": "소속사명" }
+            ]
+        });
+        let profiles = json!([
+            {
+                "id": "mod_char",
+                "name": "Aria",
+                "gender": "girl",
+                "appearance": "silver hair, violet eyes",
+                "referenceCrop": { "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5 }
+            }
+        ]);
+
+        // 1. Charx (bot / persona) with both translationGuide and illustrationProfiles
+        let charx_dir = stage.path().join("charx_ext");
+        let charx_bytes = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "GuideChar",
+                    "description": "Persona or bot body",
+                    "first_mes": "",
+                    "character_book": { "entries": [] },
+                    "extensions": {
+                        "risuai": {},
+                        "uimori": {
+                            "illustrationProfiles": profiles,
+                            "translationGuide": guide
+                        }
+                    }
+                }
+            }),
+            module_json: None,
+            risum_assets: vec![],
+            assets: vec![],
+            x_meta: std::collections::BTreeMap::new(),
+            extra_entries: vec![],
+        })
+        .unwrap();
+
+        unpack_bytes_to_dir("charx", "guide_char", &charx_bytes, &charx_dir).unwrap();
+        assert!(charx_dir.join("translation-guide.json").is_file());
+        assert!(charx_dir.join("illustration-profiles.json").is_file());
+
+        let charx_raw = read_raw_sidecar(&charx_dir);
+        assert!(charx_raw.present_keys.contains("card.uimori.translationGuide"));
+        assert!(charx_raw.present_keys.contains("card.uimori.illustrationProfiles"));
+        assert!(
+            charx_raw
+                .card
+                .as_ref()
+                .and_then(|c| c.pointer("/data/extensions/uimori"))
+                .is_none(),
+            "empty uimori object must be pruned from residual"
+        );
+
+        let (_, _, charx_repacked) = pack_to_bytes(&charx_dir).unwrap();
+        let charx_reparsed = crate::codec_charx::parse_charx_bytes(&charx_repacked).unwrap();
+        assert_eq!(
+            charx_reparsed.card.pointer("/data/extensions/uimori/translationGuide"),
+            Some(&guide)
+        );
+        assert_eq!(
+            charx_reparsed.card.pointer("/data/extensions/uimori/illustrationProfiles"),
+            Some(&profiles)
+        );
+        let charx_doc_rep =
+            crate::doctor::verify_archive_bytes_roundtrip("charx", "guide.charx", &charx_bytes)
+                .unwrap();
+        assert!(charx_doc_rep.ok, "charx doctor drifts: {:?}", charx_doc_rep.drifts);
+
+        fs::remove_file(charx_dir.join("translation-guide.json")).unwrap();
+        let (_, _, charx_after_del) = pack_to_bytes(&charx_dir).unwrap();
+        let charx_reparsed_del = crate::codec_charx::parse_charx_bytes(&charx_after_del).unwrap();
+        assert!(
+            charx_reparsed_del
+                .card
+                .pointer("/data/extensions/uimori/translationGuide")
+                .is_none()
+        );
+        assert_eq!(
+            charx_reparsed_del.card.pointer("/data/extensions/uimori/illustrationProfiles"),
+            Some(&profiles)
+        );
+
+        // 2. Risum (module) with both translationGuide and illustrationProfiles
+        let risum_dir = stage.path().join("risum_ext");
+        let risum_bytes = crate::codec_risum::build_risum(
+            &json!({
+                "type": "risuModule",
+                "module": {
+                    "name": "GuideModule",
+                    "description": "Module with uimori extensions",
+                    "id": "mod_guide_1",
+                    "lorebook": [],
+                    "regex": [],
+                    "trigger": [],
+                    "assets": [],
+                    "extensions": {
+                        "uimori": {
+                            "illustrationProfiles": profiles,
+                            "translationGuide": guide
+                        }
+                    }
+                }
+            }),
+            &[],
+        )
+        .unwrap();
+
+        unpack_bytes_to_dir("risum", "guide_mod", &risum_bytes, &risum_dir).unwrap();
+        assert!(risum_dir.join("translation-guide.json").is_file());
+        assert!(risum_dir.join("illustration-profiles.json").is_file());
+
+        let risum_raw = read_raw_sidecar(&risum_dir);
+        assert!(risum_raw.present_keys.contains("risum.uimori.translationGuide"));
+        assert!(risum_raw.present_keys.contains("risum.uimori.illustrationProfiles"));
+        assert!(
+            risum_raw
+                .module_json
+                .as_ref()
+                .and_then(|m| m.pointer("/module/extensions"))
+                .is_none(),
+            "empty module.extensions must be pruned from residual"
+        );
+
+        let (_, _, risum_repacked) = pack_to_bytes(&risum_dir).unwrap();
+        let risum_reparsed = crate::codec_risum::parse_risum(&risum_repacked)
+            .unwrap()
+            .module_json;
+        assert_eq!(
+            risum_reparsed.pointer("/module/extensions/uimori/translationGuide"),
+            Some(&guide)
+        );
+        assert_eq!(
+            risum_reparsed.pointer("/module/extensions/uimori/illustrationProfiles"),
+            Some(&profiles)
+        );
+        let risum_doc_rep =
+            crate::doctor::verify_archive_bytes_roundtrip("risum", "guide.risum", &risum_bytes)
+                .unwrap();
+        assert!(risum_doc_rep.ok, "risum doctor drifts: {:?}", risum_doc_rep.drifts);
+
+        fs::remove_file(risum_dir.join("translation-guide.json")).unwrap();
+        fs::remove_file(risum_dir.join("illustration-profiles.json")).unwrap();
+        let (_, _, risum_after_del) = pack_to_bytes(&risum_dir).unwrap();
+        let risum_reparsed_del = crate::codec_risum::parse_risum(&risum_after_del)
+            .unwrap()
+            .module_json;
+        assert!(risum_reparsed_del.pointer("/module/extensions").is_none());
+
+        // 3. Dropping translation-guide.json into fresh Risum embeds on pack & rejects non-object
+        let fresh_mod = stage.path().join("fresh_mod");
+        init_workspace(&fresh_mod, ArtifactKind::Risum, "FreshMod").unwrap();
+        fs::write(
+            fresh_mod.join("translation-guide.json"),
+            serde_json::to_string_pretty(&guide).unwrap() + "\n",
+        )
+        .unwrap();
+        let (_, _, packed_fresh) = pack_to_bytes(&fresh_mod).unwrap();
+        let parsed_fresh = crate::codec_risum::parse_risum(&packed_fresh)
+            .unwrap()
+            .module_json;
+        assert_eq!(
+            parsed_fresh.pointer("/module/extensions/uimori/translationGuide"),
+            Some(&guide)
+        );
+        fs::write(fresh_mod.join("translation-guide.json"), "[]\n").unwrap();
+        let err = load_workspace(&fresh_mod).unwrap_err().to_string();
+        assert!(err.contains("translation-guide.json"), "got: {err}");
+    }
 }

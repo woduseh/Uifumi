@@ -126,6 +126,7 @@ pub fn init_workspace(
         prompts,
         assets: Vec::new(),
         illustration_profiles: None,
+        translation_guide: None,
     };
 
     let raw = RawSidecar {
@@ -419,6 +420,12 @@ fn unpack_charx_metadata(
             .and_then(|v| v.get("illustrationProfiles"))
             .and_then(|v| v.as_array())
             .cloned(),
+        translation_guide: data
+            .get("extensions")
+            .and_then(|v| v.get("uimori"))
+            .and_then(|v| v.get("translationGuide"))
+            .filter(|v| v.is_object())
+            .cloned(),
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;
@@ -654,7 +661,18 @@ fn unpack_risum_metadata(
         trigger_scripts: skeleton_triggers,
         prompts: Vec::new(),
         assets: Vec::new(),
-        illustration_profiles: None,
+        illustration_profiles: mod_obj
+            .get("extensions")
+            .and_then(|v| v.get("uimori"))
+            .and_then(|v| v.get("illustrationProfiles"))
+            .and_then(|v| v.as_array())
+            .cloned(),
+        translation_guide: mod_obj
+            .get("extensions")
+            .and_then(|v| v.get("uimori"))
+            .and_then(|v| v.get("translationGuide"))
+            .filter(|v| v.is_object())
+            .cloned(),
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;
@@ -831,6 +849,7 @@ pub(crate) fn unpack_risup_archive(
         prompts: parse_prompt_blocks(&prompts_raw),
         assets: Vec::new(),
         illustration_profiles: None,
+        translation_guide: None,
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;

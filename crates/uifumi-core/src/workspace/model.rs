@@ -77,6 +77,9 @@ pub struct WorkspaceManifest {
     pub format_version: Option<u32>,
     #[cfg_attr(test, ts(optional = nullable))]
     pub kind: Option<ArtifactKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub uimori_kind: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -129,6 +132,8 @@ pub(crate) struct ManifestFile {
     pub format_version: Option<u32>,
     #[serde(default)]
     pub kind: Option<ArtifactKind>,
+    #[serde(default)]
+    pub uimori_kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -166,6 +171,7 @@ impl From<ManifestFile> for WorkspaceManifest {
         Self {
             format_version: m.format_version,
             kind: m.kind,
+            uimori_kind: m.uimori_kind,
             name: m.name,
             version: m.version,
             creator: m.creator,
@@ -860,6 +866,9 @@ pub struct WorkspaceDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "unknown[]"))]
     pub illustration_profiles: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "Record<string, unknown>"))]
+    pub translation_guide: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1003,6 +1012,11 @@ pub enum WorkspacePatch {
         #[cfg_attr(test, ts(optional = nullable, type = "unknown[]"))]
         illustration_profiles: Option<Vec<Value>>,
     },
+    SetTranslationGuide {
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable, type = "Record<string, unknown>"))]
+        translation_guide: Option<Value>,
+    },
 }
 
 impl WorkspacePatch {
@@ -1065,6 +1079,9 @@ impl WorkspacePatch {
             WorkspacePatch::SetIllustrationProfiles {
                 illustration_profiles,
             } => doc.illustration_profiles = illustration_profiles,
+            WorkspacePatch::SetTranslationGuide { translation_guide } => {
+                doc.translation_guide = translation_guide
+            }
         }
     }
 }

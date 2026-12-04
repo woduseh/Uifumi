@@ -174,6 +174,11 @@ pub fn materialize_workspace_with_doc(
         json_text.push('\n');
         files.insert("illustration-profiles.json".into(), json_text.into_bytes());
     }
+    if let Some(ref guide) = normalized.translation_guide {
+        let mut json_text = serde_json::to_string_pretty(guide)?;
+        json_text.push('\n');
+        files.insert("translation-guide.json".into(), json_text.into_bytes());
+    }
 
     Ok((files, normalized))
 }
@@ -216,6 +221,7 @@ fn collect_managed_disk_files(workspace_dir: &Path) -> BTreeMap<String, Vec<u8>>
         "styles/background.html",
         "scripts/triggers.json",
         "illustration-profiles.json",
+        "translation-guide.json",
     ];
     for rel in root_files {
         let p = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -422,6 +428,15 @@ pub(crate) fn try_render_fast_patch_files(
                     delta.insert("illustration-profiles.json".into(), Some(json_text.into_bytes()));
                 } else {
                     delta.insert("illustration-profiles.json".into(), None);
+                }
+            }
+            WorkspacePatch::SetTranslationGuide { .. } => {
+                if let Some(ref guide) = doc_after.translation_guide {
+                    let mut json_text = serde_json::to_string_pretty(guide)?;
+                    json_text.push('\n');
+                    delta.insert("translation-guide.json".into(), Some(json_text.into_bytes()));
+                } else {
+                    delta.insert("translation-guide.json".into(), None);
                 }
             }
             WorkspacePatch::UpsertGreeting { index, .. } => {

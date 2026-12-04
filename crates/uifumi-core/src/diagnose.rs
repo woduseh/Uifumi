@@ -4,6 +4,7 @@ use crate::{
     diagnose_rules::{
         check_background_html_rules, check_lore_hygiene, check_lore_order_dangling_folders,
         check_raw_sidecar_rules, check_regex_runtime_rules, check_toggles_and_variables,
+        check_translation_guide_value,
     },
     lua_analysis::{analyze_lua_detailed, LuaVarWritePattern},
     simulate::{
@@ -357,6 +358,7 @@ fn check_illustration_profiles(
         "gender",
         "appearance",
         "referenceImageId",
+        "referenceCrop",
         "outfits",
         "activeOutfitId",
     ];
@@ -1652,6 +1654,30 @@ fn diagnose_document_inner(
     if let Some(ref profiles) = doc.illustration_profiles {
         check_illustration_profiles(profiles, &asset_keys, &mut acc.findings);
     }
+    if let Some(ref guide) = doc.translation_guide {
+        check_translation_guide_value(guide, "translation-guide.json", true, &mut acc.findings);
+    }
+    if let Some(ref ukind) = doc.manifest.uimori_kind {
+        let valid = match doc.kind {
+            ArtifactKind::Charx => matches!(ukind.as_str(), "bot" | "persona"),
+            ArtifactKind::Risum => ukind == "module",
+            ArtifactKind::Risup => false,
+        };
+        if !valid {
+            acc.findings.push(DiagnosticFinding {
+                section: "manifest".into(),
+                code: "manifest.invalid-uimori-kind".into(),
+                severity: Severity::Error,
+                file: "uifumi.yaml".into(),
+                line: 1,
+                column: 1,
+                message: format!(
+                    "uifumi.yaml의 uimori_kind '{ukind}'는 현재 아티팩트 종류({:?})와 호환되지 않습니다.",
+                    doc.kind
+                ),
+            });
+        }
+    }
 
     for trig in &doc.trigger_scripts {
         let Some(obj) = trig.as_object() else {
@@ -2214,5 +2240,48 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "lore.folder-order-mismatch" && f.file == "lorebook/_order.yaml"));
+    }
+
+    #[test]
+    fn diagnoses_promoted_translation_guide_and_module_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mod_dir = tmp.path().join("mod_diag");
+        crate::workspace::init_workspace(&mod_dir, ArtifactKind::Risum, "DiagMod").unwrap();
+
+        fs::write(
+            mod_dir.join("translation-guide.json"),
+            r#"{"instructions": "단정한 해요체", "terms": [{"source": "Vela", "target": "벨라"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("illustration-profiles.json"),
+            r#"[{"id": "p1", "name": "Hero", "appearance": "tall", "referenceCrop": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}}]"#,
+        )
+        .unwrap();
+        let ok_rep = diagnose_workspace(&mod_dir).unwrap();
+        assert!(ok_rep.ok, "expected valid module extensions to pass, got: {:?}", ok_rep.findings);
+
+        fs::write(
+            mod_dir.join("translation-guide.json"),
+            r#"{"extra": true, "instructions": 123, "terms": [{"source": "x", "target": ""}]}"#,
+        )
+        .unwrap();
+        let bad_rep = diagnose_workspace(&mod_dir).unwrap();
+        assert!(!bad_rep.ok);
+        assert!(bad_rep.findings.iter().any(|f| {
+            f.code == "translation-guide.invalid-schema" && f.file == "translation-guide.json"
+        }));
+
+        // Incompatible uimori_kind on risum
+        fs::write(
+            mod_dir.join("uifumi.yaml"),
+            "format_version: 2\nkind: risum\nuimori_kind: persona\nname: DiagMod\n",
+        )
+        .unwrap();
+        let kind_rep = diagnose_workspace(&mod_dir).unwrap();
+        assert!(kind_rep
+            .findings
+            .iter()
+            .any(|f| f.code == "manifest.invalid-uimori-kind" && f.file == "uifumi.yaml"));
     }
 }

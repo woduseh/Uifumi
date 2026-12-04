@@ -728,6 +728,204 @@ pub(crate) fn check_lore_order_dangling_folders(
     }
 }
 
+pub(crate) fn check_translation_guide_value(
+    tg: &serde_json::Value,
+    file_label: &str,
+    require_fields: bool,
+    findings: &mut Vec<DiagnosticFinding>,
+) {
+    let Some(tg_obj) = tg.as_object() else {
+        findings.push(DiagnosticFinding {
+            section: "translation_guide".into(),
+            code: "translation-guide.invalid-schema".into(),
+            severity: Severity::Error,
+            file: file_label.into(),
+            line: 1,
+            column: 1,
+            message: "translationGuide는 JSON 객체(Object)여야 합니다.".into(),
+        });
+        return;
+    };
+    for key in tg_obj.keys() {
+        if !matches!(key.as_str(), "instructions" | "terms") {
+            findings.push(DiagnosticFinding {
+                section: "translation_guide".into(),
+                code: "translation-guide.invalid-schema".into(),
+                severity: Severity::Error,
+                file: file_label.into(),
+                line: 1,
+                column: 1,
+                message: format!("translationGuide에 허용되지 않는 키 '{key}'가 있습니다."),
+            });
+        }
+    }
+    match tg_obj.get("instructions") {
+        Some(val) => match val.as_str() {
+            Some(instr) => {
+                if instr.chars().count() > 20_000 {
+                    findings.push(DiagnosticFinding {
+                        section: "translation_guide".into(),
+                        code: "translation-guide.invalid-schema".into(),
+                        severity: Severity::Error,
+                        file: file_label.into(),
+                        line: 1,
+                        column: 1,
+                        message: "translationGuide.instructions는 20,000자를 초과할 수 없습니다."
+                            .into(),
+                    });
+                }
+            }
+            None => {
+                findings.push(DiagnosticFinding {
+                    section: "translation_guide".into(),
+                    code: "translation-guide.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: file_label.into(),
+                    line: 1,
+                    column: 1,
+                    message: "translationGuide.instructions는 문자열이어야 합니다.".into(),
+                });
+            }
+        },
+        None if require_fields => {
+            findings.push(DiagnosticFinding {
+                section: "translation_guide".into(),
+                code: "translation-guide.invalid-schema".into(),
+                severity: Severity::Error,
+                file: file_label.into(),
+                line: 1,
+                column: 1,
+                message: "translationGuide에 instructions 문자열 필드가 필요합니다.".into(),
+            });
+        }
+        None => {}
+    }
+    match tg_obj.get("terms") {
+        Some(val) => match val.as_array() {
+            Some(terms) => {
+                if terms.len() > 500 {
+                    findings.push(DiagnosticFinding {
+                        section: "translation_guide".into(),
+                        code: "translation-guide.invalid-schema".into(),
+                        severity: Severity::Error,
+                        file: file_label.into(),
+                        line: 1,
+                        column: 1,
+                        message: format!(
+                            "translationGuide.terms는 최대 500개까지 허용됩니다(현재 {}개).",
+                            terms.len()
+                        ),
+                    });
+                }
+                for (tidx, term) in terms.iter().enumerate() {
+                    let Some(tobj) = term.as_object() else {
+                        findings.push(DiagnosticFinding {
+                            section: "translation_guide".into(),
+                            code: "translation-guide.invalid-schema".into(),
+                            severity: Severity::Error,
+                            file: file_label.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!("translationGuide.terms[{tidx}]는 객체여야 합니다."),
+                        });
+                        continue;
+                    };
+                    for k in tobj.keys() {
+                        if !matches!(k.as_str(), "source" | "target" | "note") {
+                            findings.push(DiagnosticFinding {
+                                section: "translation_guide".into(),
+                                code: "translation-guide.invalid-schema".into(),
+                                severity: Severity::Error,
+                                file: file_label.into(),
+                                line: 1,
+                                column: 1,
+                                message: format!(
+                                    "translationGuide.terms[{tidx}]에 허용되지 않는 키 '{k}'가 있습니다."
+                                ),
+                            });
+                        }
+                    }
+                    let src_ok = tobj
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 300);
+                    let tgt_ok = tobj
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 300);
+                    if !src_ok || !tgt_ok {
+                        findings.push(DiagnosticFinding {
+                            section: "translation_guide".into(),
+                            code: "translation-guide.invalid-schema".into(),
+                            severity: Severity::Error,
+                            file: file_label.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "translationGuide.terms[{tidx}]의 source·target은 비공백 300자 이하여야 합니다."
+                            ),
+                        });
+                    }
+                    if let Some(note_val) = tobj.get("note") {
+                        match note_val.as_str() {
+                            Some(note) if note.chars().count() > 2000 => {
+                                findings.push(DiagnosticFinding {
+                                    section: "translation_guide".into(),
+                                    code: "translation-guide.invalid-schema".into(),
+                                    severity: Severity::Error,
+                                    file: file_label.into(),
+                                    line: 1,
+                                    column: 1,
+                                    message: format!(
+                                        "translationGuide.terms[{tidx}].note는 2,000자를 초과할 수 없습니다."
+                                    ),
+                                });
+                            }
+                            None => {
+                                findings.push(DiagnosticFinding {
+                                    section: "translation_guide".into(),
+                                    code: "translation-guide.invalid-schema".into(),
+                                    severity: Severity::Error,
+                                    file: file_label.into(),
+                                    line: 1,
+                                    column: 1,
+                                    message: format!(
+                                        "translationGuide.terms[{tidx}].note는 문자열이어야 합니다."
+                                    ),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            None => {
+                findings.push(DiagnosticFinding {
+                    section: "translation_guide".into(),
+                    code: "translation-guide.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: file_label.into(),
+                    line: 1,
+                    column: 1,
+                    message: "translationGuide.terms는 배열이어야 합니다.".into(),
+                });
+            }
+        },
+        None if require_fields => {
+            findings.push(DiagnosticFinding {
+                section: "translation_guide".into(),
+                code: "translation-guide.invalid-schema".into(),
+                severity: Severity::Error,
+                file: file_label.into(),
+                line: 1,
+                column: 1,
+                message: "translationGuide에 terms 배열 필드가 필요합니다.".into(),
+            });
+        }
+        None => {}
+    }
+}
+
 pub(crate) fn check_raw_sidecar_rules(
     kind: ArtifactKind,
     raw: &RawSidecar,
@@ -758,120 +956,27 @@ pub(crate) fn check_raw_sidecar_rules(
         }
     }
 
-    let tg = raw.card.as_ref().and_then(|c| {
+    let card_tg = raw.card.as_ref().and_then(|c| {
         c.get("data")
             .and_then(|d| d.get("extensions"))
             .or_else(|| c.get("extensions"))
             .and_then(|e| e.get("uimori"))
             .and_then(|u| u.get("translationGuide"))
     });
-    if let Some(tg_obj) = tg.and_then(|v| v.as_object()) {
-        for key in tg_obj.keys() {
-            if !matches!(key.as_str(), "instructions" | "terms") {
-                findings.push(DiagnosticFinding {
-                    section: "translation_guide".into(),
-                    code: "translation-guide.invalid-schema".into(),
-                    severity: Severity::Error,
-                    file: ".uifumi/raw.json".into(),
-                    line: 1,
-                    column: 1,
-                    message: format!("translationGuide에 허용되지 않는 키 '{key}'가 있습니다."),
-                });
-            }
-        }
-        if let Some(instr) = tg_obj.get("instructions").and_then(|v| v.as_str()) {
-            if instr.chars().count() > 20_000 {
-                findings.push(DiagnosticFinding {
-                    section: "translation_guide".into(),
-                    code: "translation-guide.invalid-schema".into(),
-                    severity: Severity::Error,
-                    file: ".uifumi/raw.json".into(),
-                    line: 1,
-                    column: 1,
-                    message: "translationGuide.instructions는 20,000자를 초과할 수 없습니다.".into(),
-                });
-            }
-        }
-        if let Some(terms) = tg_obj.get("terms").and_then(|v| v.as_array()) {
-            if terms.len() > 500 {
-                findings.push(DiagnosticFinding {
-                    section: "translation_guide".into(),
-                    code: "translation-guide.invalid-schema".into(),
-                    severity: Severity::Error,
-                    file: ".uifumi/raw.json".into(),
-                    line: 1,
-                    column: 1,
-                    message: format!(
-                        "translationGuide.terms는 최대 500개까지 허용됩니다(현재 {}개).",
-                        terms.len()
-                    ),
-                });
-            }
-            for (tidx, term) in terms.iter().enumerate() {
-                let Some(tobj) = term.as_object() else {
-                    findings.push(DiagnosticFinding {
-                        section: "translation_guide".into(),
-                        code: "translation-guide.invalid-schema".into(),
-                        severity: Severity::Error,
-                        file: ".uifumi/raw.json".into(),
-                        line: 1,
-                        column: 1,
-                        message: format!("translationGuide.terms[{tidx}]는 객체여야 합니다."),
-                    });
-                    continue;
-                };
-                for k in tobj.keys() {
-                    if !matches!(k.as_str(), "source" | "target" | "note") {
-                        findings.push(DiagnosticFinding {
-                            section: "translation_guide".into(),
-                            code: "translation-guide.invalid-schema".into(),
-                            severity: Severity::Error,
-                            file: ".uifumi/raw.json".into(),
-                            line: 1,
-                            column: 1,
-                            message: format!(
-                                "translationGuide.terms[{tidx}]에 허용되지 않는 키 '{k}'가 있습니다."
-                            ),
-                        });
-                    }
-                }
-                let src_ok = tobj
-                    .get("source")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 300);
-                let tgt_ok = tobj
-                    .get("target")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 300);
-                if !src_ok || !tgt_ok {
-                    findings.push(DiagnosticFinding {
-                        section: "translation_guide".into(),
-                        code: "translation-guide.invalid-schema".into(),
-                        severity: Severity::Error,
-                        file: ".uifumi/raw.json".into(),
-                        line: 1,
-                        column: 1,
-                        message: format!(
-                            "translationGuide.terms[{tidx}]의 source·target은 비공백 300자 이하여야 합니다."
-                        ),
-                    });
-                }
-                if let Some(note) = tobj.get("note").and_then(|v| v.as_str()) {
-                    if note.chars().count() > 2000 {
-                        findings.push(DiagnosticFinding {
-                            section: "translation_guide".into(),
-                            code: "translation-guide.invalid-schema".into(),
-                            severity: Severity::Error,
-                            file: ".uifumi/raw.json".into(),
-                            line: 1,
-                            column: 1,
-                            message: format!(
-                                "translationGuide.terms[{tidx}].note는 2,000자를 초과할 수 없습니다."
-                            ),
-                        });
-                    }
-                }
-            }
+    if let Some(tg) = card_tg.filter(|v| v.is_object()) {
+        check_translation_guide_value(tg, ".uifumi/raw.json", false, findings);
+    }
+
+    if kind == ArtifactKind::Risum {
+        let mod_tg = raw.module_json.as_ref().and_then(|m| {
+            m.get("module")
+                .and_then(|inner| inner.get("extensions"))
+                .or_else(|| m.get("extensions"))
+                .and_then(|e| e.get("uimori"))
+                .and_then(|u| u.get("translationGuide"))
+        });
+        if let Some(tg) = mod_tg.filter(|v| v.is_object()) {
+            check_translation_guide_value(tg, ".uifumi/raw.json", false, findings);
         }
     }
 }

@@ -310,6 +310,9 @@ enum Commands {
         /// 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산
         #[arg(long)]
         force_rehash: bool,
+        /// 신규 Uimori 등록 시 콘텐츠 종류 지정 (bot, persona, module)
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
         #[arg(long, hide = true)]
         json: bool,
     },
@@ -481,6 +484,7 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
         access_token: req.access_token.clone(),
         create_chat: false,
         force_rehash: req.force_rehash,
+        content_kind: req.content_kind.clone(),
     };
 
     loop {
@@ -919,6 +923,7 @@ fn main() -> ExitCode {
             no_chat,
             watch,
             force_rehash,
+            kind,
             ..
         } => {
             let base_url = uimori_env::resolve_uimori_url(Some(&url));
@@ -928,6 +933,7 @@ fn main() -> ExitCode {
                 access_token: token,
                 create_chat: !no_chat,
                 force_rehash,
+                content_kind: kind,
             };
             if watch {
                 run_watch_push_uimori(&workspace_dir, &req)

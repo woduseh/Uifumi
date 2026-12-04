@@ -99,6 +99,7 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
     let prompts = load_prompts_dir(workspace_dir)?;
     let assets = scan_assets(workspace_dir)?;
     let illustration_profiles = load_illustration_profiles_file(workspace_dir)?;
+    let translation_guide = load_translation_guide_file(workspace_dir)?;
 
     Ok(WorkspaceDocument {
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
@@ -120,6 +121,7 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
         prompts,
         assets,
         illustration_profiles,
+        translation_guide,
     })
 }
 
@@ -214,6 +216,9 @@ pub fn reload_workspace_paths(
             }
             "illustration-profiles.json" => {
                 next.illustration_profiles = load_illustration_profiles_file(workspace_dir)?;
+            }
+            "translation-guide.json" => {
+                next.translation_guide = load_translation_guide_file(workspace_dir)?;
             }
             p if p.starts_with("assets/") || p == "assets" => {
                 reload_assets = true;
@@ -775,6 +780,25 @@ fn load_illustration_profiles_file(workspace_dir: &Path) -> Result<Option<Vec<Va
                 Value::Array(arr) => Ok(Some(arr)),
                 _ => Err(UifumiError::Format(
                     "illustration-profiles.json: 최상위 값은 JSON 배열(Array)이어야 합니다.".into(),
+                )),
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn load_translation_guide_file(workspace_dir: &Path) -> Result<Option<Value>> {
+    let path = workspace_dir.join("translation-guide.json");
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let trimmed = raw.trim_start_matches('\u{feff}');
+            let parsed: Value = serde_json::from_str(trimmed)
+                .map_err(|e| with_file_context(e.into(), "translation-guide.json"))?;
+            match parsed {
+                Value::Object(_) => Ok(Some(parsed)),
+                _ => Err(UifumiError::Format(
+                    "translation-guide.json: 최상위 값은 JSON 객체(Object)이어야 합니다.".into(),
                 )),
             }
         }

@@ -389,6 +389,8 @@ pub struct PackOpRequest {
     pub create_chat: bool,
     #[serde(default)]
     pub force_rehash: bool,
+    #[serde(default)]
+    pub content_kind: Option<String>,
 }
 
 pub fn execute_pack_op<F>(req: PackOpRequest, resolve_auth: F) -> Result<Value, String>
@@ -434,6 +436,7 @@ where
                 access_token,
                 create_chat: req.create_chat,
                 force_rehash: req.force_rehash,
+                content_kind: req.content_kind,
             };
             let batch_dirs: Vec<&str> = req
                 .workspace_dirs
