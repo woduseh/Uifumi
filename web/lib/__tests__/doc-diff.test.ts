@@ -105,6 +105,20 @@ describe('doc-diff', () => {
     ]);
   });
 
+  it('emits set_translation_guide patch when translation_guide changes', () => {
+    const prev = makeDoc();
+    const guide = { instructions: '존댓말 유지', terms: [{ source: 'Vela', target: '벨라' }] };
+    const added: WorkspaceDocument = { ...prev, translation_guide: guide };
+    expect(computeWorkspacePatches(prev, added)).toEqual([
+      { op: 'set_translation_guide', translation_guide: guide },
+    ]);
+
+    const cleared: WorkspaceDocument = { ...added, translation_guide: undefined };
+    expect(computeWorkspacePatches(added, cleared)).toEqual([
+      { op: 'set_translation_guide', translation_guide: undefined },
+    ]);
+  });
+
   it('emits set_root_field patch for every RootTextField variant', () => {
     const prev = makeDoc();
     for (const [field, key] of Object.entries(ROOT_FIELD_KEYS) as Array<

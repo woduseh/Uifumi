@@ -36,6 +36,9 @@ pub struct UimoriPushRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub force_rehash: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub content_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,6 +259,17 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     let byte_size = resp.body.len() as u64;
 
     let summary = unpack_bytes_to_dir(ext, &req.target_id, &resp.body, target_dir)?;
+    if !is_preset
+        && summary.kind == ArtifactKind::Charx
+        && resp
+            .headers
+            .get("x-uimori-content-kind")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("persona"))
+    {
+        let mut pulled_doc = load_workspace(target_dir)?;
+        pulled_doc.manifest.uimori_kind = Some("persona".into());
+        crate::workspace::save_workspace(target_dir, &pulled_doc)?;
+    }
     let (asset_hashes, asset_stats) = compute_workspace_asset_hashes_with_cache(target_dir, None, true);
 
     save_uimori_link(
@@ -343,11 +357,35 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
         }
     }
 
+    let manifest_uimori_kind = load_workspace(workspace_dir)?.manifest.uimori_kind;
     let (file_name, kind, bytes) = pack_to_bytes(workspace_dir)?;
     let byte_size = bytes.len() as u64;
 
     match kind {
         ArtifactKind::Charx | ArtifactKind::Risum => {
+            let requested_kind = req
+                .content_kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    manifest_uimori_kind
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let uimori_kind = match (kind, requested_kind) {
+                (ArtifactKind::Charx, None | Some("bot")) => "bot",
+                (ArtifactKind::Charx, Some("persona")) => "persona",
+                (ArtifactKind::Risum, None | Some("module")) => "module",
+                (_, Some(other)) => {
+                    return Err(UifumiError::Format(format!(
+                        "아티팩트 종류({kind:?})와 호환되지 않는 Uimori 콘텐츠 종류입니다: '{other}'"
+                    )));
+                }
+                (ArtifactKind::Risup, _) => unreachable!(),
+            };
+
             let upload_resp =
                 client.post_bytes("/api/uploads", "application/octet-stream", &bytes)?;
             let upload_json = parse_json_or_err(&upload_resp, "파일 업로드")?;
@@ -358,11 +396,6 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                     UifumiError::Format("Uimori 업로드 응답에 uploadId가 없습니다.".into())
                 })?;
 
-            let uimori_kind = if kind == ArtifactKind::Charx {
-                "bot"
-            } else {
-                "module"
-            };
             let source_obj = json!({ "name": file_name, "uploadId": upload_id });
 
             let prep_resp = client.post_json(
@@ -382,7 +415,8 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                 .unwrap_or(&file_name)
                 .to_string();
 
-            let create_chat = req.create_chat && kind == ArtifactKind::Charx && same_server_link.is_none();
+            let create_chat =
+                req.create_chat && uimori_kind == "bot" && same_server_link.is_none();
             let mut apply_payload = json!({
                 "idempotencyKey": Uuid::new_v4().to_string(),
                 "digest": digest,
@@ -625,6 +659,7 @@ mod tests {
                 access_token: Some("secret-test-token".into()),
                 create_chat: true,
                 force_rehash: false,
+                content_kind: None,
             },
         )
         .unwrap();
@@ -643,6 +678,7 @@ mod tests {
                 access_token: Some("secret-test-token".into()),
                 create_chat: true,
                 force_rehash: false,
+                content_kind: None,
             },
         )
         .unwrap();
@@ -901,6 +937,7 @@ mod tests {
                 access_token: None,
                 create_chat: false,
                 force_rehash: false,
+                content_kind: None,
             },
         )
         .unwrap();
@@ -918,6 +955,7 @@ mod tests {
                 access_token: None,
                 create_chat: false,
                 force_rehash: false,
+                content_kind: None,
             },
         )
         .unwrap();
@@ -1050,6 +1088,7 @@ mod tests {
                 access_token: None,
                 create_chat: false,
                 force_rehash: false,
+                content_kind: None,
             },
         )
         .unwrap_err();
@@ -1092,5 +1131,121 @@ mod tests {
             Some(real_hash.as_str()),
             "force_rehash must bypass stat cache"
         );
+    }
+
+    #[test]
+    fn pushes_persona_charx_and_preserves_unmanaged_server_extensions_on_module_and_persona() {
+        let stage = tempfile::tempdir().unwrap();
+        let persona_dir = stage.path().join("persona_ws");
+        init_workspace(&persona_dir, ArtifactKind::Charx, "Seo Yuhan").unwrap();
+        let mut pdoc = load_workspace(&persona_dir).unwrap();
+        pdoc.manifest.uimori_kind = Some("persona".into());
+        pdoc.translation_guide = Some(json!({
+            "instructions": "존댓말 유지",
+            "terms": [{ "source": "Yuhan", "target": "유한" }]
+        }));
+        save_workspace(&persona_dir, &pdoc).unwrap();
+
+        let mod_dir = stage.path().join("mod_ws");
+        init_workspace(&mod_dir, ArtifactKind::Risum, "CompanionMod").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        save_uimori_link(
+            &mod_dir,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "content".into(),
+                target_id: "mod_99".into(),
+                title: "CompanionMod".into(),
+                last_revision: Some(1),
+                asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..7 {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock server timed out");
+                let url = req.url().to_string();
+                let mut body_bytes = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body_bytes);
+
+                let resp = match (req.method().as_str(), url.as_str()) {
+                    ("GET", "/api/session") => {
+                        tiny_http::Response::from_string(r#"{"required":false,"authenticated":true}"#)
+                    }
+                    ("POST", "/api/uploads") => tiny_http::Response::from_string(
+                        r#"{"uploadId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","bytes":100,"sha256":"abc"}"#,
+                    ),
+                    ("POST", "/api/risu-imports/prepare") => {
+                        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                        assert_eq!(parsed["kind"], "persona");
+                        tiny_http::Response::from_string(
+                            r#"{"preparedId":"p_1","digest":"deadbeef","title":"Seo Yuhan"}"#,
+                        )
+                    }
+                    ("POST", "/api/risu-imports/apply") => {
+                        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                        assert_eq!(parsed["kind"], "persona");
+                        assert_eq!(parsed["createChat"], false);
+                        tiny_http::Response::from_string(
+                            r#"{"receipt":{"id":"rcpt_p","created":true,"items":[{"key":"persona","id":"per_1"}]}}"#,
+                        )
+                    }
+                    ("GET", "/api/resources/content/mod_99") => tiny_http::Response::from_string(
+                        r#"{"id":"mod_99","revision":1,"kind":"module","title":"CompanionMod","description":"","text":"","loading":"discoverable","relatedIds":[],"package":{"version":2,"nativeRisu":{"version":1,"card":{},"module":{"name":"CompanionMod","assets":[],"extensions":{"uimori":{"translationGuide":{"instructions":"서버 전용 가이드","terms":[]}}}},"assets":[],"sourceHash":"old"}}}"#,
+                    ),
+                    ("POST", "/api/resources/save") => {
+                        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                        assert_eq!(parsed["model"]["kind"], "module");
+                        assert_eq!(
+                            parsed.pointer("/model/package/nativeRisu/module/extensions/uimori/translationGuide/instructions"),
+                            Some(&json!("서버 전용 가이드")),
+                            "unmanaged server translationGuide must be preserved on in-place module sync"
+                        );
+                        tiny_http::Response::from_string(
+                            r#"{"saved":{"id":"mod_99","revision":2},"created":false}"#,
+                        )
+                    }
+                    other => panic!("Unexpected request: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let persona_res = push_to_uimori(
+            &persona_dir,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                create_chat: true,
+                force_rehash: false,
+                content_kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(persona_res.target_id, "per_1");
+
+        let mod_res = push_to_uimori(
+            &mod_dir,
+            &UimoriPushRequest {
+                base_url,
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+                content_kind: None,
+            },
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert!(mod_res.synced_in_place);
+        assert_eq!(mod_res.revision, Some(2));
     }
 }

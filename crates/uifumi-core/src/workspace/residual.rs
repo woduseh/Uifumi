@@ -1,6 +1,47 @@
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+fn strip_promoted_uimori_extensions(
+    container: &mut serde_json::Map<String, Value>,
+    prefix: &str,
+    present_keys: &mut BTreeSet<String>,
+) {
+    let remove_extensions = if let Some(exts) =
+        container.get_mut("extensions").and_then(|v| v.as_object_mut())
+    {
+        let remove_uimori = if let Some(uimori) =
+            exts.get_mut("uimori").and_then(|v| v.as_object_mut())
+        {
+            if uimori
+                .get("illustrationProfiles")
+                .is_some_and(Value::is_array)
+            {
+                uimori.remove("illustrationProfiles");
+                present_keys.insert(format!("{prefix}.uimori.illustrationProfiles"));
+            }
+            if uimori
+                .get("translationGuide")
+                .is_some_and(Value::is_object)
+            {
+                uimori.remove("translationGuide");
+                present_keys.insert(format!("{prefix}.uimori.translationGuide"));
+            }
+            uimori.is_empty()
+        } else {
+            false
+        };
+        if remove_uimori {
+            exts.remove("uimori");
+        }
+        exts.is_empty()
+    } else {
+        false
+    };
+    if remove_extensions {
+        container.remove("extensions");
+    }
+}
+
 pub(crate) fn strip_promoted_charx(
     card: &mut Value,
     module_json: &mut Option<Value>,
@@ -48,27 +89,7 @@ pub(crate) fn strip_promoted_charx(
                 }
             }
         }
-        if let Some(exts) = data.get_mut("extensions").and_then(|v| v.as_object_mut()) {
-            let remove_uimori = if let Some(uimori) =
-                exts.get_mut("uimori").and_then(|v| v.as_object_mut())
-            {
-                if uimori
-                    .get("illustrationProfiles")
-                    .is_some_and(Value::is_array)
-                {
-                    uimori.remove("illustrationProfiles");
-                    present_keys.insert("card.uimori.illustrationProfiles".into());
-                    uimori.is_empty()
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if remove_uimori {
-                exts.remove("uimori");
-            }
-        }
+        strip_promoted_uimori_extensions(data, "card", present_keys);
     }
 
     if let Some(mod_val) = module_json.as_mut() {
@@ -133,6 +154,7 @@ pub(crate) fn strip_promoted_risum(module_json: &mut Value, present_keys: &mut B
                 present_keys.insert(format!("risum.{key}"));
             }
         }
+        strip_promoted_uimori_extensions(m, "risum", present_keys);
     }
 }
 

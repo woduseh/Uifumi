@@ -56,6 +56,12 @@ export function computeWorkspacePatches(
         illustration_profiles: next.illustration_profiles,
       });
     }
+    if (next.translation_guide !== undefined) {
+      full.push({
+        op: 'set_translation_guide',
+        translation_guide: next.translation_guide,
+      });
+    }
     return full;
   }
 
@@ -124,6 +130,13 @@ export function computeWorkspacePatches(
     patches.push({
       op: 'set_illustration_profiles',
       illustration_profiles: next.illustration_profiles,
+    });
+  }
+
+  if (prev.translation_guide !== next.translation_guide) {
+    patches.push({
+      op: 'set_translation_guide',
+      translation_guide: next.translation_guide,
     });
   }
 

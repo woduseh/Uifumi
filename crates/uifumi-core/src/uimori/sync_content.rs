@@ -631,6 +631,64 @@ fn sync_content_assets_in_place(
 }
 
 
+fn preserve_unmanaged_uimori_extensions(
+    existing_container: Option<&Value>,
+    next_container: &mut Value,
+    prefix: &str,
+    doc: &WorkspaceDocument,
+    raw: &RawSidecar,
+) {
+    let Some(existing_uimori) = existing_container
+        .and_then(|c| c.pointer("/extensions/uimori"))
+        .and_then(|v| v.as_object())
+    else {
+        return;
+    };
+    let Some(next_obj) = next_container.as_object_mut() else {
+        return;
+    };
+
+    let profiles_key = format!("{prefix}.uimori.illustrationProfiles");
+    let guide_key = format!("{prefix}.uimori.translationGuide");
+
+    let keep_profiles = doc.illustration_profiles.is_none()
+        && !raw.present_keys.contains(&profiles_key)
+        && existing_uimori.contains_key("illustrationProfiles");
+    let keep_guide = doc.translation_guide.is_none()
+        && !raw.present_keys.contains(&guide_key)
+        && existing_uimori.contains_key("translationGuide");
+
+    if !keep_profiles && !keep_guide {
+        return;
+    }
+
+    let exts = next_obj
+        .entry("extensions".to_string())
+        .or_insert_with(|| json!({}));
+    if !exts.is_object() {
+        *exts = json!({});
+    }
+    let uimori = exts
+        .as_object_mut()
+        .unwrap()
+        .entry("uimori".to_string())
+        .or_insert_with(|| json!({}));
+    if !uimori.is_object() {
+        *uimori = json!({});
+    }
+    let uimori_obj = uimori.as_object_mut().unwrap();
+    if keep_profiles && !uimori_obj.contains_key("illustrationProfiles") {
+        if let Some(val) = existing_uimori.get("illustrationProfiles") {
+            uimori_obj.insert("illustrationProfiles".into(), val.clone());
+        }
+    }
+    if keep_guide && !uimori_obj.contains_key("translationGuide") {
+        if let Some(val) = existing_uimori.get("translationGuide") {
+            uimori_obj.insert("translationGuide".into(), val.clone());
+        }
+    }
+}
+
 pub(super) fn sync_content_in_place(
     client: &mut UimoriClient,
     workspace_dir: &Path,
@@ -723,10 +781,17 @@ pub(super) fn sync_content_in_place(
                     data_obj.insert("assets".into(), assets_val);
                 }
 
-                let next_card_data = card_full
+                let mut next_card_data = card_full
                     .get("data")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                preserve_unmanaged_uimori_extensions(
+                    pkg.pointer("/nativeRisu/card"),
+                    &mut next_card_data,
+                    "card",
+                    doc,
+                    raw,
+                );
                 if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
                     native.insert("card".into(), next_card_data);
                     native.insert("module".into(), next_mod_inner);
@@ -761,6 +826,13 @@ pub(super) fn sync_content_in_place(
                 {
                     obj.insert("assets".into(), assets_val);
                 }
+                preserve_unmanaged_uimori_extensions(
+                    pkg.pointer("/nativeRisu/module"),
+                    &mut next_mod_inner,
+                    "risum",
+                    doc,
+                    raw,
+                );
                 if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
                     native.insert("module".into(), next_mod_inner);
                 }

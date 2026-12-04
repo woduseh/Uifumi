@@ -119,6 +119,19 @@ describe('mergeExternalWorkspace', () => {
     expect(res.updatedLabels).toContain('삽화 프로필');
   });
 
+  it('merges externally added translation_guide without dropping unsaved GUI edits', () => {
+    const base = makeDoc();
+    const current = makeDoc({ first_message: 'gui unsaved greeting' });
+    const guide = { instructions: '정중한 해요체', terms: [{ source: 'Vela', target: '벨라' }] };
+    const disk = makeDoc({ translation_guide: guide });
+
+    const res = mergeExternalWorkspace(base, current, disk);
+    expect(res.conflicts).toEqual([]);
+    expect(res.merged.first_message).toBe('gui unsaved greeting');
+    expect(res.merged.translation_guide).toEqual(guide);
+    expect(res.updatedLabels).toContain('번역 가이드');
+  });
+
   it('merges disk edits and reports conflicts for every RootTextField variant', () => {
     for (const [field, key] of Object.entries(ROOT_FIELD_KEYS) as Array<
       [RootTextField, RootTextFieldKey]

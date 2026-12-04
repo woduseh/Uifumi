@@ -146,6 +146,7 @@ export function mergeExternalWorkspace(
   }
 
   const mergedIllustrationProfiles = mergeScalar('illustration_profiles', '삽화 프로필');
+  const mergedTranslationGuide = mergeScalar('translation_guide', '번역 가이드');
   const mergedRootFields = {} as Record<RootTextFieldKey, string>;
   for (const [field, key] of Object.entries(ROOT_FIELD_KEYS) as Array<
     [RootTextField, RootTextFieldKey]
@@ -208,6 +209,7 @@ export function mergeExternalWorkspace(
     ...(mergedIllustrationProfiles !== undefined
       ? { illustration_profiles: mergedIllustrationProfiles }
       : {}),
+    ...(mergedTranslationGuide !== undefined ? { translation_guide: mergedTranslationGuide } : {}),
   };
 
   return { merged, updatedLabels, conflicts };
