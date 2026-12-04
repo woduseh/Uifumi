@@ -362,7 +362,15 @@ fn check_illustration_profiles(
         "outfits",
         "activeOutfitId",
     ];
-    const ALLOWED_OUTFIT_KEYS: &[&str] = &["id", "label", "prompt", "parts"];
+    const ALLOWED_OUTFIT_KEYS: &[&str] = &[
+        "id",
+        "label",
+        "prompt",
+        "parts",
+        "referenceRef",
+        "referenceImageId",
+        "referenceCrop",
+    ];
     const ALLOWED_PARTS_KEYS: &[&str] = &["head", "top", "bottom", "legs", "feet"];
 
     if profiles.len() > 32 {
@@ -2255,7 +2263,7 @@ mod tests {
         .unwrap();
         fs::write(
             mod_dir.join("illustration-profiles.json"),
-            r#"[{"id": "p1", "name": "Hero", "appearance": "tall", "referenceCrop": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}}]"#,
+            r#"[{"id": "p1", "name": "Hero", "appearance": "tall", "referenceCrop": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}, "outfits": [{"id": "o1", "label": "Casual", "prompt": "sweater", "referenceImageId": "img-1", "referenceCrop": {"x": 0.2, "y": 0.2, "w": 0.4, "h": 0.4}}]}]"#,
         )
         .unwrap();
         let ok_rep = diagnose_workspace(&mod_dir).unwrap();
