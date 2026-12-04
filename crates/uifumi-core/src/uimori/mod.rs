@@ -1248,4 +1248,133 @@ mod tests {
         assert!(mod_res.synced_in_place);
         assert_eq!(mod_res.revision, Some(2));
     }
+
+    #[test]
+    fn in_place_sync_reconciles_server_profile_refs_preserves_null_module_and_pull_records_persona_kind() {
+        let stage = tempfile::tempdir().unwrap();
+        let ws_dir = stage.path().join("persona_sync");
+        init_workspace(&ws_dir, ArtifactKind::Charx, "Seo Yuhan").unwrap();
+        let mut doc = load_workspace(&ws_dir).unwrap();
+        doc.illustration_profiles = Some(vec![json!({
+            "id": "seo-yuhan",
+            "name": "Seo Yuhan",
+            "appearance": "updated appearance",
+            "outfits": [{ "id": "suit", "label": "Suit", "prompt": "tailored suit" }]
+        })]);
+        save_workspace(&ws_dir, &doc).unwrap();
+
+        let pulled_dir = stage.path().join("pulled_persona");
+        let (_, _, charx_bytes) = pack_to_bytes(&ws_dir).unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        save_uimori_link(
+            &ws_dir,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "content".into(),
+                target_id: "persona_7".into(),
+                title: "Seo Yuhan".into(),
+                last_revision: Some(2),
+                asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..5 {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock server timed out");
+                let url = req.url().to_string();
+                let mut body_bytes = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body_bytes);
+
+                let resp = match (req.method().as_str(), url.as_str()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    ("GET", "/api/resources/content/persona_7") => tiny_http::Response::from_string(
+                        r#"{"id":"persona_7","revision":2,"kind":"persona","title":"Seo Yuhan","description":"","text":"","loading":"pinned","relatedIds":[],"package":{"version":2,"nativeRisu":{"version":1,"card":{"name":"Seo Yuhan","extensions":{"uimori":{"illustrationProfiles":[{"id":"seo-yuhan","name":"Seo Yuhan","appearance":"old","referenceImageId":"srv-img-1","referenceCrop":{"x":0.1,"y":0.2,"w":0.5,"h":0.5},"outfits":[{"id":"suit","label":"Suit","prompt":"old","referenceImageId":"srv-outfit-1","referenceCrop":{"x":0.0,"y":0.0,"w":1.0,"h":1.0}}]}]}}},"module":null,"assets":[],"sourceHash":"old"}}}"#,
+                    ),
+                    ("POST", "/api/resources/save") => {
+                        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                        assert_eq!(parsed["model"]["kind"], "persona");
+                        assert_eq!(
+                            parsed.pointer("/model/package/nativeRisu/module"),
+                            Some(&Value::Null),
+                            "pure-card persona must keep nativeRisu.module as null"
+                        );
+                        let prof = parsed
+                            .pointer("/model/package/nativeRisu/card/extensions/uimori/illustrationProfiles/0")
+                            .expect("reconciled profile");
+                        assert_eq!(prof["appearance"], "updated appearance");
+                        assert_eq!(prof["referenceImageId"], "srv-img-1");
+                        assert_eq!(prof["referenceCrop"]["x"], 0.1);
+                        assert_eq!(prof["outfits"][0]["referenceImageId"], "srv-outfit-1");
+                        assert_eq!(prof["outfits"][0]["referenceCrop"]["w"], 1.0);
+                        tiny_http::Response::from_string(
+                            r#"{"saved":{"id":"persona_7","revision":3},"created":false}"#,
+                        )
+                    }
+                    ("GET", "/api/content/persona_7/risu-export") => {
+                        tiny_http::Response::from_data(charx_bytes.clone())
+                            .with_header(
+                                tiny_http::Header::from_bytes(&b"X-Uimori-Revision"[..], &b"3"[..])
+                                    .unwrap(),
+                            )
+                            .with_header(
+                                tiny_http::Header::from_bytes(
+                                    &b"X-Uimori-Content-Kind"[..],
+                                    &b"persona"[..],
+                                )
+                                .unwrap(),
+                            )
+                            .with_header(
+                                tiny_http::Header::from_bytes(
+                                    &b"Content-Disposition"[..],
+                                    &b"attachment; filename=\"uimori.charx\""[..],
+                                )
+                                .unwrap(),
+                            )
+                    }
+                    other => panic!("Unexpected request: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let sync_res = push_to_uimori(
+            &ws_dir,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+                content_kind: None,
+            },
+        )
+        .unwrap();
+        assert!(sync_res.synced_in_place);
+        assert_eq!(sync_res.revision, Some(3));
+
+        pull_from_uimori(
+            &UimoriPullRequest {
+                base_url,
+                access_token: None,
+                resource_kind: "content".into(),
+                target_id: "persona_7".into(),
+            },
+            &pulled_dir,
+        )
+        .unwrap();
+        handle.join().unwrap();
+
+        let pulled_doc = load_workspace(&pulled_dir).unwrap();
+        assert_eq!(pulled_doc.manifest.uimori_kind.as_deref(), Some("persona"));
+    }
 }

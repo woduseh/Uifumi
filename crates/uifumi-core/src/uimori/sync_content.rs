@@ -631,6 +631,120 @@ fn sync_content_assets_in_place(
 }
 
 
+fn norm_profile_key(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+fn reconcile_illustration_profiles(existing_container: Option<&Value>, next_container: &mut Value) {
+    let Some(existing_arr) = existing_container
+        .and_then(|c| c.pointer("/extensions/uimori/illustrationProfiles"))
+        .and_then(|v| v.as_array())
+    else {
+        return;
+    };
+    let Some(next_arr) = next_container
+        .pointer_mut("/extensions/uimori/illustrationProfiles")
+        .and_then(|v| v.as_array_mut())
+    else {
+        return;
+    };
+
+    for entry in next_arr.iter_mut() {
+        let Some(next_obj) = entry.as_object_mut() else {
+            continue;
+        };
+        let next_id = next_obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let next_name = next_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(norm_profile_key);
+
+        let matched = next_id
+            .as_deref()
+            .and_then(|id| {
+                existing_arr.iter().find_map(|cand| {
+                    let obj = cand.as_object()?;
+                    (obj.get("id").and_then(|v| v.as_str()) == Some(id)).then_some(obj)
+                })
+            })
+            .or_else(|| {
+                next_name.as_deref().and_then(|n| {
+                    existing_arr.iter().find_map(|cand| {
+                        let obj = cand.as_object()?;
+                        obj.get("name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|cn| norm_profile_key(cn) == n)
+                            .then_some(obj)
+                    })
+                })
+            });
+        let Some(server_obj) = matched else {
+            continue;
+        };
+
+        for field in ["referenceImageId", "referenceCrop"] {
+            if !next_obj.contains_key(field) {
+                if let Some(val) = server_obj.get(field) {
+                    next_obj.insert(field.into(), val.clone());
+                }
+            }
+        }
+
+        if let (Some(next_outfits), Some(server_outfits)) = (
+            next_obj.get_mut("outfits").and_then(|v| v.as_array_mut()),
+            server_obj.get("outfits").and_then(|v| v.as_array()),
+        ) {
+            for slot in next_outfits.iter_mut() {
+                let Some(next_slot) = slot.as_object_mut() else {
+                    continue;
+                };
+                let slot_id = next_slot
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let slot_label = next_slot
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(norm_profile_key);
+
+                let matched_slot = slot_id
+                    .as_deref()
+                    .and_then(|id| {
+                        server_outfits.iter().find_map(|cand| {
+                            let obj = cand.as_object()?;
+                            (obj.get("id").and_then(|v| v.as_str()) == Some(id)).then_some(obj)
+                        })
+                    })
+                    .or_else(|| {
+                        slot_label.as_deref().and_then(|l| {
+                            server_outfits.iter().find_map(|cand| {
+                                let obj = cand.as_object()?;
+                                obj.get("label")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|cl| norm_profile_key(cl) == l)
+                                    .then_some(obj)
+                            })
+                        })
+                    });
+                let Some(server_slot) = matched_slot else {
+                    continue;
+                };
+
+                for field in ["referenceRef", "referenceImageId", "referenceCrop"] {
+                    if !next_slot.contains_key(field) {
+                        if let Some(val) = server_slot.get(field) {
+                            next_slot.insert(field.into(), val.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn preserve_unmanaged_uimori_extensions(
     existing_container: Option<&Value>,
     next_container: &mut Value,
@@ -792,9 +906,23 @@ pub(super) fn sync_content_in_place(
                     doc,
                     raw,
                 );
+                reconcile_illustration_profiles(
+                    pkg.pointer("/nativeRisu/card"),
+                    &mut next_card_data,
+                );
+                let keep_module = pkg
+                    .pointer("/nativeRisu/module")
+                    .is_some_and(Value::is_object)
+                    || raw.module_json.is_some()
+                    || !doc.lua_triggers.is_empty()
+                    || !doc.regex_scripts.is_empty()
+                    || !doc.trigger_scripts.is_empty()
+                    || !doc.toggles.is_empty();
                 if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
                     native.insert("card".into(), next_card_data);
-                    native.insert("module".into(), next_mod_inner);
+                    if keep_module {
+                        native.insert("module".into(), next_mod_inner);
+                    }
                 }
             } else {
                 let mod_full = build_risum_doc_value(doc, raw);
@@ -832,6 +960,10 @@ pub(super) fn sync_content_in_place(
                     "risum",
                     doc,
                     raw,
+                );
+                reconcile_illustration_profiles(
+                    pkg.pointer("/nativeRisu/module"),
+                    &mut next_mod_inner,
                 );
                 if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
                     native.insert("module".into(), next_mod_inner);
