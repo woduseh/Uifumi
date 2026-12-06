@@ -52,6 +52,7 @@ pub(super) struct UimoriClient {
     pub(super) base: String,
     pub(super) origin: String,
     cookies: BTreeMap<String, String>,
+    owns_session: bool,
 }
 
 impl UimoriClient {
@@ -73,6 +74,7 @@ impl UimoriClient {
             base,
             origin,
             cookies: BTreeMap::new(),
+            owns_session: false,
         })
     }
 
@@ -204,8 +206,52 @@ impl UimoriClient {
                 })?;
             let login_resp = self.post_json("/api/session", &json!({ "token": token }))?;
             parse_json_or_err(&login_resp, "로그인")?;
+            self.owns_session = true;
         }
         Ok(())
+    }
+
+    pub(super) fn logout_session(&mut self) {
+        if !self.owns_session {
+            return;
+        }
+        self.owns_session = false;
+        let Some(cookie) = self.cookie_header() else {
+            return;
+        };
+        let url = format!("{}/api/session", self.base);
+        for attempt in 0..2 {
+            let result = self
+                .agent
+                .delete(&url)
+                .config()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .header("Origin", &self.origin)
+                .header("Cookie", &cookie)
+                .call();
+            match result {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let _ = resp.into_body().with_config().limit(64 * 1024).read_to_vec();
+                    if status < 500 {
+                        self.cookies.clear();
+                        return;
+                    }
+                    if attempt == 1 {
+                        return;
+                    }
+                }
+                Err(_) if attempt == 0 => continue,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+impl Drop for UimoriClient {
+    fn drop(&mut self) {
+        self.logout_session();
     }
 }
 

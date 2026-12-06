@@ -573,7 +573,8 @@ mod tests {
         let expected_origin = base_url.clone();
 
         let handle = thread::spawn(move || {
-            for _ in 0..9 {
+            let mut logout_count = 0usize;
+            for _ in 0..11 {
                 let mut req = server
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
@@ -613,6 +614,17 @@ mod tests {
                             .unwrap(),
                         )
                     }
+                    ("DELETE", "/api/session") => {
+                        let has_session_cookie = req.headers().iter().any(|h| {
+                            h.field.equiv("Cookie")
+                                && h.value.as_str().contains("uimori_session=abc123")
+                        });
+                        assert!(has_session_cookie, "Session cookie missing on logout");
+                        logout_count += 1;
+                        tiny_http::Response::from_string(
+                            r#"{"required":true,"authenticated":false}"#,
+                        )
+                    }
                     ("POST", "/api/uploads") => {
                         let has_cookies = req.headers().iter().any(|h| {
                             h.field.equiv("Cookie")
@@ -650,6 +662,7 @@ mod tests {
                 };
                 let _ = req.respond(resp);
             }
+            logout_count
         });
 
         let first = push_to_uimori(
@@ -682,11 +695,81 @@ mod tests {
             },
         )
         .unwrap();
-        handle.join().unwrap();
+        assert_eq!(handle.join().unwrap(), 2);
 
         assert!(second.synced_in_place);
         assert_eq!(second.target_id, "bot_123");
         assert_eq!(second.revision, Some(2));
+    }
+
+    #[test]
+    fn revokes_session_on_drop_even_when_request_fails_and_retries_transient_logout_error() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+        let expected_origin = base_url.clone();
+
+        let handle = thread::spawn(move || {
+            let mut delete_attempts = 0usize;
+            for _ in 0..5 {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock uimori error-logout server timed out");
+                let url = req.url().to_string();
+                let origin_ok = req
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("Origin") && h.value.as_str() == expected_origin);
+                assert!(origin_ok, "Origin header missing on {url}");
+                let mut body_bytes = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body_bytes);
+
+                let resp = match (req.method().as_str(), url.as_str()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":true,"authenticated":false}"#,
+                    ),
+                    ("POST", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":true,"authenticated":true}"#,
+                    )
+                    .with_header(
+                        tiny_http::Header::from_bytes(
+                            &b"Set-Cookie"[..],
+                            &b"uimori_session=errtok999; Path=/; HttpOnly"[..],
+                        )
+                        .unwrap(),
+                    ),
+                    ("GET", "/api/library?view=summary") => {
+                        tiny_http::Response::from_string(r#"{"message":"boom"}"#)
+                            .with_status_code(500)
+                    }
+                    ("DELETE", "/api/session") => {
+                        let has_cookie = req.headers().iter().any(|h| {
+                            h.field.equiv("Cookie")
+                                && h.value.as_str().contains("uimori_session=errtok999")
+                        });
+                        assert!(has_cookie, "Session cookie missing on error-path logout");
+                        delete_attempts += 1;
+                        if delete_attempts == 1 {
+                            tiny_http::Response::from_string(r#"{"message":"busy"}"#)
+                                .with_status_code(503)
+                        } else {
+                            tiny_http::Response::from_string(
+                                r#"{"required":true,"authenticated":false}"#,
+                            )
+                        }
+                    }
+                    other => panic!("Unexpected request: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+            delete_attempts
+        });
+
+        let err = list_uimori_library(&base_url, Some("secret-test-token"))
+            .expect_err("500 library response should fail");
+        assert!(err.to_string().contains("500"));
+        assert_eq!(handle.join().unwrap(), 2);
     }
 
     #[test]
