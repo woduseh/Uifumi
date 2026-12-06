@@ -352,13 +352,25 @@ fn unpack_charx_metadata(
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
-        module_namespace: mod_obj
-            .get("namespace")
+        module_namespace: risu_ext
+            .get("moduleNamespace")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                mod_obj
+                    .get("namespace")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
             .map(|s| s.to_string()),
-        low_level_access: mod_obj.get("lowLevelAccess").and_then(|v| v.as_bool()),
-        hide_icon: mod_obj.get("hideIcon").and_then(|v| v.as_bool()),
+        low_level_access: risu_ext
+            .get("lowLevelAccess")
+            .and_then(|v| v.as_bool())
+            .or_else(|| mod_obj.get("lowLevelAccess").and_then(|v| v.as_bool())),
+        hide_icon: risu_ext
+            .get("hideChatIcon")
+            .and_then(|v| v.as_bool())
+            .or_else(|| mod_obj.get("hideIcon").and_then(|v| v.as_bool())),
         ..Default::default()
     };
 
@@ -397,9 +409,18 @@ fn unpack_charx_metadata(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        toggles: mod_obj
-            .get("customModuleToggle")
+        toggles: risu_ext
+            .get("toggles")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                mod_obj
+                    .get("customModuleToggle")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| risu_ext.get("toggles").and_then(|v| v.as_str()))
+            .or_else(|| mod_obj.get("customModuleToggle").and_then(|v| v.as_str()))
             .unwrap_or("")
             .to_string(),
         background_html: risu_ext

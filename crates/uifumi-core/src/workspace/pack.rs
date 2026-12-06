@@ -256,18 +256,56 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
         );
         data.insert("character_book".into(), json!({ "entries": lore_ccv3 }));
 
+        let residual_risuai = data
+            .get("extensions")
+            .and_then(|v| v.get("risuai"))
+            .and_then(|v| v.as_object());
+        let has_residual_toggles = residual_risuai
+            .and_then(|r| r.get("toggles"))
+            .is_some_and(Value::is_string);
+        let has_residual_lla = residual_risuai.is_some_and(|r| r.contains_key("lowLevelAccess"));
+        let has_residual_hide = residual_risuai.is_some_and(|r| r.contains_key("hideChatIcon"));
+        let has_residual_ns = residual_risuai.is_some_and(|r| r.contains_key("moduleNamespace"));
+
+        let toggles_on_card = raw.present_keys.contains("card.risuai.toggles")
+            || has_residual_toggles
+            || !raw.present_keys.contains("charx.module.customModuleToggle");
+        let lla_on_card = raw.present_keys.contains("card.risuai.lowLevelAccess")
+            || has_residual_lla
+            || !raw.present_keys.contains("charx.module.lowLevelAccess");
+        let hide_on_card = raw.present_keys.contains("card.risuai.hideChatIcon")
+            || has_residual_hide
+            || !raw.present_keys.contains("charx.module.hideIcon");
+        let ns_on_card = raw.present_keys.contains("card.risuai.moduleNamespace")
+            || has_residual_ns
+            || !raw.present_keys.contains("charx.module.namespace");
+
         let write_bg = !doc.background_html.is_empty()
             || raw.present_keys.contains("card.risuai.backgroundHTML");
         let write_vars = !doc.variables.is_empty()
             || raw.present_keys.contains("card.risuai.defaultVariables");
         let write_scripts =
             !regex_vals.is_empty() || raw.present_keys.contains("card.risuai.customScripts");
-        let has_risuai_ext = data
-            .get("extensions")
-            .and_then(|v| v.get("risuai"))
-            .is_some();
+        let write_toggles = toggles_on_card
+            && (!doc.toggles.is_empty()
+                || raw.present_keys.contains("card.risuai.toggles")
+                || has_residual_toggles);
+        let write_lla = lla_on_card && doc.manifest.low_level_access.is_some();
+        let write_hide_icon = hide_on_card && doc.manifest.hide_icon.is_some();
+        let write_ns = ns_on_card
+            && (doc.manifest.module_namespace.is_some()
+                || raw.present_keys.contains("card.risuai.empty_moduleNamespace"));
+        let has_risuai_ext = residual_risuai.is_some();
 
-        if write_bg || write_vars || write_scripts || has_risuai_ext {
+        if write_bg
+            || write_vars
+            || write_scripts
+            || write_toggles
+            || write_lla
+            || write_hide_icon
+            || write_ns
+            || has_risuai_ext
+        {
             let exts = ensure_object_mut(data, "extensions");
             let risuai = ensure_object_mut(exts, "risuai");
             if write_bg {
@@ -290,6 +328,34 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
                 risuai.insert("customScripts".into(), Value::Array(regex_vals.clone()));
             } else {
                 risuai.remove("customScripts");
+            }
+            if write_toggles {
+                risuai.insert("toggles".into(), Value::String(doc.toggles.clone()));
+            } else if toggles_on_card && risuai.get("toggles").is_some_and(Value::is_string) {
+                risuai.remove("toggles");
+            }
+            if write_lla {
+                if let Some(v) = doc.manifest.low_level_access {
+                    risuai.insert("lowLevelAccess".into(), Value::Bool(v));
+                }
+            } else if lla_on_card {
+                risuai.remove("lowLevelAccess");
+            }
+            if write_hide_icon {
+                if let Some(v) = doc.manifest.hide_icon {
+                    risuai.insert("hideChatIcon".into(), Value::Bool(v));
+                }
+            } else if hide_on_card {
+                risuai.remove("hideChatIcon");
+            }
+            if write_ns {
+                if let Some(ref ns) = doc.manifest.module_namespace {
+                    risuai.insert("moduleNamespace".into(), Value::String(ns.clone()));
+                } else if raw.present_keys.contains("card.risuai.empty_moduleNamespace") {
+                    risuai.insert("moduleNamespace".into(), Value::String(String::new()));
+                }
+            } else if ns_on_card {
+                risuai.remove("moduleNamespace");
             }
             risuai.remove("triggerscript");
             risuai.remove("virtualscript");
@@ -336,27 +402,39 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
                 Value::String(deterministic_module_id(&doc.manifest.name)),
             );
         }
-        if let Some(ref ns) = doc.manifest.module_namespace {
-            m.insert("namespace".into(), Value::String(ns.clone()));
-        } else if raw.present_keys.contains("charx.module.empty_namespace") {
-            m.insert("namespace".into(), Value::String(String::new()));
+        if raw.present_keys.contains("charx.module.namespace") {
+            if let Some(ref ns) = doc.manifest.module_namespace {
+                m.insert("namespace".into(), Value::String(ns.clone()));
+            } else if raw.present_keys.contains("charx.module.empty_namespace") {
+                m.insert("namespace".into(), Value::String(String::new()));
+            } else {
+                m.remove("namespace");
+            }
         } else {
             m.remove("namespace");
         }
         m.insert("lorebook".into(), Value::Array(lore_risu));
         m.insert("regex".into(), Value::Array(regex_vals));
         m.insert("trigger".into(), Value::Array(merged_triggers));
-        if let Some(v) = doc.manifest.low_level_access {
-            m.insert("lowLevelAccess".into(), Value::Bool(v));
+        if raw.present_keys.contains("charx.module.lowLevelAccess") {
+            if let Some(v) = doc.manifest.low_level_access {
+                m.insert("lowLevelAccess".into(), Value::Bool(v));
+            } else {
+                m.remove("lowLevelAccess");
+            }
         } else {
             m.remove("lowLevelAccess");
         }
-        if let Some(v) = doc.manifest.hide_icon {
-            m.insert("hideIcon".into(), Value::Bool(v));
+        if raw.present_keys.contains("charx.module.hideIcon") {
+            if let Some(v) = doc.manifest.hide_icon {
+                m.insert("hideIcon".into(), Value::Bool(v));
+            } else {
+                m.remove("hideIcon");
+            }
         } else {
             m.remove("hideIcon");
         }
-        if !doc.toggles.is_empty() || raw.present_keys.contains("charx.module.customModuleToggle") {
+        if raw.present_keys.contains("charx.module.customModuleToggle") {
             m.insert(
                 "customModuleToggle".into(),
                 Value::String(doc.toggles.clone()),

@@ -168,7 +168,7 @@ fn is_benign_empty_default(key: &str, val: &Value) -> bool {
         (
             "flag" | "secondkey" | "comment" | "creator" | "character_version" | "mes_example"
             | "creator_notes" | "post_history_instructions" | "backgroundHTML"
-            | "defaultVariables" | "customModuleToggle" | "backgroundEmbedding" | "folder"
+            | "defaultVariables" | "customModuleToggle" | "toggles" | "backgroundEmbedding" | "folder"
             | "text" | "innerFormat",
             Value::String(s),
         ) => s.is_empty(),
@@ -183,7 +183,8 @@ fn is_benign_empty_default(key: &str, val: &Value) -> bool {
             Value::Array(a),
         ) => a.is_empty(),
         (
-            "ableFlag" | "alwaysActive" | "selective" | "useRegex" | "lowLevelAccess",
+            "ableFlag" | "alwaysActive" | "selective" | "useRegex" | "lowLevelAccess"
+            | "hideChatIcon",
             Value::Bool(false),
         ) => true,
         ("enabled" | "useProbability", Value::Bool(true)) => true,

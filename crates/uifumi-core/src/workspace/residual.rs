@@ -83,9 +83,21 @@ pub(crate) fn strip_promoted_charx(
                 "customScripts",
                 "triggerscript",
                 "virtualscript",
+                "lowLevelAccess",
+                "hideChatIcon",
             ] {
                 if risu.remove(key).is_some() {
                     present_keys.insert(format!("card.risuai.{key}"));
+                }
+            }
+            if risu.get("toggles").is_some_and(Value::is_string) {
+                risu.remove("toggles");
+                present_keys.insert("card.risuai.toggles".into());
+            }
+            if let Some(ns_val) = risu.remove("moduleNamespace") {
+                present_keys.insert("card.risuai.moduleNamespace".into());
+                if ns_val.as_str() == Some("") {
+                    present_keys.insert("card.risuai.empty_moduleNamespace".into());
                 }
             }
         }

@@ -962,4 +962,125 @@ mod tests {
         let err = load_workspace(&fresh_mod).unwrap_err().to_string();
         assert!(err.contains("translation-guide.json"), "got: {err}");
     }
+
+    #[test]
+    fn charx_packs_toggles_and_low_level_access_into_card_risuai_extension_and_roundtrips() {
+        let stage = tempfile::tempdir().unwrap();
+        let fresh = stage.path().join("fresh_bot");
+        init_workspace(&fresh, ArtifactKind::Charx, "KaleidoTest").unwrap();
+
+        let mut doc = load_workspace(&fresh).unwrap();
+        doc.manifest.low_level_access = Some(true);
+        doc.manifest.hide_icon = Some(true);
+        doc.manifest.module_namespace = Some("kaleido-ns".into());
+        doc.toggles = "mk_hud=HUD=select=On,Off\n".into();
+        save_workspace(&fresh, &doc).unwrap();
+
+        let (_, _, packed) = pack_to_bytes(&fresh).unwrap();
+        let parsed = crate::codec_charx::parse_charx_bytes(&packed).unwrap();
+        let risu = parsed
+            .card
+            .pointer("/data/extensions/risuai")
+            .and_then(Value::as_object)
+            .expect("card.data.extensions.risuai must exist");
+        assert_eq!(
+            risu.get("toggles"),
+            Some(&Value::String("mk_hud=HUD=select=On,Off\n".into()))
+        );
+        assert_eq!(risu.get("lowLevelAccess"), Some(&Value::Bool(true)));
+        assert_eq!(risu.get("hideChatIcon"), Some(&Value::Bool(true)));
+        assert_eq!(
+            risu.get("moduleNamespace"),
+            Some(&Value::String("kaleido-ns".into()))
+        );
+        let embedded_mod = parsed
+            .module_json
+            .as_ref()
+            .and_then(|v| v.get("module"))
+            .and_then(Value::as_object)
+            .expect("embedded module");
+        assert!(!embedded_mod.contains_key("customModuleToggle"));
+        assert!(!embedded_mod.contains_key("lowLevelAccess"));
+
+        let doc_rep =
+            crate::doctor::verify_archive_bytes_roundtrip("charx", "kaleido.charx", &packed)
+                .unwrap();
+        assert!(doc_rep.ok, "fresh charx doctor drifts: {:?}", doc_rep.drifts);
+
+        // Unpack RisuAI-native charx, clear toggles, and ensure cleared toggle does not resurrect.
+        let unpacked = stage.path().join("unpacked_bot");
+        unpack_bytes_to_dir("charx", "kaleido", &packed, &unpacked).unwrap();
+        let mut loaded = load_workspace(&unpacked).unwrap();
+        assert_eq!(loaded.toggles, "mk_hud=HUD=select=On,Off\n");
+        assert_eq!(loaded.manifest.low_level_access, Some(true));
+        assert_eq!(loaded.manifest.hide_icon, Some(true));
+        assert_eq!(loaded.manifest.module_namespace.as_deref(), Some("kaleido-ns"));
+
+        loaded.toggles.clear();
+        loaded.manifest.low_level_access = Some(false);
+        save_workspace(&unpacked, &loaded).unwrap();
+        let (_, _, repacked) = pack_to_bytes(&unpacked).unwrap();
+        let reparsed = crate::codec_charx::parse_charx_bytes(&repacked).unwrap();
+        assert_eq!(
+            reparsed.card.pointer("/data/extensions/risuai/toggles"),
+            Some(&Value::String(String::new()))
+        );
+        assert_eq!(
+            reparsed
+                .card
+                .pointer("/data/extensions/risuai/lowLevelAccess"),
+            Some(&Value::Bool(false))
+        );
+
+        // Legacy unpacked workspace where raw.json kept residual card.extensions.risuai.lowLevelAccess
+        // and present_keys only listed charx.module.lowLevelAccess (no card.risuai.lowLevelAccess).
+        let legacy_ws = stage.path().join("legacy_ws");
+        init_workspace(&legacy_ws, ArtifactKind::Charx, "LegacyBot").unwrap();
+        let legacy_raw = json!({
+            "residual_version": RESIDUAL_FORMAT_VERSION,
+            "kind": "charx",
+            "card": {
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "extensions": {
+                        "risuai": {
+                            "lowLevelAccess": false,
+                            "toggles": ""
+                        }
+                    }
+                }
+            },
+            "module_json": {
+                "type": "risuModule",
+                "module": { "id": "legacy-1", "name": "LegacyBot Module", "description": "", "assets": [] }
+            },
+            "present_keys": [
+                "charx.has_module",
+                "charx.module.lowLevelAccess"
+            ]
+        });
+        fs::create_dir_all(legacy_ws.join(".uifumi")).unwrap();
+        fs::write(
+            legacy_ws.join(".uifumi/raw.json"),
+            serde_json::to_string_pretty(&legacy_raw).unwrap(),
+        )
+        .unwrap();
+        let mut legacy_doc = load_workspace(&legacy_ws).unwrap();
+        legacy_doc.manifest.low_level_access = Some(true);
+        legacy_doc.toggles = "mode=Mode=select=A,B\n".into();
+        save_workspace(&legacy_ws, &legacy_doc).unwrap();
+        let (_, _, legacy_packed) = pack_to_bytes(&legacy_ws).unwrap();
+        let legacy_parsed = crate::codec_charx::parse_charx_bytes(&legacy_packed).unwrap();
+        assert_eq!(
+            legacy_parsed
+                .card
+                .pointer("/data/extensions/risuai/lowLevelAccess"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            legacy_parsed.card.pointer("/data/extensions/risuai/toggles"),
+            Some(&Value::String("mode=Mode=select=A,B\n".into()))
+        );
+    }
 }
