@@ -418,13 +418,37 @@ pub(crate) fn check_toggles_and_variables(
     findings: &mut Vec<DiagnosticFinding>,
 ) {
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut open_group: Option<(usize, String)> = None;
     for (idx, raw) in toggles.replace("\r\n", "\n").lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
         let line_no = idx + 1;
-        if line == "==groupEnd" || line == "==divider" || toggle_structural_re().is_match(line) {
+        if line == "==groupEnd" {
+            open_group = None;
+            continue;
+        }
+        if line == "==divider" {
+            continue;
+        }
+        if toggle_structural_re().is_match(line) {
+            if line.ends_with("=group") {
+                if let Some((prev_line, prev_raw)) = open_group.replace((line_no, line.to_string()))
+                {
+                    findings.push(DiagnosticFinding {
+                        section: "toggles".into(),
+                        code: "toggles.unclosed-group".into(),
+                        severity: Severity::Warning,
+                        file: "toggles.txt".into(),
+                        line: prev_line,
+                        column: 1,
+                        message: format!(
+                            "toggles.txt의 그룹 '{prev_raw}'이(가) 다음 그룹 전에 '==groupEnd'로 닫히지 않았습니다."
+                        ),
+                    });
+                }
+            }
             continue;
         }
         let parts: Vec<&str> = line.split('=').collect();
@@ -501,6 +525,20 @@ pub(crate) fn check_toggles_and_variables(
                 });
             }
         }
+    }
+
+    if let Some((open_line, open_raw)) = open_group {
+        findings.push(DiagnosticFinding {
+            section: "toggles".into(),
+            code: "toggles.unclosed-group".into(),
+            severity: Severity::Warning,
+            file: "toggles.txt".into(),
+            line: open_line,
+            column: 1,
+            message: format!(
+                "toggles.txt의 그룹 '{open_raw}'이(가) '==groupEnd'로 닫히지 않았습니다. 템플릿 결합 시 후속 토글이 흡수되지 않도록 끝에 '==groupEnd'를 추가하세요."
+            ),
+        });
     }
 
     for (idx, raw) in variables.replace("\r\n", "\n").lines().enumerate() {
@@ -978,5 +1016,58 @@ pub(crate) fn check_raw_sidecar_rules(
         if let Some(tg) = mod_tg.filter(|v| v.is_object()) {
             check_translation_guide_value(tg, ".uifumi/raw.json", false, findings);
         }
+    }
+}
+
+pub(crate) fn check_charx_legacy_module_fields(
+    doc: &WorkspaceDocument,
+    raw: &RawSidecar,
+    findings: &mut Vec<DiagnosticFinding>,
+) {
+    if doc.kind != ArtifactKind::Charx {
+        return;
+    }
+    let residual_risuai = raw
+        .card
+        .as_ref()
+        .and_then(|c| c.get("data").or(Some(c)))
+        .and_then(|d| d.get("extensions"))
+        .and_then(|e| e.get("risuai"))
+        .and_then(|r| r.as_object());
+    let has_residual_toggles = residual_risuai
+        .and_then(|r| r.get("toggles"))
+        .is_some_and(serde_json::Value::is_string);
+    let has_residual_lla = residual_risuai.is_some_and(|r| r.contains_key("lowLevelAccess"));
+
+    if !doc.toggles.trim().is_empty()
+        && raw.present_keys.contains("charx.module.customModuleToggle")
+        && !raw.present_keys.contains("card.risuai.toggles")
+        && !has_residual_toggles
+    {
+        findings.push(DiagnosticFinding {
+            section: "toggles".into(),
+            code: "charx.legacy-module-only-toggles".into(),
+            severity: Severity::Warning,
+            file: "toggles.txt".into(),
+            line: 1,
+            column: 1,
+            message: ".uifumi/raw.json이 레거시 module.risum 전용 customModuleToggle 레이아웃으로 고정돼 있어 card.data.extensions.risuai.toggles에 기록되지 않습니다(RisuAI·PocketRisu가 .charx 임포트 시 무시함).".into(),
+        });
+    }
+
+    if doc.manifest.low_level_access == Some(true)
+        && raw.present_keys.contains("charx.module.lowLevelAccess")
+        && !raw.present_keys.contains("card.risuai.lowLevelAccess")
+        && !has_residual_lla
+    {
+        findings.push(DiagnosticFinding {
+            section: "manifest".into(),
+            code: "charx.legacy-module-only-low-level-access".into(),
+            severity: Severity::Warning,
+            file: "uifumi.yaml".into(),
+            line: 1,
+            column: 1,
+            message: ".uifumi/raw.json이 레거시 module.risum 전용 lowLevelAccess 레이아웃으로 고정돼 있어 card.data.extensions.risuai.lowLevelAccess에 기록되지 않습니다(RisuAI·PocketRisu·Uimori가 .charx 임포트 시 무시함).".into(),
+        });
     }
 }

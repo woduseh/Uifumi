@@ -2,9 +2,9 @@ use crate::{
     cbs::{analyze_cbs, Severity},
     codec_charx::normalize_regex_type,
     diagnose_rules::{
-        check_background_html_rules, check_lore_hygiene, check_lore_order_dangling_folders,
-        check_raw_sidecar_rules, check_regex_runtime_rules, check_toggles_and_variables,
-        check_translation_guide_value,
+        check_background_html_rules, check_charx_legacy_module_fields, check_lore_hygiene,
+        check_lore_order_dangling_folders, check_raw_sidecar_rules, check_regex_runtime_rules,
+        check_toggles_and_variables, check_translation_guide_value,
     },
     lua_analysis::{analyze_lua_detailed, LuaVarWritePattern},
     simulate::{
@@ -727,6 +727,7 @@ pub fn diagnose_workspace(workspace_dir: &Path) -> Result<DiagnosisReport> {
     let raw = read_raw_sidecar(workspace_dir);
     let mut sidecar_findings = Vec::new();
     check_raw_sidecar_rules(doc.kind, &raw, &mut sidecar_findings);
+    check_charx_legacy_module_fields(&doc, &raw, &mut sidecar_findings);
     check_lore_order_dangling_folders(workspace_dir, &mut sidecar_findings);
     if !sidecar_findings.is_empty() {
         report.findings.extend(sidecar_findings);
@@ -2291,5 +2292,57 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "manifest.invalid-uimori-kind" && f.file == "uifumi.yaml"));
+    }
+
+    #[test]
+    fn diagnoses_unclosed_toggle_groups_and_legacy_module_only_charx_fields() {
+        let mut doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            toggles: "=First=group\na=A\n=Second=group\nb=B\n".into(),
+            ..Default::default()
+        };
+        let rep = diagnose_document(&doc);
+        let unclosed: Vec<usize> = rep
+            .findings
+            .iter()
+            .filter(|f| f.code == "toggles.unclosed-group" && f.severity == Severity::Warning)
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(unclosed, vec![1, 3]);
+
+        doc.toggles = "=Closed=group\na=A\n==groupEnd\n".into();
+        let closed_rep = diagnose_document(&doc);
+        assert!(!closed_rep
+            .findings
+            .iter()
+            .any(|f| f.code == "toggles.unclosed-group"));
+
+        doc.manifest.low_level_access = Some(true);
+        let mut legacy_raw = crate::workspace::RawSidecar {
+            kind: Some(ArtifactKind::Charx),
+            ..Default::default()
+        };
+        legacy_raw
+            .present_keys
+            .insert("charx.module.customModuleToggle".into());
+        legacy_raw
+            .present_keys
+            .insert("charx.module.lowLevelAccess".into());
+
+        let mut legacy_findings = Vec::new();
+        check_charx_legacy_module_fields(&doc, &legacy_raw, &mut legacy_findings);
+        assert!(legacy_findings
+            .iter()
+            .any(|f| f.code == "charx.legacy-module-only-toggles" && f.severity == Severity::Warning));
+        assert!(legacy_findings.iter().any(|f| {
+            f.code == "charx.legacy-module-only-low-level-access" && f.severity == Severity::Warning
+        }));
+
+        legacy_raw.card = Some(serde_json::json!({
+            "data": { "extensions": { "risuai": { "toggles": "", "lowLevelAccess": false } } }
+        }));
+        let mut promoted_findings = Vec::new();
+        check_charx_legacy_module_fields(&doc, &legacy_raw, &mut promoted_findings);
+        assert!(promoted_findings.is_empty());
     }
 }
