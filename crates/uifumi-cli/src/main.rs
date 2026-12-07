@@ -230,7 +230,10 @@ enum Commands {
         /// 로어북 스캔 대화 깊이 (기본 10)
         #[arg(long)]
         scan_depth: Option<usize>,
-        /// 로어북 재귀 스캔 비활성화
+        /// 로어북 재귀 스캔 활성화 (기본 비활성화)
+        #[arg(long, conflicts_with = "no_recursion")]
+        recursion: bool,
+        /// 로어북 재귀 스캔 비활성화 (기본값, 하위 호환용)
         #[arg(long)]
         no_recursion: bool,
         /// 결정적 랜덤·주사위·로어북 확률용 시드
@@ -795,6 +798,7 @@ fn main() -> ExitCode {
             persona,
             author_note,
             scan_depth,
+            recursion,
             no_recursion,
             seed,
             history,
@@ -822,7 +826,7 @@ fn main() -> ExitCode {
                     persona_prompt: persona,
                     author_note,
                     scan_depth,
-                    enable_recursion: !no_recursion,
+                    enable_recursion: recursion && !no_recursion,
                     seed,
                 };
                 simulate_workspace(&workspace_dir, &req).map_err(|e| e.to_string())
@@ -1127,6 +1131,7 @@ mod tests {
                 persona,
                 author_note,
                 scan_depth,
+                recursion,
                 no_recursion,
                 seed,
                 prompt_id,
@@ -1136,6 +1141,7 @@ mod tests {
                 assert_eq!(persona.as_deref(), Some("Traveler"));
                 assert_eq!(author_note.as_deref(), Some("Keep tense"));
                 assert_eq!(scan_depth, Some(4));
+                assert!(!recursion);
                 assert!(no_recursion);
                 assert_eq!(seed, Some(42));
                 assert_eq!(prompt_id.as_deref(), Some("p_core"));
@@ -1146,6 +1152,37 @@ mod tests {
             }
             _ => panic!("expected simulate command"),
         }
+
+        let sim_default = Cli::try_parse_from(["uifumi", "simulate", "./ws"]).unwrap();
+        match sim_default.command {
+            Commands::Simulate {
+                recursion,
+                no_recursion,
+                ..
+            } => {
+                assert!(!recursion);
+                assert!(!no_recursion);
+            }
+            _ => panic!("expected simulate command"),
+        }
+
+        let sim_rec = Cli::try_parse_from(["uifumi", "simulate", "./ws", "--recursion"]).unwrap();
+        match sim_rec.command {
+            Commands::Simulate {
+                recursion,
+                no_recursion,
+                ..
+            } => {
+                assert!(recursion);
+                assert!(!no_recursion);
+            }
+            _ => panic!("expected simulate command"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["uifumi", "simulate", "./ws", "--recursion", "--no-recursion"])
+                .is_err()
+        );
 
         let pull_alias = Cli::try_parse_from([
             "uifumi",

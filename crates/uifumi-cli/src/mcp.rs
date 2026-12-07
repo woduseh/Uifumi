@@ -197,7 +197,7 @@ fn risu_simulate_tool() -> Value {
                 "persona_prompt": { "type": "string", "description": "유저 페르소나 프롬프트({{persona}}·프롬프트 컴파일용)" },
                 "author_note": { "type": "string", "description": "작가 노트 프롬프트" },
                 "scan_depth": { "type": "integer", "description": "로어북 키워드 스캔 대화 깊이 (기본 10)" },
-                "enable_recursion": { "type": "boolean", "description": "로어북 재귀 스캔 활성화 여부 (기본 true)" },
+                "enable_recursion": { "type": "boolean", "description": "로어북 재귀 스캔 활성화 여부 (기본 false)" },
                 "seed": { "type": "integer", "description": "결정적 주사위·랜덤·로어북 확률용 시드 (기본 0)" },
                 "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs)까지 모두 포함할지 여부 (기본 false)" },
                 "suite_path": { "type": "string", "description": "action=test 시 특정 스위트 YAML 파일 또는 폴더 경로 (생략 시 .uifumi/tests/*.yaml 자동 탐색)" },

@@ -1060,7 +1060,7 @@ pub struct SimulateOpRequest {
     pub author_note: Option<String>,
     #[serde(default)]
     pub scan_depth: Option<usize>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enable_recursion: bool,
     #[serde(default)]
     pub seed: Option<u64>,
