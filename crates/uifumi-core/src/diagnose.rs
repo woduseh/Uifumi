@@ -373,7 +373,9 @@ fn check_illustration_profiles(
     ];
     const ALLOWED_PARTS_KEYS: &[&str] = &["head", "top", "bottom", "legs", "feet"];
 
-    if profiles.len() > 32 {
+    const MAX_ILLUSTRATION_PROFILES: usize = 256;
+
+    if profiles.len() > MAX_ILLUSTRATION_PROFILES {
         findings.push(DiagnosticFinding {
             section: "illustration_profiles".into(),
             code: "illustration-profiles.invalid-schema".into(),
@@ -382,7 +384,7 @@ fn check_illustration_profiles(
             line: 1,
             column: 1,
             message: format!(
-                "우이모리 인물 외형 프로필은 최대 32개까지만 허용됩니다(현재 {}개).",
+                "우이모리 인물 외형 프로필은 최대 {MAX_ILLUSTRATION_PROFILES}개까지만 허용됩니다(현재 {}개).",
                 profiles.len()
             ),
         });
@@ -1973,6 +1975,36 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "illustration-profiles.unknown-active-outfit"));
+
+        let make_profiles = |count: usize| -> Vec<serde_json::Value> {
+            (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "id": format!("char_{i}"),
+                        "name": format!("인물 {i}"),
+                        "appearance": "black hair, red eyes"
+                    })
+                })
+                .collect()
+        };
+        let at_limit_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            illustration_profiles: Some(make_profiles(256)),
+            ..Default::default()
+        };
+        let at_limit_rep = diagnose_document(&at_limit_doc);
+        assert!(at_limit_rep.ok, "findings={:?}", at_limit_rep.findings);
+
+        let over_limit_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            illustration_profiles: Some(make_profiles(257)),
+            ..Default::default()
+        };
+        let over_limit_rep = diagnose_document(&over_limit_doc);
+        assert!(!over_limit_rep.ok);
+        assert!(over_limit_rep.findings.iter().any(|f| {
+            f.code == "illustration-profiles.invalid-schema" && f.message.contains("256")
+        }));
     }
 
     #[test]
