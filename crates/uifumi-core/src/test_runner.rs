@@ -255,7 +255,7 @@ fn run_single_scenario(
         .clone()
         .unwrap_or_else(|| "User".to_string());
     let base_run_lua = scenario.run_lua.unwrap_or(true);
-    let base_recursion = scenario.enable_recursion.unwrap_or(true);
+    let base_recursion = scenario.enable_recursion.unwrap_or(false);
 
     let mut turn_reports = Vec::with_capacity(scenario.turns.len());
     let mut passed_turns = 0usize;

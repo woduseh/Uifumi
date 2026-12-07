@@ -80,7 +80,7 @@ pub struct SimulateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub scan_depth: Option<usize>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub enable_recursion: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,7 +104,7 @@ impl Default for SimulateRequest {
             persona_prompt: None,
             author_note: None,
             scan_depth: None,
-            enable_recursion: true,
+            enable_recursion: false,
             seed: None,
         }
     }
@@ -2571,6 +2571,25 @@ mod tests {
         let names: Vec<&str> = res.active_lore.iter().map(|l| l.comment.as_str()).collect();
         assert_eq!(names, vec!["Tower", "Dragon"]);
         assert!(res.active_lore[1].reason.starts_with("recursion(1):"));
+
+        let default_req: SimulateRequest = serde_json::from_str("{}").unwrap();
+        assert!(!default_req.enable_recursion);
+        assert!(!SimulateRequest::default().enable_recursion);
+        let default_res = simulate_document(
+            &doc,
+            &SimulateRequest {
+                message: "Let us enter the tower".into(),
+                scan_depth: Some(2),
+                seed: Some(7),
+                ..Default::default()
+            },
+        );
+        let default_names: Vec<&str> = default_res
+            .active_lore
+            .iter()
+            .map(|l| l.comment.as_str())
+            .collect();
+        assert_eq!(default_names, vec!["Tower"]);
 
         let depth_idx = res
             .compiled_messages
