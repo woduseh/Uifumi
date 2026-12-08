@@ -128,8 +128,8 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
           <h2>외부 AI 에이전트(MCP) 연결</h2>
           <p>
             파일 읽기와 수정은 에이전트의 기본 파일 도구가 처리하고, Uifumi MCP 서버는
-            해체·제본·정적 진단·시뮬레이션·에셋 최적화·Danbooru 태그 검색 6가지 도메인 작업만 가볍게
-            담당합니다.
+            해체·제본·정적 진단·변수 리팩터링·시뮬레이션·에셋 관리·Danbooru 태그 검색 7가지 도메인
+            작업만 가볍게 담당합니다.
           </p>
 
           <div className="code-block-box">
@@ -161,21 +161,29 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
               <tr>
                 <td className="mono-cell">risu_diagnose</td>
                 <td>
-                  정적 진단(CBS·Lua·정규식·에셋·변수), 무손실 왕복 검증, 구조 비교, 전역 변수명 변경
+                  읽기 전용 공방 구조 요약(inspect), 정적 진단(CBS·Lua·정규식·에셋·변수), 무손실
+                  왕복 검증, 통합 감사, 구조 비교
+                </td>
+              </tr>
+              <tr>
+                <td className="mono-cell">risu_refactor</td>
+                <td>
+                  공방 전체(variables·toggles·CBS·정규식·Lua AST·트리거)의 변수명 안전 일괄 변경 및
+                  dry_run 사전 확인
                 </td>
               </tr>
               <tr>
                 <td className="mono-cell">risu_simulate</td>
                 <td>
-                  .charx/.risum/.risup Lua·로어북·CBS·정규식 결과 및 추정 토큰 수 단건·다중 조건
-                  시뮬레이션
+                  .charx/.risum/.risup Lua·로어북·CBS·정규식 결과(단건·배치·단일 정규식) 및 멀티턴
+                  시나리오 테스트 실행
                 </td>
               </tr>
               <tr>
                 <td className="mono-cell">risu_assets</td>
                 <td>
-                  에셋 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제, 이미지 출력 규칙
-                  분석·반영
+                  에셋 조회·썸네일 이미지 프리뷰·입고·WebP 최적화·이름 변경(본문 참조 자동
+                  갱신)·삭제, 출력 규칙 마법사
                 </td>
               </tr>
               <tr>

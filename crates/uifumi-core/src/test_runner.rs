@@ -33,6 +33,7 @@ where
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnExpectation {
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
     pub vars: BTreeMap<String, String>,
@@ -59,6 +60,7 @@ pub struct TurnExpectation {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -81,6 +83,7 @@ pub struct TestTurn {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestScenario {
     #[serde(default)]
     pub name: String,

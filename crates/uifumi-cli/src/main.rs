@@ -529,6 +529,7 @@ fn main() -> ExitCode {
                 source_path: Some(input.to_string_lossy().to_string()),
                 target_dir: Some(target_dir.to_string_lossy().to_string()),
                 verify,
+                overwrite: true,
                 ..Default::default()
             };
             uifumi_core::ops::execute_unpack_op(req, |url, tok, env| {
