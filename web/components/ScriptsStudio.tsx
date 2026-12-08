@@ -29,6 +29,7 @@ interface ScriptsStudioProps {
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
   onJumpFile: (file: string, line?: number) => void;
+  onNotifyUndo?: (text: string, onUndo: () => void) => void;
 }
 
 export function ScriptsStudio({
@@ -38,6 +39,7 @@ export function ScriptsStudio({
   onChange,
   varReferences,
   onJumpFile,
+  onNotifyUndo,
 }: ScriptsStudioProps) {
   const hasLua = doc.kind !== 'risup';
   const [subTab, setSubTab] = useState<'regex' | 'lua'>(
@@ -156,6 +158,8 @@ export function ScriptsStudio({
   };
 
   const removeLua = (idx: number) => {
+    const removed = doc.lua_triggers[idx];
+    if (!removed) return;
     const nextLen = doc.lua_triggers.length - 1;
     onChange((prev) => ({
       ...prev,
@@ -167,6 +171,17 @@ export function ScriptsStudio({
       if (cur > idx) return cur - 1;
       return cur;
     });
+    onNotifyUndo?.(
+      `Lua 트리거 '${removed.name || `script_${idx + 1}`}'을(를) 삭제했습니다.`,
+      () => {
+        onChange((prev) => {
+          const copy = [...prev.lua_triggers];
+          copy.splice(Math.min(idx, copy.length), 0, removed);
+          return { ...prev, lua_triggers: copy };
+        });
+        setSelectedLua(idx);
+      },
+    );
   };
 
   const updateActiveLua = (patch: Partial<LuaTriggerItem>) => {
@@ -241,6 +256,8 @@ export function ScriptsStudio({
   };
 
   const removeRegex = (idx: number) => {
+    const removed = doc.regex_scripts[idx];
+    if (!removed) return;
     const nextLen = doc.regex_scripts.length - 1;
     onChange((prev) => ({
       ...prev,
@@ -251,6 +268,14 @@ export function ScriptsStudio({
       if (cur === idx) return Math.min(idx, nextLen - 1);
       if (cur > idx) return cur - 1;
       return cur;
+    });
+    onNotifyUndo?.(`정규식 규칙 '${removed.comment || '이름 없음'}'을(를) 삭제했습니다.`, () => {
+      onChange((prev) => {
+        const copy = [...prev.regex_scripts];
+        copy.splice(Math.min(idx, copy.length), 0, removed);
+        return { ...prev, regex_scripts: copy };
+      });
+      setSelectedRegex(idx);
     });
   };
 

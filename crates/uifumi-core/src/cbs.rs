@@ -235,7 +235,13 @@ fn is_else_tag(trimmed_inner: &str) -> bool {
             .unwrap_or(false)
 }
 
+const MAX_CBS_PARSE_DEPTH: usize = 64;
+
 pub fn split_segments(text: &str, range: Span) -> Vec<MacroSegment> {
+    split_segments_depth(text, range, 0)
+}
+
+fn split_segments_depth(text: &str, range: Span, depth_level: usize) -> Vec<MacroSegment> {
     let slice = range.slice(text);
     let bytes = slice.as_bytes();
     let len = bytes.len();
@@ -271,7 +277,7 @@ pub fn split_segments(text: &str, range: Span) -> Vec<MacroSegment> {
         .into_iter()
         .map(|sp| MacroSegment {
             span: sp,
-            nodes: parse_range(text, sp),
+            nodes: parse_range(text, sp, depth_level + 1),
         })
         .collect()
 }
@@ -384,7 +390,14 @@ fn scan_block_extent(
     }
 }
 
-fn parse_range(text: &str, range: Span) -> Vec<CbsNode> {
+fn parse_range(text: &str, range: Span, depth_level: usize) -> Vec<CbsNode> {
+    if depth_level >= MAX_CBS_PARSE_DEPTH {
+        return if range.end > range.start {
+            vec![CbsNode::Text { span: range }]
+        } else {
+            Vec::new()
+        };
+    }
     let bytes = text.as_bytes();
     let limit = range.end;
     let mut nodes = Vec::new();
@@ -478,9 +491,11 @@ fn parse_range(text: &str, range: Span) -> Vec<CbsNode> {
             if let Some((kind, raw_head)) = classify_block_opener(trimmed) {
                 let allow_else = matches!(kind.as_str(), "when" | "if");
                 let extent = scan_block_extent(text, close_end, limit, &kind, allow_else);
-                let header_segments = split_segments(text, inner_span);
-                let then_body = parse_range(text, extent.then_span);
-                let else_body = extent.else_body_span.map(|sp| parse_range(text, sp));
+                let header_segments = split_segments_depth(text, inner_span, depth_level + 1);
+                let then_body = parse_range(text, extent.then_span, depth_level + 1);
+                let else_body = extent
+                    .else_body_span
+                    .map(|sp| parse_range(text, sp, depth_level + 1));
                 nodes.push(CbsNode::Block {
                     kind,
                     raw_head,
@@ -499,7 +514,7 @@ fn parse_range(text: &str, range: Span) -> Vec<CbsNode> {
                 continue;
             }
 
-            let segments = split_segments(text, inner_span);
+            let segments = split_segments_depth(text, inner_span, depth_level + 1);
             nodes.push(CbsNode::Macro {
                 span: open_span,
                 inner_span,
@@ -525,6 +540,7 @@ pub fn parse_cbs_cst(text: &str) -> Vec<CbsNode> {
             start: 0,
             end: text.len(),
         },
+        0,
     )
 }
 

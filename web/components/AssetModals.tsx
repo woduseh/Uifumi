@@ -157,3 +157,46 @@ export function AssetWizardModal({
     </Modal>
   );
 }
+
+interface AssetDeleteModalProps {
+  asset: AssetEntry;
+  busy: boolean;
+  onConfirm: () => Promise<void>;
+  onClose: () => void;
+}
+
+export function AssetDeleteModal({ asset, busy, onConfirm, onClose }: AssetDeleteModalProps) {
+  return (
+    <Modal
+      title="에셋 삭제"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="btn-ghost" onClick={onClose}>
+            취소
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            style={{ background: 'var(--danger)', borderColor: 'var(--danger)' }}
+            disabled={busy}
+            onClick={() => void onConfirm()}
+          >
+            {busy ? '삭제 중...' : '영구 삭제'}
+          </button>
+        </>
+      }
+    >
+      <p style={{ margin: 0 }}>
+        <strong>
+          {asset.name}.{asset.ext}
+        </strong>{' '}
+        파일을 공방 디스크에서 영구 삭제합니다.
+      </p>
+      <p style={{ margin: 0, color: 'var(--ink-muted)', fontSize: 13 }}>
+        경로: <code>{asset.path}</code> (본문의 <code>{`{{raw::${asset.name}}}`}</code> 참조는
+        자동으로 제거되지 않습니다.)
+      </p>
+    </Modal>
+  );
+}

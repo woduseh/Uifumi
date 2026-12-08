@@ -33,6 +33,7 @@ interface LorebookStudioProps {
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
   onJumpFile: (file: string, line?: number) => void;
+  onNotifyUndo?: (text: string, onUndo: () => void) => void;
 }
 
 const LORE_ROW_HEIGHT = 58;
@@ -61,6 +62,7 @@ export function LorebookStudio({
   onChange,
   varReferences,
   onJumpFile,
+  onNotifyUndo,
 }: LorebookStudioProps) {
   const [query, setQuery] = useState('');
   const [propsOpen, setPropsOpen] = useState(true);
@@ -257,6 +259,8 @@ export function LorebookStudio({
   };
 
   const removeItem = (idx: number) => {
+    const removed = doc.lorebook[idx];
+    if (!removed) return;
     const nextLen = doc.lorebook.length - 1;
     onChange((prev) => ({
       ...prev,
@@ -267,6 +271,15 @@ export function LorebookStudio({
       if (cur === idx) return Math.min(idx, nextLen - 1);
       if (cur > idx) return cur - 1;
       return cur;
+    });
+    const label = removed.comment || (removed.mode === 'folder' ? '폴더' : '항목');
+    onNotifyUndo?.(`로어북 '${label}'을(를) 삭제했습니다.`, () => {
+      onChange((prev) => {
+        const copy = [...prev.lorebook];
+        copy.splice(Math.min(idx, copy.length), 0, removed);
+        return { ...prev, lorebook: copy };
+      });
+      setSelectedIdx(idx);
     });
   };
 

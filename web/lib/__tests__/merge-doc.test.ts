@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ROOT_FIELD_KEYS, type RootTextFieldKey } from '../doc-diff';
-import { mergeExternalWorkspace } from '../merge-doc';
+import { mergeAcceptedDiskPaths, mergeExternalWorkspace } from '../merge-doc';
 import type { LorebookItem, RootTextField, WorkspaceDocument } from '../types';
 
 function makeDoc(overrides: Partial<WorkspaceDocument> = {}): WorkspaceDocument {
@@ -150,5 +150,36 @@ describe('mergeExternalWorkspace', () => {
       expect(conflictMerge.merged[key]).toBe(`gui_${field}`);
       expect(conflictMerge.conflicts.length).toBe(1);
     }
+  });
+});
+
+describe('mergeAcceptedDiskPaths', () => {
+  it('replaces only accepted conflict paths without wiping unrelated unsaved edits', () => {
+    const current = makeDoc({
+      description: 'unsaved local desc',
+      first_message: 'local conflicted greeting',
+      lorebook: [makeLore('a', 'local conflicted A'), makeLore('b', 'unsaved local B')],
+    });
+    const disk = makeDoc({
+      description: 'disk old desc',
+      first_message: 'disk greeting',
+      lorebook: [makeLore('a', 'disk A'), makeLore('b', 'disk old B')],
+    });
+
+    const partial = mergeAcceptedDiskPaths(current, disk, ['lorebook/a.md']);
+    expect(partial.description).toBe('unsaved local desc');
+    expect(partial.first_message).toBe('local conflicted greeting');
+    expect(partial.lorebook.map((l) => [l.id, l.content])).toEqual([
+      ['a', 'disk A'],
+      ['b', 'unsaved local B'],
+    ]);
+  });
+
+  it('restores locally deleted items and drops disk-deleted items when accepted', () => {
+    const current = makeDoc({ lorebook: [makeLore('a', 'local A')] });
+    const disk = makeDoc({ lorebook: [makeLore('b', 'disk B')] });
+
+    const next = mergeAcceptedDiskPaths(current, disk, ['lorebook/a.md', 'lorebook/b.md']);
+    expect(next.lorebook.map((l) => [l.id, l.content])).toEqual([['b', 'disk B']]);
   });
 });

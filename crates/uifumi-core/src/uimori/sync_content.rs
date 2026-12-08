@@ -343,6 +343,7 @@ fn sync_content_assets_in_place(
                     let agent: Agent = Agent::config_builder()
                         .tls_config(tls_config)
                         .http_status_as_error(false)
+                        .max_redirects(0)
                         .timeout_connect(Some(Duration::from_secs(10)))
                         .timeout_global(Some(Duration::from_secs(120)))
                         .build()

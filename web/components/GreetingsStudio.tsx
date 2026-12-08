@@ -17,6 +17,7 @@ interface GreetingsStudioProps {
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
   onJumpFile: (file: string, line?: number) => void;
+  onNotifyUndo?: (text: string, onUndo: () => void) => void;
 }
 
 export function GreetingsStudio({
@@ -29,6 +30,7 @@ export function GreetingsStudio({
   onChange,
   varReferences,
   onJumpFile,
+  onNotifyUndo,
 }: GreetingsStudioProps) {
   const safeIdx = selectedIdx >= 0 && selectedIdx < doc.greetings.length ? selectedIdx : -1;
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -88,6 +90,8 @@ export function GreetingsStudio({
   };
 
   const removeGreeting = (idx: number) => {
+    const removed = doc.greetings[idx];
+    if (!removed) return;
     const nextLen = doc.greetings.length - 1;
     onChange((prev) => ({
       ...prev,
@@ -98,6 +102,15 @@ export function GreetingsStudio({
     } else if (safeIdx > idx) {
       onSelectIdx(safeIdx - 1);
     }
+    const label = removed.title || `인사말 #${idx + 2}`;
+    onNotifyUndo?.(`'${label}'을(를) 삭제했습니다.`, () => {
+      onChange((prev) => {
+        const copy = [...prev.greetings];
+        copy.splice(Math.min(idx, copy.length), 0, removed);
+        return { ...prev, greetings: copy };
+      });
+      onSelectIdx(idx);
+    });
   };
 
   const activeAlt = safeIdx >= 0 ? doc.greetings[safeIdx] : null;

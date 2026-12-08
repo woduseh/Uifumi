@@ -2,7 +2,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
@@ -57,13 +57,7 @@ fn is_mutating_command(cmd: &str, params: &Value) -> bool {
         | "rename_variable"
         | "pull_from_uimori"
         | "open_archive_unpack"
-        | "init_new_workspace"
-        | "import_asset_files"
-        | "import_asset_bytes"
-        | "rename_asset"
-        | "delete_asset"
-        | "optimize_webp"
-        | "apply_asset_wizard" => true,
+        | "init_new_workspace" => true,
         "patch_workspace" => params.get("save").and_then(|v| v.as_bool()).unwrap_or(false),
         "manage_assets" => !matches!(
             params.get("action").and_then(|v| v.as_str()),
@@ -73,12 +67,14 @@ fn is_mutating_command(cmd: &str, params: &Value) -> bool {
     }
 }
 
+fn stop_watching(state: &WatcherState) {
+    let mut slot = state.watcher.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+}
+
 fn ensure_watching(app: &AppHandle, state: &WatcherState, workspace_dir: &str) {
     let root_canon = canonical_or_raw(Path::new(workspace_dir));
-    let mut slot = match state.watcher.lock() {
-        Ok(guard) => guard,
-        Err(_) => return,
-    };
+    let mut slot = state.watcher.lock().unwrap_or_else(|e| e.into_inner());
 
     if slot
         .as_ref()
@@ -181,6 +177,7 @@ async fn rpc_dispatch(
     let session = Arc::clone(&state.session);
     let self_writes = Arc::clone(&state.self_writes);
     let is_mutating = is_mutating_command(&cmd, &params);
+    let is_close = cmd == "close_workspace";
 
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let mut self_write_guard = if is_mutating {
@@ -203,6 +200,10 @@ async fn rpc_dispatch(
     })
     .await
     .map_err(|e| format!("백그라운드 작업 오류: {e}"))??;
+
+    if is_close {
+        stop_watching(&state);
+    }
 
     if let Some(dir) = outcome.opened_workspace {
         ensure_watching(&app, &state, &dir);
@@ -328,7 +329,7 @@ fn start_single_instance_listener(app: AppHandle) {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let mut line = String::new();
             let read_ok = {
-                let mut reader = BufReader::new(&stream);
+                let mut reader = BufReader::new((&stream).take(64 * 1024));
                 reader.read_line(&mut line).is_ok()
             };
             if !read_ok {
@@ -488,7 +489,7 @@ pub fn run() {
         .skip(1)
         .find_map(|arg| parse_uifumi_uri(&arg));
 
-    if initial_deep_link.is_some() && try_forward_to_existing_instance(initial_deep_link.as_ref()) {
+    if try_forward_to_existing_instance(initial_deep_link.as_ref()) {
         return;
     }
 
@@ -517,6 +518,8 @@ pub fn run() {
                             .status(200)
                             .header("Content-Type", mime)
                             .header("Cache-Control", "public, max-age=3600")
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Content-Security-Policy", "default-src 'none'; sandbox")
                             .body(bytes)
                             .unwrap_or_default();
                         responder.respond(resp);

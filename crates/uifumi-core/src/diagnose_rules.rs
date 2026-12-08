@@ -136,11 +136,17 @@ fn strip_css_comments_preserving_lines(css: &str) -> String {
     out
 }
 
+const MAX_CSS_RULE_DEPTH: usize = 64;
+
 fn walk_css_rules<'a>(
     clean: &'a str,
     base_line: usize,
+    depth_level: usize,
     out: &mut Vec<(&'a str, &'a str, usize)>,
 ) {
+    if depth_level >= MAX_CSS_RULE_DEPTH {
+        return;
+    }
     let bytes = clean.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -226,7 +232,7 @@ fn walk_css_rules<'a>(
             || sel_low.starts_with("@scope");
         if is_nested_at {
             let body_base_line = base_line + line_at_byte(clean, block_start) - 1;
-            walk_css_rules(body, body_base_line, out);
+            walk_css_rules(body, body_base_line, depth_level + 1, out);
         } else if !selector.starts_with('@') {
             out.push((selector, body, header_line));
         }
@@ -354,7 +360,7 @@ pub(crate) fn check_background_html_rules(
     for (chunk, base_line) in css_chunks {
         let clean = strip_css_comments_preserving_lines(chunk);
         let mut rules = Vec::new();
-        walk_css_rules(&clean, base_line, &mut rules);
+        walk_css_rules(&clean, base_line, 0, &mut rules);
         for (selector, body, line_no) in rules {
             if selector
                 .split(',')
@@ -731,7 +737,7 @@ pub(crate) fn check_lore_order_dangling_folders(
     let Ok(raw) = fs::read_to_string(&order_path) else {
         return;
     };
-    let Ok(parsed) = serde_saphyr::from_str::<LoreOrderRefCheck>(&raw) else {
+    let Ok(parsed) = crate::frontmatter::deserialize_yaml_safe::<LoreOrderRefCheck>(&raw) else {
         return;
     };
     if parsed.folders.is_empty() {

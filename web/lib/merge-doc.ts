@@ -1,4 +1,4 @@
-import { ROOT_FIELD_KEYS, type RootTextFieldKey } from './doc-diff';
+import { ROOT_FIELD_KEYS, type RootTextFieldKey, deepEq, rootFieldPath } from './doc-diff';
 import type { RootTextField, WorkspaceDocument } from './types';
 
 const ROOT_FIELD_LABELS: Record<RootTextField, string> = {
@@ -16,30 +16,6 @@ export interface MergeResult {
   merged: WorkspaceDocument;
   updatedLabels: string[];
   conflicts: string[];
-}
-
-function deepEq(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
-    return false;
-  }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!deepEq(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  const objA = a as Record<string, unknown>;
-  const objB = b as Record<string, unknown>;
-  const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined);
-  const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined);
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
-    if (!deepEq(objA[key], objB[key])) return false;
-  }
-  return true;
 }
 
 function mergeKeyedArray<T>(
@@ -213,4 +189,141 @@ export function mergeExternalWorkspace(
   };
 
   return { merged, updatedLabels, conflicts };
+}
+
+function normRelPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+function mergeAcceptedArray<T extends { id?: string; file_path: string }>(
+  currentArr: T[],
+  diskArr: T[],
+  orderPath: string,
+  accepted: Set<string>,
+): T[] {
+  const orderAccepted = accepted.has(orderPath);
+  const diskByPath = new Map<string, T>();
+  const diskById = new Map<string, T>();
+  for (const item of diskArr) {
+    const p = normRelPath(item.file_path);
+    if (p) diskByPath.set(p, item);
+    if (item.id) diskById.set(item.id, item);
+  }
+
+  if (orderAccepted) {
+    const currByPath = new Map<string, T>();
+    const currById = new Map<string, T>();
+    for (const item of currentArr) {
+      const p = normRelPath(item.file_path);
+      if (p) currByPath.set(p, item);
+      if (item.id) currById.set(item.id, item);
+    }
+    return diskArr.map((diskItem) => {
+      const p = normRelPath(diskItem.file_path);
+      if (p && !accepted.has(p)) {
+        const local = currByPath.get(p) ?? (diskItem.id ? currById.get(diskItem.id) : undefined);
+        if (local) return local;
+      }
+      return diskItem;
+    });
+  }
+
+  const emittedPaths = new Set<string>();
+  const emittedIds = new Set<string>();
+  const out: T[] = [];
+
+  for (const currItem of currentArr) {
+    const p = normRelPath(currItem.file_path);
+    if (p && accepted.has(p)) {
+      const diskItem = diskByPath.get(p) ?? (currItem.id ? diskById.get(currItem.id) : undefined);
+      if (diskItem) {
+        out.push(diskItem);
+        const dp = normRelPath(diskItem.file_path);
+        if (dp) emittedPaths.add(dp);
+        if (diskItem.id) emittedIds.add(diskItem.id);
+      }
+      continue;
+    }
+    out.push(currItem);
+    if (p) emittedPaths.add(p);
+    if (currItem.id) emittedIds.add(currItem.id);
+  }
+
+  for (const diskItem of diskArr) {
+    const p = normRelPath(diskItem.file_path);
+    if (
+      p &&
+      accepted.has(p) &&
+      !emittedPaths.has(p) &&
+      !(diskItem.id && emittedIds.has(diskItem.id))
+    ) {
+      out.push(diskItem);
+      emittedPaths.add(p);
+      if (diskItem.id) emittedIds.add(diskItem.id);
+    }
+  }
+
+  return out;
+}
+
+export function mergeAcceptedDiskPaths(
+  current: WorkspaceDocument,
+  disk: WorkspaceDocument,
+  acceptedPaths: string[],
+): WorkspaceDocument {
+  if (acceptedPaths.length === 0) return current;
+  const accepted = new Set(acceptedPaths.map(normRelPath));
+
+  const next: WorkspaceDocument = {
+    ...current,
+    assets: disk.assets,
+  };
+
+  if (accepted.has('uifumi.yaml')) {
+    next.manifest = disk.manifest;
+  }
+  for (const [field, key] of Object.entries(ROOT_FIELD_KEYS) as Array<
+    [RootTextField, RootTextFieldKey]
+  >) {
+    if (accepted.has(rootFieldPath(current.kind, field))) {
+      next[key] = disk[key];
+    }
+  }
+  if (accepted.has('scripts/triggers.json')) {
+    next.trigger_scripts = disk.trigger_scripts;
+  }
+  if (accepted.has('illustration-profiles.json')) {
+    next.illustration_profiles = disk.illustration_profiles;
+  }
+  if (accepted.has('translation-guide.json')) {
+    next.translation_guide = disk.translation_guide;
+  }
+
+  next.greetings = mergeAcceptedArray(
+    current.greetings,
+    disk.greetings,
+    'greetings/_order.yaml',
+    accepted,
+  );
+  next.lorebook = mergeAcceptedArray(
+    current.lorebook,
+    disk.lorebook,
+    'lorebook/_order.yaml',
+    accepted,
+  );
+  next.lua_triggers = mergeAcceptedArray(
+    current.lua_triggers,
+    disk.lua_triggers,
+    'scripts/lua/_order.yaml',
+    accepted,
+  );
+  next.regex_scripts = mergeAcceptedArray(
+    current.regex_scripts,
+    disk.regex_scripts,
+    'scripts/regex/_order.yaml',
+    accepted,
+  );
+  next.prompts = mergeAcceptedArray(current.prompts, disk.prompts, 'prompts/_order.yaml', accepted);
+
+  return next;
 }

@@ -127,15 +127,22 @@ export async function loadWorkspace(workspaceDir: string) {
   return doc;
 }
 
+export async function closeWorkspaceSession(workspaceDir: string) {
+  recordConfirmedServerDoc(null, workspaceDir);
+  return callRpc<'close_workspace', { ok: boolean }>('close_workspace', { workspaceDir });
+}
+
 export async function reloadWorkspacePaths(
   workspaceDir: string,
   changedPaths: string[],
   acceptDiskPaths?: string[],
+  skipBaselinePaths?: string[],
 ) {
   const doc = await callRpc<'reload_workspace_paths', WorkspaceDocument>('reload_workspace_paths', {
     workspaceDir,
     changedPaths,
     ...(acceptDiskPaths && acceptDiskPaths.length > 0 ? { acceptDiskPaths } : {}),
+    ...(skipBaselinePaths && skipBaselinePaths.length > 0 ? { skipBaselinePaths } : {}),
   });
   recordConfirmedServerDoc(doc);
   return doc;

@@ -1,15 +1,97 @@
 use super::{is_display_event, lua_val_to_string, LuaHostState};
 use mlua::{serde::SerializeOptions, AppDataRef, AppDataRefMut, Lua, LuaSerdeExt, MultiValue, Value as LuaValue};
 use serde_json::Value as JsonValue;
+use std::sync::atomic::Ordering;
+
+const MAX_LUA_LOGS: usize = 1_000;
+const MAX_LUA_LOG_BYTES: usize = 1024 * 1024;
+const MAX_LUA_VARS: usize = 4_096;
+const MAX_LUA_VAR_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LUA_MESSAGES: usize = 2_000;
+const MAX_LUA_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 fn state_ref(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaHostState>> {
-    lua.app_data_ref::<LuaHostState>()
-        .ok_or_else(|| mlua::Error::RuntimeError("LuaHostState가 초기화되지 않았습니다.".into()))
+    let r = lua
+        .app_data_ref::<LuaHostState>()
+        .ok_or_else(|| mlua::Error::RuntimeError("LuaHostState가 초기화되지 않았습니다.".into()))?;
+    if r.aborted.load(Ordering::Relaxed) {
+        return Err(mlua::Error::RuntimeError(
+            "Lua 실행 제한을 초과하여 중단되었습니다.".into(),
+        ));
+    }
+    Ok(r)
 }
 
 fn state_mut(lua: &Lua) -> mlua::Result<AppDataRefMut<'_, LuaHostState>> {
-    lua.app_data_mut::<LuaHostState>()
-        .ok_or_else(|| mlua::Error::RuntimeError("LuaHostState가 초기화되지 않았습니다.".into()))
+    let r = lua
+        .app_data_mut::<LuaHostState>()
+        .ok_or_else(|| mlua::Error::RuntimeError("LuaHostState가 초기화되지 않았습니다.".into()))?;
+    if r.aborted.load(Ordering::Relaxed) {
+        return Err(mlua::Error::RuntimeError(
+            "Lua 실행 제한을 초과하여 중단되었습니다.".into(),
+        ));
+    }
+    Ok(r)
+}
+
+fn push_bounded_log(st: &mut LuaHostState, entry: String) -> mlua::Result<()> {
+    if st.logs.len() >= MAX_LUA_LOGS {
+        return Err(mlua::Error::RuntimeError(
+            "Lua 로그 출력 한도(1,000건)를 초과했습니다.".into(),
+        ));
+    }
+    let used: usize = st.logs.iter().map(String::len).sum();
+    if used.saturating_add(entry.len()) > MAX_LUA_LOG_BYTES {
+        return Err(mlua::Error::RuntimeError(
+            "Lua 로그 메모리 한도(1 MiB)를 초과했습니다.".into(),
+        ));
+    }
+    st.logs.push(entry);
+    Ok(())
+}
+
+fn set_bounded_var(st: &mut LuaHostState, key: String, val: String) -> mlua::Result<()> {
+    if !st.vars.contains_key(&key) && st.vars.len() >= MAX_LUA_VARS {
+        return Err(mlua::Error::RuntimeError(
+            "Lua 변수 개수 한도(4,096개)를 초과했습니다.".into(),
+        ));
+    }
+    let prev_bytes = st
+        .vars
+        .get(&key)
+        .map(|v| key.len() + v.len())
+        .unwrap_or(0);
+    let cur_total: usize = st.vars.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let next_total = cur_total
+        .saturating_sub(prev_bytes)
+        .saturating_add(key.len())
+        .saturating_add(val.len());
+    if next_total > MAX_LUA_VAR_BYTES {
+        return Err(mlua::Error::RuntimeError(
+            "Lua 변수 총 용량 한도(4 MiB)를 초과했습니다.".into(),
+        ));
+    }
+    st.vars.insert(key, val);
+    Ok(())
+}
+
+fn check_message_budget(st: &LuaHostState, replace_idx: Option<usize>, next_len: usize) -> mlua::Result<()> {
+    if replace_idx.is_none() && st.messages.len() >= MAX_LUA_MESSAGES {
+        return Err(mlua::Error::RuntimeError(
+            "Lua 채팅 메시지 개수 한도(2,000건)를 초과했습니다.".into(),
+        ));
+    }
+    let prev_len = replace_idx
+        .and_then(|i| st.messages.get(i))
+        .map(|(_, d)| d.len())
+        .unwrap_or(0);
+    let cur_total: usize = st.messages.iter().map(|(_, d)| d.len()).sum();
+    if cur_total.saturating_sub(prev_len).saturating_add(next_len) > MAX_LUA_MESSAGE_BYTES {
+        return Err(mlua::Error::RuntimeError(
+            "Lua 채팅 메시지 총 용량 한도(8 MiB)를 초과했습니다.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_chat_index(len: usize, idx: i64) -> Option<usize> {
@@ -55,8 +137,8 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
     globals.set(
         "setChatVar",
         lua.create_function(|lua, (_id, key, val): (LuaValue, String, LuaValue)| {
-            state_mut(lua)?.vars.insert(key, lua_val_to_string(&val));
-            Ok(())
+            let mut g = state_mut(lua)?;
+            set_bounded_var(&mut g, key, lua_val_to_string(&val))
         })?,
     )?;
     globals.set(
@@ -67,7 +149,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             if g.vars.get(&key).map(|s| s.as_str()) == Some(next.as_str()) {
                 return Ok(LuaValue::Nil);
             }
-            g.vars.insert(key, next);
+            set_bounded_var(&mut g, key, next)?;
             Ok(LuaValue::Boolean(true))
         })?,
     )?;
@@ -209,6 +291,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                     "display 이벤트에서는 채팅을 수정할 수 없습니다.".into(),
                 ));
             }
+            check_message_budget(&g, None, data.len())?;
             let norm_role = if role == "user" { "user" } else { "char" };
             g.messages.push((norm_role.into(), data));
             Ok(())
@@ -224,6 +307,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                 ));
             }
             if let Some(pos) = resolve_chat_index(g.messages.len(), idx) {
+                check_message_budget(&g, Some(pos), data.len())?;
                 g.messages[pos].1 = data;
             }
             Ok(())
@@ -233,15 +317,15 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
     globals.set(
         "alertNormal",
         lua.create_function(|lua, (_id, msg): (LuaValue, String)| {
-            state_mut(lua)?.logs.push(format!("[alert] {msg}"));
-            Ok(())
+            let mut g = state_mut(lua)?;
+            push_bounded_log(&mut g, format!("[alert] {msg}"))
         })?,
     )?;
     globals.set(
         "alertError",
         lua.create_function(|lua, (_id, msg): (LuaValue, String)| {
-            state_mut(lua)?.logs.push(format!("[error] {msg}"));
-            Ok(())
+            let mut g = state_mut(lua)?;
+            push_bounded_log(&mut g, format!("[error] {msg}"))
         })?,
     )?;
     let log_fn = lua.create_function(|lua, args: MultiValue| {
@@ -250,23 +334,23 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             .map(lua_val_to_string)
             .collect::<Vec<_>>()
             .join(" ");
-        state_mut(lua)?.logs.push(joined);
-        Ok(())
+        let mut g = state_mut(lua)?;
+        push_bounded_log(&mut g, joined)
     })?;
     globals.set("log", log_fn.clone())?;
     globals.set("print", log_fn)?;
     globals.set(
         "reloadDisplay",
         lua.create_function(|lua, _id: LuaValue| {
-            state_mut(lua)?.logs.push("[effect] reloadDisplay".into());
-            Ok(())
+            let mut g = state_mut(lua)?;
+            push_bounded_log(&mut g, "[effect] reloadDisplay".into())
         })?,
     )?;
     globals.set(
         "stopChat",
         lua.create_function(|lua, _id: LuaValue| {
-            state_mut(lua)?.logs.push("[effect] stopChat".into());
-            Ok(())
+            let mut g = state_mut(lua)?;
+            push_bounded_log(&mut g, "[effect] stopChat".into())
         })?,
     )?;
 

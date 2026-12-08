@@ -25,9 +25,14 @@ export function WindowControls() {
           }
         };
         await sync();
-        unlisten = await win.onResized(() => {
+        const stop = await win.onResized(() => {
           void sync();
         });
+        if (cancelled) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
       })
       .catch(() => {});
 

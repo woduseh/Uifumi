@@ -177,9 +177,9 @@ enum Commands {
         /// Uimori 서재 전체 항목을 임시 폴더에서 일괄 감사
         #[arg(long)]
         all_uimori: bool,
-        /// Uimori 서버 기본 URL
-        #[arg(long, default_value = "http://127.0.0.1:4310")]
-        url: String,
+        /// Uimori 서버 기본 URL (생략 시 UIMORI_URL / UIMORI_PUBLIC_ORIGIN / http://127.0.0.1:4310)
+        #[arg(long)]
+        url: Option<String>,
         /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
@@ -298,9 +298,9 @@ enum Commands {
     PushUimori {
         /// 푸시할 공방 폴더 경로
         workspace_dir: PathBuf,
-        /// Uimori 서버 기본 URL
-        #[arg(long, default_value = "http://127.0.0.1:4310")]
-        url: String,
+        /// Uimori 서버 기본 URL (생략 시 UIMORI_URL / UIMORI_PUBLIC_ORIGIN / http://127.0.0.1:4310)
+        #[arg(long)]
+        url: Option<String>,
         /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
@@ -321,9 +321,9 @@ enum Commands {
     },
     /// Uimori 서재의 콘텐츠 및 프리셋 목록을 조회합니다.
     ListUimori {
-        /// Uimori 서버 기본 URL
-        #[arg(long, default_value = "http://127.0.0.1:4310")]
-        url: String,
+        /// Uimori 서버 기본 URL (생략 시 UIMORI_URL / UIMORI_PUBLIC_ORIGIN / http://127.0.0.1:4310)
+        #[arg(long)]
+        url: Option<String>,
         /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
@@ -343,9 +343,9 @@ enum Commands {
         /// Uimori 리소스 종류
         #[arg(long, value_enum, default_value_t = CliUimoriKind::Content)]
         kind: CliUimoriKind,
-        /// Uimori 서버 기본 URL
-        #[arg(long, default_value = "http://127.0.0.1:4310")]
-        url: String,
+        /// Uimori 서버 기본 URL (생략 시 UIMORI_URL / UIMORI_PUBLIC_ORIGIN / http://127.0.0.1:4310)
+        #[arg(long)]
+        url: Option<String>,
         /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
@@ -725,7 +725,7 @@ fn main() -> ExitCode {
                 uimori_id,
                 resource_kind: kind.map(|k| k.as_str().to_string()),
                 all_uimori,
-                base_url: Some(url),
+                base_url: url,
                 token_env: Some(token_env),
                 message: Some(message),
                 run_lua: !no_lua,
@@ -930,7 +930,7 @@ fn main() -> ExitCode {
             kind,
             ..
         } => {
-            let base_url = uimori_env::resolve_uimori_url(Some(&url));
+            let base_url = uimori_env::resolve_uimori_url(url.as_deref());
             let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
             let req = UimoriPushRequest {
                 base_url,
@@ -948,7 +948,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::ListUimori { url, token_env, .. } => {
-            let base_url = uimori_env::resolve_uimori_url(Some(&url));
+            let base_url = uimori_env::resolve_uimori_url(url.as_deref());
             let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
             list_uimori_library(&base_url, token.as_deref())
                 .map_err(|e| e.to_string())
@@ -968,7 +968,7 @@ fn main() -> ExitCode {
                     .to_string()
             });
             resolved_dir.and_then(|dst| {
-                let base_url = uimori_env::resolve_uimori_url(Some(&url));
+                let base_url = uimori_env::resolve_uimori_url(url.as_deref());
                 let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
                 pull_from_uimori(
                     &UimoriPullRequest {

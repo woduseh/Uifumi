@@ -100,6 +100,41 @@ fn request_header<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
+fn is_allowed_loopback_host(host_hdr: &str) -> bool {
+    let trimmed = host_hdr.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    if let Some(after_v6) = trimmed.strip_prefix("[::1]") {
+        return after_v6.is_empty()
+            || after_v6.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    let (host, port) = match trimmed.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed, None),
+    };
+    if !matches!(host, "localhost" | "127.0.0.1") {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => is_valid_port(p),
+    }
+}
+
+fn validate_host(req: &Request) -> bool {
+    match request_header(req, "Host") {
+        None => true,
+        Some(host) => is_allowed_loopback_host(host),
+    }
+}
+
 fn validate_origin(req: &Request) -> Result<Option<String>, ()> {
     match request_header(req, "Origin") {
         None => Ok(None),
@@ -204,15 +239,15 @@ fn is_safe_rel_asset_path(rel: &str) -> bool {
         return false;
     }
     let normalized = rel.replace('\\', "/");
-    let mut has_normal = false;
+    let mut normals = Vec::new();
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(_) => has_normal = true,
+            Component::Normal(seg) => normals.push(seg),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
         }
     }
-    has_normal
+    normals.len() >= 2 && normals[0] == "assets"
 }
 
 fn read_limited_body<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, u16> {
@@ -243,7 +278,28 @@ fn build_cli_app_info() -> Value {
     })
 }
 
+fn attach_sandbox_asset_headers<R: std::io::Read>(mut resp: Response<R>) -> Response<R> {
+    if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+        resp = resp.with_header(h);
+    }
+    if let Ok(h) = Header::from_bytes(
+        "Content-Security-Policy",
+        "default-src 'none'; sandbox",
+    ) {
+        resp = resp.with_header(h);
+    }
+    resp
+}
+
 fn handle_request(mut req: Request, session: &StudioSession) {
+    if !validate_host(&req) {
+        let _ = req.respond(json_response(
+            403,
+            json!({ "error": "허용되지 않은 Host 헤더입니다." }),
+            None,
+        ));
+        return;
+    }
     let origin = match validate_origin(&req) {
         Ok(o) => o,
         Err(()) => {
@@ -297,12 +353,16 @@ fn handle_request(mut req: Request, session: &StudioSession) {
         }
         let ws = parse_query_param(&url, "workspace").unwrap_or_default();
         let rel = parse_query_param(&url, "path").unwrap_or_default();
-        if ws.is_empty() || !is_safe_rel_asset_path(&rel) {
+        let norm_rel = rel.replace('\\', "/");
+        if ws.is_empty()
+            || !is_safe_rel_asset_path(&norm_rel)
+            || !norm_rel.starts_with("assets/")
+        {
             let _ = req.respond(attach_cors(Response::empty(400), origin_ref));
             return;
         }
         let ws_path = Path::new(&ws);
-        let full = ws_path.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let full = ws_path.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if !session.is_path_within_opened_root(ws_path, &full) {
             let _ = req.respond(json_response(
                 403,
@@ -311,13 +371,13 @@ fn handle_request(mut req: Request, session: &StudioSession) {
             ));
             return;
         }
-        match fs::read(&full) {
-            Ok(bytes) => {
-                let mut resp = Response::from_data(bytes);
-                if let Ok(h) = Header::from_bytes("Content-Type", content_type_for_ext(&rel)) {
+        match fs::File::open(&full) {
+            Ok(file) => {
+                let mut resp = Response::from_file(file);
+                if let Ok(h) = Header::from_bytes("Content-Type", content_type_for_ext(&norm_rel)) {
                     resp = resp.with_header(h);
                 }
-                let _ = req.respond(attach_cors(resp, origin_ref));
+                let _ = req.respond(attach_cors(attach_sandbox_asset_headers(resp), origin_ref));
             }
             Err(_) => {
                 let _ = req.respond(attach_cors(Response::empty(404), origin_ref));
@@ -360,7 +420,7 @@ fn handle_request(mut req: Request, session: &StudioSession) {
                 if let Ok(h) = Header::from_bytes("Cache-Control", "public, max-age=3600") {
                     resp = resp.with_header(h);
                 }
-                let _ = req.respond(attach_cors(resp, origin_ref));
+                let _ = req.respond(attach_cors(attach_sandbox_asset_headers(resp), origin_ref));
             }
             Err(_) => {
                 let _ = req.respond(attach_cors(Response::empty(404), origin_ref));
@@ -471,8 +531,8 @@ pub fn run_http_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        content_type_for_ext, is_allowed_loopback_origin, is_safe_rel_asset_path,
-        read_limited_body,
+        content_type_for_ext, is_allowed_loopback_host, is_allowed_loopback_origin,
+        is_safe_rel_asset_path, read_limited_body,
     };
 
     #[test]
@@ -496,10 +556,25 @@ mod tests {
     }
 
     #[test]
+    fn loopback_host_check_blocks_dns_rebinding_hosts() {
+        assert!(is_allowed_loopback_host("127.0.0.1:17420"));
+        assert!(is_allowed_loopback_host("localhost:17420"));
+        assert!(is_allowed_loopback_host("[::1]:17420"));
+        assert!(is_allowed_loopback_host("127.0.0.1"));
+        assert!(!is_allowed_loopback_host("evil.com:17420"));
+        assert!(!is_allowed_loopback_host("127.0.0.1.evil.com:17420"));
+        assert!(!is_allowed_loopback_host("localhost@evil.com"));
+        assert!(!is_allowed_loopback_host(""));
+    }
+
+    #[test]
     fn safe_rel_asset_path_allows_double_dot_filenames_but_blocks_traversal() {
         assert!(is_safe_rel_asset_path("assets/other/foo..bar.png"));
         assert!(is_safe_rel_asset_path("assets/icon/avatar.webp"));
         assert!(!is_safe_rel_asset_path(""));
+        assert!(!is_safe_rel_asset_path("assets"));
+        assert!(!is_safe_rel_asset_path("uifumi.yaml"));
+        assert!(!is_safe_rel_asset_path("description.md"));
         assert!(!is_safe_rel_asset_path("../secret.txt"));
         assert!(!is_safe_rel_asset_path("assets/../../secret.txt"));
         assert!(!is_safe_rel_asset_path("/etc/passwd"));

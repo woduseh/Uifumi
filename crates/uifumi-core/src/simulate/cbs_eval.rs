@@ -29,6 +29,11 @@ pub(crate) struct CbsEnv<'a> {
     pub call_counter: &'a mut u64,
 }
 
+const MAX_CBS_EVAL_STEPS: usize = 200_000;
+const MAX_CBS_EVAL_DEPTH: usize = 64;
+const MAX_CBS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CALC_DEPTH: usize = 64;
+
 pub(crate) struct CbsCtx<'a> {
     pub env: CbsEnv<'a>,
     pub vars: &'a mut BTreeMap<String, String>,
@@ -36,6 +41,8 @@ pub(crate) struct CbsCtx<'a> {
     pub toggles: &'a BTreeMap<String, String>,
     pub slots: BTreeMap<String, String>,
     pub default_slot: String,
+    pub steps: usize,
+    pub depth: usize,
 }
 
 pub(crate) fn splitmix64(mut x: u64) -> u64 {
@@ -64,8 +71,12 @@ pub(crate) fn format_number(n: f64) -> String {
     if !n.is_finite() {
         return "0".into();
     }
-    if (n.fract()).abs() < 1e-9 {
+    if (n.fract()).abs() < 1e-9
+        && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&n)
+    {
         format!("{}", n.round() as i64)
+    } else if (n.fract()).abs() < 1e-9 {
+        format!("{n}")
     } else {
         let s = format!("{n:.6}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -357,6 +368,7 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
     struct CalcParser<'a> {
         bytes: &'a [u8],
         pos: usize,
+        depth: usize,
     }
     impl<'a> CalcParser<'a> {
         fn skip_ws(&mut self) {
@@ -365,6 +377,10 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
             }
         }
         fn parse_expr(&mut self) -> f64 {
+            if self.depth >= MAX_CALC_DEPTH {
+                return 0.0;
+            }
+            self.depth += 1;
             let mut val = self.parse_term();
             loop {
                 self.skip_ws();
@@ -383,6 +399,7 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
                     _ => break,
                 }
             }
+            self.depth -= 1;
             val
         }
         fn parse_term(&mut self) -> f64 {
@@ -413,17 +430,26 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
             val
         }
         fn parse_factor(&mut self) -> f64 {
+            if self.depth >= MAX_CALC_DEPTH {
+                return 0.0;
+            }
             self.skip_ws();
             if self.pos >= self.bytes.len() {
                 return 0.0;
             }
             if self.bytes[self.pos] == b'-' {
                 self.pos += 1;
-                return -self.parse_factor();
+                self.depth += 1;
+                let v = -self.parse_factor();
+                self.depth -= 1;
+                return v;
             }
             if self.bytes[self.pos] == b'+' {
                 self.pos += 1;
-                return self.parse_factor();
+                self.depth += 1;
+                let v = self.parse_factor();
+                self.depth -= 1;
+                return v;
             }
             if self.bytes[self.pos] == b'(' {
                 self.pos += 1;
@@ -450,6 +476,7 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
     let mut parser = CalcParser {
         bytes: expanded.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     parser.parse_expr()
 }
@@ -598,6 +625,13 @@ fn eval_branch_nodes(
 }
 
 fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut String) {
+    ctx.steps = ctx.steps.saturating_add(1);
+    if ctx.steps > MAX_CBS_EVAL_STEPS
+        || ctx.depth >= MAX_CBS_EVAL_DEPTH
+        || out.len() >= MAX_CBS_OUTPUT_BYTES
+    {
+        return;
+    }
     match node {
         CbsNode::Text { span } => out.push_str(span.slice(text)),
         CbsNode::Comment { .. } => {}
@@ -694,7 +728,10 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     } else {
                         None
                     };
-                    for item in items {
+                    for item in items.into_iter().take(1_024) {
+                        if ctx.steps > MAX_CBS_EVAL_STEPS || out.len() >= MAX_CBS_OUTPUT_BYTES {
+                            break;
+                        }
                         ctx.default_slot = item.clone();
                         if !var_name.is_empty() {
                             ctx.slots.insert(var_name.to_string(), item);
@@ -862,13 +899,18 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                 "setvar" if segments.len() >= 3 => {
                     let k = eval_segment(text, &segments[1], ctx);
                     let v = eval_segments_joined(text, &segments[2..], ctx);
-                    ctx.vars.insert(k.trim().to_string(), v.trim().to_string());
+                    let val = v.trim();
+                    if val.len() <= MAX_CBS_OUTPUT_BYTES {
+                        ctx.vars.insert(k.trim().to_string(), val.to_string());
+                    }
                 }
                 "settempvar" if segments.len() >= 3 => {
                     let k = eval_segment(text, &segments[1], ctx);
                     let v = eval_segments_joined(text, &segments[2..], ctx);
-                    ctx.temp_vars
-                        .insert(k.trim().to_string(), v.trim().to_string());
+                    let val = v.trim();
+                    if val.len() <= MAX_CBS_OUTPUT_BYTES {
+                        ctx.temp_vars.insert(k.trim().to_string(), val.to_string());
+                    }
                 }
                 "setdefaultvar" if segments.len() >= 3 => {
                     let k = eval_segment(text, &segments[1], ctx);
@@ -1040,12 +1082,14 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     } else {
                         ctx.env.seed
                     };
-                    let range = (hi as i128 - lo as i128 + 1) as u64;
-                    let pick = if range == 0 {
+                    let span = (hi as i128) - (lo as i128) + 1;
+                    let pick = if span <= 1 {
                         lo
                     } else {
-                        lo + (next_seeded_u64(eff_seed, ctx.env.call_counter, 0x5249_4E54) % range)
-                            as i64
+                        let offset = (next_seeded_u64(eff_seed, ctx.env.call_counter, 0x5249_4E54)
+                            as u128)
+                            % (span as u128);
+                        (lo as i128 + offset as i128) as i64
                     };
                     out.push_str(&pick.to_string());
                 }
@@ -1382,10 +1426,16 @@ fn eval_cbs_nodes(text: &str, nodes: &[CbsNode], ctx: &mut CbsCtx<'_>) -> String
 }
 
 fn eval_cbs_with_ctx(text: &str, ctx: &mut CbsCtx<'_>) -> String {
+    if ctx.depth >= MAX_CBS_EVAL_DEPTH || ctx.steps > MAX_CBS_EVAL_STEPS {
+        return String::new();
+    }
+    ctx.depth += 1;
     let normalized = rewrite_legacy_angle_placeholders(text);
     let src = normalized.as_ref();
     let nodes = parse_cbs_cst(src);
-    eval_cbs_nodes(src, &nodes, ctx)
+    let out = eval_cbs_nodes(src, &nodes, ctx);
+    ctx.depth -= 1;
+    out
 }
 
 pub(crate) fn eval_cbs_text_with_env(
@@ -1403,6 +1453,8 @@ pub(crate) fn eval_cbs_text_with_env(
         toggles,
         slots: BTreeMap::new(),
         default_slot,
+        steps: 0,
+        depth: 0,
     };
     eval_cbs_with_ctx(text, &mut ctx)
 }

@@ -4,10 +4,11 @@ use crate::{
     uimori::UimoriDeepLink,
     watcher::canonical_or_raw,
     workspace::{
-        collect_normalized_managed_disk_files, collect_normalized_managed_disk_files_under,
-        load_workspace, materialize_workspace_files, read_normalized_disk_file,
-        reload_workspace_paths, save_delta_files_with_cas, save_workspace_incremental_with_options,
-        try_render_fast_patch_files, SaveConflict, WorkspaceDocument, WorkspacePatch,
+        check_workspace_baselines_clean, collect_normalized_managed_disk_files,
+        collect_normalized_managed_disk_files_under, load_workspace, materialize_workspace_files,
+        read_normalized_disk_file, reload_workspace_paths, save_delta_files_with_cas,
+        save_workspace_incremental_with_options, try_render_fast_patch_files, SaveConflict,
+        WorkspaceDocument, WorkspacePatch,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,33 @@ impl WorkspaceStore {
         }
     }
 
+    pub fn close_workspace(&self, workspace_dir: &str) {
+        let key = canonical_or_raw(Path::new(workspace_dir));
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.remove(&key);
+        let mut roots = self
+            .opened_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        roots.remove(&key);
+        if let Ok(canon) = fs::canonicalize(workspace_dir) {
+            roots.remove(&canon);
+        }
+    }
+
+    pub fn is_dir_within_opened_root(&self, dir_path: &Path) -> bool {
+        let Ok(dir_canon) = fs::canonicalize(dir_path) else {
+            return false;
+        };
+        let roots = self
+            .opened_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        roots
+            .iter()
+            .any(|root| dir_canon == *root || dir_canon.starts_with(root))
+    }
+
     pub fn is_path_within_opened_root(&self, workspace_dir: &Path, full_path: &Path) -> bool {
         let Ok(ws_canon) = fs::canonicalize(workspace_dir) else {
             return false;
@@ -191,6 +219,7 @@ impl WorkspaceStore {
         workspace_dir: &str,
         changed_paths: Vec<String>,
         accept_disk_paths: Vec<String>,
+        skip_baseline_paths: Vec<String>,
     ) -> Result<WorkspaceDocument, String> {
         let lock = self.slot(workspace_dir);
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
@@ -209,8 +238,28 @@ impl WorkspaceStore {
             self.mark_opened_root(workspace_dir);
             if let Some(existing) = guard.as_mut() {
                 existing.document = doc.clone();
-                existing.disk_baselines = baselines;
-                existing.has_pending_unsaved = false;
+                if skip_baseline_paths.is_empty() {
+                    existing.disk_baselines = baselines;
+                    existing.has_pending_unsaved = false;
+                } else {
+                    let skip_set: HashSet<String> = skip_baseline_paths
+                        .iter()
+                        .map(|p| normalize_zip_path(p))
+                        .collect();
+                    let accept_set: HashSet<String> = accept_disk_paths
+                        .iter()
+                        .map(|p| normalize_zip_path(p))
+                        .collect();
+                    existing.disk_baselines.retain(|k, _| {
+                        baselines.contains_key(k)
+                            || (skip_set.contains(k) && !accept_set.contains(k))
+                    });
+                    for (k, v) in baselines {
+                        if !skip_set.contains(&k) || accept_set.contains(&k) {
+                            existing.disk_baselines.insert(k, v);
+                        }
+                    }
+                }
             } else {
                 *guard = Some(WorkspaceEntry {
                     document: doc.clone(),
@@ -225,7 +274,25 @@ impl WorkspaceStore {
         let entry = guard.as_mut().expect("checked is_some");
         let next_doc = reload_workspace_paths(ws_path, &entry.document, &combined_paths)
             .map_err(|e| e.to_string())?;
-        update_baselines_for_reloaded_paths(ws_path, &mut entry.disk_baselines, &combined_paths);
+        let skip_set: HashSet<String> = skip_baseline_paths
+            .iter()
+            .map(|p| normalize_zip_path(p))
+            .collect();
+        let accept_set: HashSet<String> = accept_disk_paths
+            .iter()
+            .map(|p| normalize_zip_path(p))
+            .collect();
+        let baseline_paths: Vec<String> = combined_paths
+            .iter()
+            .filter(|p| {
+                let norm = normalize_zip_path(p);
+                !skip_set.contains(&norm) || accept_set.contains(&norm)
+            })
+            .cloned()
+            .collect();
+        if !baseline_paths.is_empty() {
+            update_baselines_for_reloaded_paths(ws_path, &mut entry.disk_baselines, &baseline_paths);
+        }
         entry.document = next_doc.clone();
         self.mark_opened_root(workspace_dir);
         Ok(next_doc)
@@ -421,11 +488,44 @@ impl WorkspaceStore {
     where
         F: FnOnce(&Path, &mut WorkspaceDocument) -> Result<(T, bool), String>,
     {
+        self.mutate_doc_with_cas_inner(workspace_dir, false, mutator)
+    }
+
+    pub fn mutate_doc_with_cas_preflight<T, F>(
+        &self,
+        workspace_dir: &str,
+        mutator: F,
+    ) -> Result<(T, WorkspaceDocument, Vec<String>), String>
+    where
+        F: FnOnce(&Path, &mut WorkspaceDocument) -> Result<(T, bool), String>,
+    {
+        self.mutate_doc_with_cas_inner(workspace_dir, true, mutator)
+    }
+
+    fn mutate_doc_with_cas_inner<T, F>(
+        &self,
+        workspace_dir: &str,
+        preflight_clean_baselines: bool,
+        mutator: F,
+    ) -> Result<(T, WorkspaceDocument, Vec<String>), String>
+    where
+        F: FnOnce(&Path, &mut WorkspaceDocument) -> Result<(T, bool), String>,
+    {
         let lock = self.slot(workspace_dir);
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         let ws_path = Path::new(workspace_dir);
         ensure_entry_loaded(ws_path, &mut guard)?;
         let entry = guard.as_mut().expect("loaded");
+
+        if preflight_clean_baselines {
+            let diverged = check_workspace_baselines_clean(ws_path, &entry.disk_baselines);
+            if !diverged.is_empty() {
+                return Err(format!(
+                    "외부 편집 충돌이 있어 에셋 작업을 중단했습니다 ({}). 충돌을 먼저 해결한 뒤 다시 실행해 주세요.",
+                    diverged.join(", ")
+                ));
+            }
+        }
 
         let mut candidate = entry.document.clone();
         let (output, should_save) = mutator(ws_path, &mut candidate)?;

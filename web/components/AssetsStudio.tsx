@@ -13,7 +13,7 @@ import {
   thumbUrl,
 } from '../lib/api';
 import type { AssetEntry, AssetWizardAnalysis, WorkspaceDocument } from '../lib/types';
-import { AssetRenameModal, AssetWizardModal } from './AssetModals';
+import { AssetDeleteModal, AssetRenameModal, AssetWizardModal } from './AssetModals';
 
 interface AssetsStudioProps {
   doc: WorkspaceDocument;
@@ -66,6 +66,7 @@ export function AssetsStudio({
   const [wizard, setWizard] = useState<AssetWizardAnalysis | null>(null);
   const [wizardTarget, setWizardTarget] = useState<'global_note' | 'lorebook'>('global_note');
   const [renaming, setRenaming] = useState<AssetEntry | null>(null);
+  const [deleting, setDeleting] = useState<AssetEntry | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewport, setViewport] = useState({ width: 960, height: 640 });
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
@@ -218,12 +219,15 @@ export function AssetsStudio({
     }
   };
 
-  const handleDelete = async (asset: AssetEntry) => {
+  const handleConfirmDelete = async () => {
+    if (!deleting) return;
+    const asset = deleting;
     setBusy(true);
     try {
       if (!(await ensureSavedBeforeAssetMutation())) return;
       const rep = await deleteAsset(doc.workspace_dir, asset.path);
       await onSyncDocument(rep.document);
+      setDeleting(null);
       onNotify(`에셋을 삭제했습니다: ${asset.name}.${asset.ext}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
@@ -501,7 +505,7 @@ export function AssetsStudio({
                                   className="icon-mini danger"
                                   title="에셋 삭제"
                                   aria-label={`${a.name} 삭제`}
-                                  onClick={() => void handleDelete(a)}
+                                  onClick={() => setDeleting(a)}
                                 >
                                   <Trash2 size={13} />
                                 </button>
@@ -579,7 +583,7 @@ export function AssetsStudio({
                           className="icon-mini danger"
                           title="삭제"
                           aria-label={`${a.name} 삭제`}
-                          onClick={() => void handleDelete(a)}
+                          onClick={() => setDeleting(a)}
                         >
                           <Trash2 size={14} />
                         </button>
@@ -599,6 +603,15 @@ export function AssetsStudio({
           busy={busy}
           onConfirm={handleConfirmRename}
           onClose={() => setRenaming(null)}
+        />
+      )}
+
+      {deleting && (
+        <AssetDeleteModal
+          asset={deleting}
+          busy={busy}
+          onConfirm={handleConfirmDelete}
+          onClose={() => setDeleting(null)}
         />
       )}
 

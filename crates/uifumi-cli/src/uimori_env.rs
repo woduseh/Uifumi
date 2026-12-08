@@ -19,7 +19,7 @@ pub fn env_or_winreg(name: &str) -> Option<String> {
 pub fn resolve_uimori_url(explicit_url: Option<&str>) -> String {
     explicit_url
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != DEFAULT_UIMORI_URL)
+        .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| env_or_winreg("UIMORI_URL"))
         .or_else(|| env_or_winreg("UIMORI_PUBLIC_ORIGIN"))
@@ -216,6 +216,10 @@ mod tests {
         assert_eq!(
             resolve_uimori_url(Some("https://uimori.example.com/")),
             "https://uimori.example.com/"
+        );
+        assert_eq!(
+            resolve_uimori_url(Some(DEFAULT_UIMORI_URL)),
+            DEFAULT_UIMORI_URL
         );
         assert_eq!(
             resolve_uimori_token(Some("explicit-value"), Some("UIFUMI_NONEXISTENT_TOKEN_ENV")),
