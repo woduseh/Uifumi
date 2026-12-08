@@ -23,6 +23,7 @@ export function usePreviewSimulation({
   enabled = true,
 }: UsePreviewSimulationOptions) {
   const [simResult, setSimResult] = useState<SimulateResult | null>(null);
+  const [simError, setSimError] = useState<string | null>(null);
   const docRef = useRef(doc);
   docRef.current = doc;
   const hasRunRef = useRef(false);
@@ -38,6 +39,7 @@ export function usePreviewSimulation({
 
   const workspaceDir = doc.workspace_dir;
   const manifest = doc.manifest;
+  const description = doc.description;
   const firstMessage = doc.first_message;
   const lorebook = doc.lorebook;
   const luaTriggers = doc.lua_triggers;
@@ -47,11 +49,22 @@ export function usePreviewSimulation({
   const docVariables = doc.variables;
   const docToggles = doc.toggles;
 
+  const resetKey = `${workspaceDir}\0${safeIndex}`;
+  const lastResetKeyRef = useRef(resetKey);
+  useEffect(() => {
+    if (lastResetKeyRef.current === resetKey) return;
+    lastResetKeyRef.current = resetKey;
+    setSimResult(null);
+    setSimError(null);
+    hasRunRef.current = false;
+  }, [resetKey]);
+
   const simDoc = useMemo<WorkspaceDocument>(() => {
     const cur = docRef.current;
     if (
       cur.workspace_dir === workspaceDir &&
       cur.manifest === manifest &&
+      cur.description === description &&
       cur.first_message === firstMessage &&
       cur.lorebook === lorebook &&
       cur.lua_triggers === luaTriggers &&
@@ -67,6 +80,7 @@ export function usePreviewSimulation({
       ...cur,
       workspace_dir: workspaceDir,
       manifest,
+      description,
       first_message: firstMessage,
       lorebook,
       lua_triggers: luaTriggers,
@@ -79,6 +93,7 @@ export function usePreviewSimulation({
   }, [
     workspaceDir,
     manifest,
+    description,
     firstMessage,
     lorebook,
     luaTriggers,
@@ -109,9 +124,16 @@ export function usePreviewSimulation({
         simDoc,
       )
         .then((res) => {
-          if (!cancelled) setSimResult(res);
+          if (!cancelled) {
+            setSimResult(res);
+            setSimError(res.lua_error ?? null);
+          }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (!cancelled) {
+            setSimError(err instanceof Error ? err.message : String(err));
+          }
+        });
     };
 
     if (!hasRunRef.current) {
@@ -135,5 +157,5 @@ export function usePreviewSimulation({
     return renderPreviewHtml(text, doc.background_html, doc.workspace_dir, doc.assets);
   }, [enabled, simResult, previewSource, doc.background_html, doc.workspace_dir, doc.assets]);
 
-  return { safeIndex, previewSource, simResult, rendered };
+  return { safeIndex, previewSource, simResult, simError, rendered };
 }

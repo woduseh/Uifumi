@@ -7,6 +7,7 @@ interface UimoriModalProps {
   config: UimoriConfig;
   link: UimoriLinkState | null;
   liveLinkEnabled: boolean;
+  hasEnvToken?: boolean;
   busy: boolean;
   hasWorkspace: boolean;
   onToggleLiveLink: (enabled: boolean) => void;
@@ -19,6 +20,7 @@ export function UimoriModal({
   config,
   link,
   liveLinkEnabled,
+  hasEnvToken = false,
   busy,
   hasWorkspace,
   onToggleLiveLink,
@@ -111,7 +113,11 @@ export function UimoriModal({
           className="text-input mono"
           value={accessToken}
           onChange={(e) => setAccessToken(e.target.value)}
-          placeholder="로컬 단독 실행 시 비워 두세요"
+          placeholder={
+            hasEnvToken
+              ? '환경변수(UIMORI_ACCESS_TOKEN)가 자동 사용됩니다 (덮어쓸 때만 입력)'
+              : '로컬 단독 실행 시 비워 두세요'
+          }
         />
       </div>
 

@@ -472,7 +472,15 @@ export function RisupStudio({
                 }}
               >
                 <GripVertical size={13} className="drag-grip" aria-hidden="true" />
-                <div className="list-item-main">
+                <button
+                  type="button"
+                  className="list-item-main"
+                  aria-current={selectedIdx === index ? 'true' : undefined}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedIdx(index);
+                  }}
+                >
                   <span className="list-item-title">
                     {item.name || PROMPT_TYPE_LABELS[item.type] || item.type}
                   </span>
@@ -485,7 +493,7 @@ export function RisupStudio({
                       return effectiveRole ? ` · ${effectiveRole}` : '';
                     })()}
                   </span>
-                </div>
+                </button>
                 <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
@@ -593,6 +601,69 @@ export function RisupStudio({
                     onChange={(val) => updateActive({ type2: val })}
                   />
                 </div>
+                {active.type === 'chat' && (
+                  <>
+                    <div className="field-row">
+                      <label htmlFor="pr-range-start">채팅 범위 시작 (rangeStart)</label>
+                      <input
+                        id="pr-range-start"
+                        type="number"
+                        className="text-input mono"
+                        value={active.range_start ?? ''}
+                        placeholder="0"
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          const parsed = raw === '' ? undefined : Number(raw);
+                          updateActive({
+                            range_start:
+                              parsed !== undefined && Number.isFinite(parsed) ? parsed : undefined,
+                          });
+                        }}
+                      />
+                    </div>
+                    <div className="field-row">
+                      <label htmlFor="pr-range-end">채팅 범위 끝 (rangeEnd · 숫자 또는 end)</label>
+                      <input
+                        id="pr-range-end"
+                        className="text-input mono"
+                        value={
+                          active.range_end === undefined || active.range_end === null
+                            ? ''
+                            : String(active.range_end)
+                        }
+                        placeholder="end"
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (!raw) {
+                            updateActive({ range_end: undefined });
+                          } else if (raw === 'end') {
+                            updateActive({ range_end: 'end' });
+                          } else {
+                            const n = Number(raw);
+                            updateActive({ range_end: Number.isFinite(n) ? n : raw });
+                          }
+                        }}
+                      />
+                    </div>
+                  </>
+                )}
+                {(active.type === 'cache' || active.cache_role !== undefined) && (
+                  <div className="field-row">
+                    <label htmlFor="pr-cache-role">캐시 역할 (cacheRole)</label>
+                    <Select
+                      id="pr-cache-role"
+                      value={active.cache_role ?? ''}
+                      options={[
+                        { value: '', label: '미지정' },
+                        { value: 'all', label: 'all' },
+                        { value: 'system', label: 'system' },
+                        { value: 'user', label: 'user' },
+                        { value: 'bot', label: 'bot' },
+                      ]}
+                      onChange={(val) => updateActive({ cache_role: val || undefined })}
+                    />
+                  </div>
+                )}
               </div>
             </div>
 

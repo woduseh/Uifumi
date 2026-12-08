@@ -1,6 +1,9 @@
 use crate::{
     codec_charx::normalize_zip_path,
-    diagnose::{diagnose_document_incremental, DiagnosisReport, IncrementalDiagnosisCache},
+    diagnose::{
+        append_workspace_sidecar_diagnostics, diagnose_document_incremental, DiagnosisReport,
+        IncrementalDiagnosisCache,
+    },
     uimori::UimoriDeepLink,
     watcher::canonical_or_raw,
     workspace::{
@@ -133,10 +136,7 @@ impl WorkspaceStore {
         let key = canonical_or_raw(Path::new(workspace_dir));
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         slots.remove(&key);
-        let mut roots = self
-            .opened_roots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut roots = self.opened_roots.lock().unwrap_or_else(|e| e.into_inner());
         roots.remove(&key);
         if let Ok(canon) = fs::canonicalize(workspace_dir) {
             roots.remove(&canon);
@@ -147,10 +147,7 @@ impl WorkspaceStore {
         let Ok(dir_canon) = fs::canonicalize(dir_path) else {
             return false;
         };
-        let roots = self
-            .opened_roots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let roots = self.opened_roots.lock().unwrap_or_else(|e| e.into_inner());
         roots
             .iter()
             .any(|root| dir_canon == *root || dir_canon.starts_with(root))
@@ -166,10 +163,7 @@ impl WorkspaceStore {
         if !full_canon.starts_with(&ws_canon) {
             return false;
         }
-        let roots = self
-            .opened_roots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let roots = self.opened_roots.lock().unwrap_or_else(|e| e.into_inner());
         roots
             .iter()
             .any(|root| ws_canon == *root || ws_canon.starts_with(root))
@@ -177,10 +171,7 @@ impl WorkspaceStore {
 
     pub fn resolve_opened_asset_path(&self, full_path: &Path) -> Option<(PathBuf, String)> {
         let full_canon = fs::canonicalize(full_path).ok()?;
-        let roots = self
-            .opened_roots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let roots = self.opened_roots.lock().unwrap_or_else(|e| e.into_inner());
         for root in roots.iter() {
             if let Ok(rel) = full_canon.strip_prefix(root) {
                 let norm = rel.to_string_lossy().replace('\\', "/");
@@ -291,7 +282,11 @@ impl WorkspaceStore {
             .cloned()
             .collect();
         if !baseline_paths.is_empty() {
-            update_baselines_for_reloaded_paths(ws_path, &mut entry.disk_baselines, &baseline_paths);
+            update_baselines_for_reloaded_paths(
+                ws_path,
+                &mut entry.disk_baselines,
+                &baseline_paths,
+            );
         }
         entry.document = next_doc.clone();
         self.mark_opened_root(workspace_dir);
@@ -451,33 +446,43 @@ impl WorkspaceStore {
         explicit_doc: Option<&WorkspaceDocument>,
         patches: &[WorkspacePatch],
     ) -> Result<DiagnosisReport, String> {
+        let ws_path = Path::new(workspace_dir);
         let lock = self.slot(workspace_dir);
         let guard = lock.read().unwrap_or_else(|e| e.into_inner());
         if let Some(doc) = explicit_doc {
-            if let Some(entry) = guard.as_ref() {
+            let mut report = if let Some(entry) = guard.as_ref() {
                 let mut cache = entry.diag_cache.lock().unwrap_or_else(|e| e.into_inner());
-                return Ok(diagnose_document_incremental(doc, &mut cache));
-            }
-            return Ok(crate::diagnose::diagnose_document(doc));
+                diagnose_document_incremental(doc, &mut cache)
+            } else {
+                crate::diagnose::diagnose_document(doc)
+            };
+            append_workspace_sidecar_diagnostics(ws_path, doc, &mut report);
+            return Ok(report);
         }
 
         if let Some(entry) = guard.as_ref() {
             let mut cache = entry.diag_cache.lock().unwrap_or_else(|e| e.into_inner());
             if patches.is_empty() {
-                return Ok(diagnose_document_incremental(&entry.document, &mut cache));
+                let mut report = diagnose_document_incremental(&entry.document, &mut cache);
+                append_workspace_sidecar_diagnostics(ws_path, &entry.document, &mut report);
+                return Ok(report);
             }
             let mut cloned = entry.document.clone();
             for patch in patches {
                 patch.clone().apply(&mut cloned);
             }
-            return Ok(diagnose_document_incremental(&cloned, &mut cache));
+            let mut report = diagnose_document_incremental(&cloned, &mut cache);
+            append_workspace_sidecar_diagnostics(ws_path, &cloned, &mut report);
+            return Ok(report);
         }
 
-        let mut doc = load_workspace(Path::new(workspace_dir)).map_err(|e| e.to_string())?;
+        let mut doc = load_workspace(ws_path).map_err(|e| e.to_string())?;
         for patch in patches {
             patch.clone().apply(&mut doc);
         }
-        Ok(crate::diagnose::diagnose_document(&doc))
+        let mut report = crate::diagnose::diagnose_document(&doc);
+        append_workspace_sidecar_diagnostics(ws_path, &doc, &mut report);
+        Ok(report)
     }
 
     pub fn mutate_doc_with_cas<T, F>(
@@ -585,7 +590,10 @@ impl WorkspaceStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn debug_disk_baselines(&self, workspace_dir: &str) -> Option<BTreeMap<String, Vec<u8>>> {
+    pub(crate) fn debug_disk_baselines(
+        &self,
+        workspace_dir: &str,
+    ) -> Option<BTreeMap<String, Vec<u8>>> {
         let lock = self.slot(workspace_dir);
         let guard = lock.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|e| e.disk_baselines.clone())
@@ -603,10 +611,7 @@ fn initial_baselines_for_workspace(
     }
 }
 
-fn ensure_entry_loaded(
-    ws_path: &Path,
-    slot: &mut Option<WorkspaceEntry>,
-) -> Result<(), String> {
+fn ensure_entry_loaded(ws_path: &Path, slot: &mut Option<WorkspaceEntry>) -> Result<(), String> {
     if slot.is_some() {
         return Ok(());
     }
@@ -631,19 +636,43 @@ fn update_baselines_for_reloaded_paths(
     for raw in reloaded_paths {
         let rel = normalize_zip_path(raw);
         let rel = rel.trim_start_matches("./");
-        if rel.is_empty() || rel.starts_with(".uifumi/") || rel == ".uifumi" || rel.starts_with("assets/") {
+        if rel.is_empty()
+            || rel.starts_with(".uifumi/")
+            || rel == ".uifumi"
+            || rel.starts_with("assets/")
+        {
             continue;
         }
 
-        let dir_refresh = if rel.starts_with("greetings/") && (rel.ends_with("/_order.yaml") || rel.ends_with("/_index.yaml") || !rel.ends_with(".md")) {
+        let dir_refresh = if rel.starts_with("greetings/")
+            && (rel.ends_with("/_order.yaml")
+                || rel.ends_with("/_index.yaml")
+                || !rel.ends_with(".md"))
+        {
             Some("greetings")
-        } else if rel.starts_with("lorebook/") && (rel.ends_with("/_order.yaml") || rel.ends_with("/_index.yaml") || !rel.ends_with(".md")) {
+        } else if rel.starts_with("lorebook/")
+            && (rel.ends_with("/_order.yaml")
+                || rel.ends_with("/_index.yaml")
+                || !rel.ends_with(".md"))
+        {
             Some("lorebook")
-        } else if rel.starts_with("scripts/lua/") && (rel.ends_with("/_order.yaml") || rel.ends_with("/_index.yaml") || !rel.ends_with(".lua")) {
+        } else if rel.starts_with("scripts/lua/")
+            && (rel.ends_with("/_order.yaml")
+                || rel.ends_with("/_index.yaml")
+                || !rel.ends_with(".lua"))
+        {
             Some("scripts/lua")
-        } else if rel.starts_with("scripts/regex/") && (rel.ends_with("/_order.yaml") || rel.ends_with("/_index.yaml") || !(rel.ends_with(".yaml") || rel.ends_with(".yml"))) {
+        } else if rel.starts_with("scripts/regex/")
+            && (rel.ends_with("/_order.yaml")
+                || rel.ends_with("/_index.yaml")
+                || !(rel.ends_with(".yaml") || rel.ends_with(".yml")))
+        {
             Some("scripts/regex")
-        } else if rel.starts_with("prompts/") && (rel.ends_with("/_order.yaml") || rel.ends_with("/_index.yaml") || !rel.ends_with(".md")) {
+        } else if rel.starts_with("prompts/")
+            && (rel.ends_with("/_order.yaml")
+                || rel.ends_with("/_index.yaml")
+                || !rel.ends_with(".md"))
+        {
             Some("prompts")
         } else {
             None
@@ -697,13 +726,21 @@ pub fn studio_instance_info_path() -> Option<PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let trimmed = local.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("Uifumi").join("studio-instance.json"));
+            return Some(
+                PathBuf::from(trimmed)
+                    .join("Uifumi")
+                    .join("studio-instance.json"),
+            );
         }
     }
     std::env::var("HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".uifumi").join("studio-instance.json"))
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".uifumi")
+                .join("studio-instance.json")
+        })
 }
 
 pub fn notify_studio_workspace_changed(workspace_dir: &Path, changed_paths: &[String]) {
@@ -728,7 +765,11 @@ pub fn notify_studio_workspace_changed(workspace_dir: &Path, changed_paths: &[St
         .to_string_lossy()
         .strip_prefix(r"\\?\")
         .map(String::from)
-        .unwrap_or_else(|| canonical_or_raw(workspace_dir).to_string_lossy().to_string());
+        .unwrap_or_else(|| {
+            canonical_or_raw(workspace_dir)
+                .to_string_lossy()
+                .to_string()
+        });
     let payload = StudioForwardPayload {
         nonce: info.nonce,
         deep_link: None,

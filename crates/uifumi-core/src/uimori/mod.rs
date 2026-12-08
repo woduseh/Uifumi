@@ -1,9 +1,11 @@
 mod client;
 mod deeplink;
+mod env;
 mod sync_content;
 mod sync_preset;
 
 pub use deeplink::{find_linked_workspace, parse_uifumi_uri, UimoriDeepLink};
+pub use env::{env_or_winreg, resolve_uimori_token, resolve_uimori_url, DEFAULT_UIMORI_URL};
 pub use sync_content::{compute_workspace_asset_hashes, compute_workspace_asset_hashes_with_cache};
 
 use crate::{
@@ -122,7 +124,6 @@ pub struct UimoriPullResult {
     pub byte_size: u64,
 }
 
-
 pub fn get_uimori_link(workspace_dir: &Path) -> Option<UimoriLinkState> {
     let p = workspace_dir.join(".uifumi").join("uimori-link.json");
     fs::read_to_string(p)
@@ -135,7 +136,6 @@ pub fn save_uimori_link(workspace_dir: &Path, state: &UimoriLinkState) -> Result
     let bytes = serde_json::to_vec_pretty(state)?;
     write_atomic(&p, &bytes)
 }
-
 
 pub fn list_uimori_library(
     base_url: &str,
@@ -157,7 +157,11 @@ pub fn list_uimori_library(
             if !has_pkg {
                 continue;
             }
-            let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let id = c
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if id.is_empty() {
                 continue;
             }
@@ -186,7 +190,11 @@ pub fn list_uimori_library(
 
     if let Some(presets) = json.get("promptPresets").and_then(|v| v.as_array()) {
         for p in presets {
-            let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let id = p
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if id.is_empty() {
                 continue;
             }
@@ -211,7 +219,11 @@ pub fn list_uimori_library(
     Ok(items)
 }
 
-fn detect_export_ext(resource_kind: &str, headers: &BTreeMap<String, String>, bytes: &[u8]) -> &'static str {
+fn detect_export_ext(
+    resource_kind: &str,
+    headers: &BTreeMap<String, String>,
+    bytes: &[u8],
+) -> &'static str {
     if resource_kind == "prompt-preset" {
         return "risup";
     }
@@ -270,7 +282,8 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
         pulled_doc.manifest.uimori_kind = Some("persona".into());
         crate::workspace::save_workspace(target_dir, &pulled_doc)?;
     }
-    let (asset_hashes, asset_stats) = compute_workspace_asset_hashes_with_cache(target_dir, None, true);
+    let (asset_hashes, asset_stats) =
+        compute_workspace_asset_hashes_with_cache(target_dir, None, true);
 
     save_uimori_link(
         target_dir,
@@ -298,7 +311,6 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
         byte_size,
     })
 }
-
 
 fn try_in_place_sync(
     client: &mut UimoriClient,
@@ -415,8 +427,7 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                 .unwrap_or(&file_name)
                 .to_string();
 
-            let create_chat =
-                req.create_chat && uimori_kind == "bot" && same_server_link.is_none();
+            let create_chat = req.create_chat && uimori_kind == "bot" && same_server_link.is_none();
             let mut apply_payload = json!({
                 "idempotencyKey": Uuid::new_v4().to_string(),
                 "digest": digest,
@@ -551,15 +562,14 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::sync_preset::reconcile_risup_values;
-    use base64::{engine::general_purpose::STANDARD as B64, Engine};
-    use std::time::Duration;
+    use super::*;
     use crate::workspace::{init_workspace, save_workspace};
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
     use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn pushes_charx_links_and_syncs_in_place_on_second_save() {
@@ -799,18 +809,20 @@ mod tests {
                     "/api/library?view=summary" => tiny_http::Response::from_string(
                         r#"{"contents":[{"id":"bot_9","revision":3,"kind":"bot","title":"LibraryBot","hasPackage":true}],"promptPresets":[{"id":"pr_1","revision":2,"title":"Pheme","role":"main"}]}"#,
                     ),
-                    "/api/content/bot_9/risu-export" => tiny_http::Response::from_data(charx_bytes.clone())
-                        .with_header(
-                            tiny_http::Header::from_bytes(&b"X-Uimori-Revision"[..], &b"3"[..])
-                                .unwrap(),
-                        )
-                        .with_header(
-                            tiny_http::Header::from_bytes(
-                                &b"Content-Disposition"[..],
-                                &b"attachment; filename=\"uimori.charx\""[..],
+                    "/api/content/bot_9/risu-export" => {
+                        tiny_http::Response::from_data(charx_bytes.clone())
+                            .with_header(
+                                tiny_http::Header::from_bytes(&b"X-Uimori-Revision"[..], &b"3"[..])
+                                    .unwrap(),
                             )
-                            .unwrap(),
-                        ),
+                            .with_header(
+                                tiny_http::Header::from_bytes(
+                                    &b"Content-Disposition"[..],
+                                    &b"attachment; filename=\"uimori.charx\""[..],
+                                )
+                                .unwrap(),
+                            )
+                    }
                     other => panic!("Unexpected request: {other}"),
                 };
                 let _ = req.respond(resp);
@@ -978,9 +990,7 @@ mod tests {
                     ("POST", "/api/package-image-blobs") => {
                         blob_uploads += 1;
                         let parsed: Value = serde_json::from_slice(&body).unwrap();
-                        let decoded = B64
-                            .decode(parsed["base64"].as_str().unwrap())
-                            .unwrap();
+                        let decoded = B64.decode(parsed["base64"].as_str().unwrap()).unwrap();
                         let h = if decoded.last() == Some(&2) {
                             hash_b_c.clone()
                         } else {
@@ -1067,9 +1077,16 @@ mod tests {
         assert_eq!(parsed.target_id, "bot_42");
         assert_eq!(parsed.title.as_deref(), Some("고서관"));
 
-        assert!(parse_uifumi_uri("http://open?url=http://127.0.0.1:4310&kind=content&id=a").is_none());
-        assert!(parse_uifumi_uri("uifumi://open?url=http://127.0.0.1:4310&kind=evil&id=a").is_none());
-        assert!(parse_uifumi_uri("uifumi://open?url=http://127.0.0.1:4310&kind=content&id=../bad").is_none());
+        assert!(
+            parse_uifumi_uri("http://open?url=http://127.0.0.1:4310&kind=content&id=a").is_none()
+        );
+        assert!(
+            parse_uifumi_uri("uifumi://open?url=http://127.0.0.1:4310&kind=evil&id=a").is_none()
+        );
+        assert!(
+            parse_uifumi_uri("uifumi://open?url=http://127.0.0.1:4310&kind=content&id=../bad")
+                .is_none()
+        );
 
         let root = tempfile::tempdir().unwrap();
         let ws = root.path().join("my-bot");
@@ -1154,11 +1171,13 @@ mod tests {
                             r#"{"id":"preset_existing","revision":1,"role":"main","program":{"version":1,"nativeRisuPreset":{"version":1,"preset":{}}},"values":{"stale_key":"1"}}"#,
                         )
                     }
-                    ("POST", "/api/resources/save") => tiny_http::Response::from_string(
-                        r#"{"message":"validation failed"}"#,
-                    )
-                    .with_status_code(400),
-                    other => panic!("Unexpected fallback request (should not duplicate!): {other:?}"),
+                    ("POST", "/api/resources/save") => {
+                        tiny_http::Response::from_string(r#"{"message":"validation failed"}"#)
+                            .with_status_code(400)
+                    }
+                    other => {
+                        panic!("Unexpected fallback request (should not duplicate!): {other:?}")
+                    }
                 };
                 let _ = req.respond(resp);
             }
@@ -1261,9 +1280,9 @@ mod tests {
                 let _ = req.as_reader().read_to_end(&mut body_bytes);
 
                 let resp = match (req.method().as_str(), url.as_str()) {
-                    ("GET", "/api/session") => {
-                        tiny_http::Response::from_string(r#"{"required":false,"authenticated":true}"#)
-                    }
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
                     ("POST", "/api/uploads") => tiny_http::Response::from_string(
                         r#"{"uploadId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","bytes":100,"sha256":"abc"}"#,
                     ),
@@ -1333,7 +1352,8 @@ mod tests {
     }
 
     #[test]
-    fn in_place_sync_reconciles_server_profile_refs_preserves_null_module_and_pull_records_persona_kind() {
+    fn in_place_sync_reconciles_server_profile_refs_preserves_null_module_and_pull_records_persona_kind(
+    ) {
         let stage = tempfile::tempdir().unwrap();
         let ws_dir = stage.path().join("persona_sync");
         init_workspace(&ws_dir, ArtifactKind::Charx, "Seo Yuhan").unwrap();
@@ -1381,9 +1401,11 @@ mod tests {
                     ("GET", "/api/session") => tiny_http::Response::from_string(
                         r#"{"required":false,"authenticated":true}"#,
                     ),
-                    ("GET", "/api/resources/content/persona_7") => tiny_http::Response::from_string(
-                        r#"{"id":"persona_7","revision":2,"kind":"persona","title":"Seo Yuhan","description":"","text":"","loading":"pinned","relatedIds":[],"package":{"version":2,"nativeRisu":{"version":1,"card":{"name":"Seo Yuhan","extensions":{"uimori":{"illustrationProfiles":[{"id":"seo-yuhan","name":"Seo Yuhan","appearance":"old","referenceImageId":"srv-img-1","referenceCrop":{"x":0.1,"y":0.2,"w":0.5,"h":0.5},"outfits":[{"id":"suit","label":"Suit","prompt":"old","referenceImageId":"srv-outfit-1","referenceCrop":{"x":0.0,"y":0.0,"w":1.0,"h":1.0}}]}]}}},"module":null,"assets":[],"sourceHash":"old"}}}"#,
-                    ),
+                    ("GET", "/api/resources/content/persona_7") => {
+                        tiny_http::Response::from_string(
+                            r#"{"id":"persona_7","revision":2,"kind":"persona","title":"Seo Yuhan","description":"","text":"","loading":"pinned","relatedIds":[],"package":{"version":2,"nativeRisu":{"version":1,"card":{"name":"Seo Yuhan","extensions":{"uimori":{"illustrationProfiles":[{"id":"seo-yuhan","name":"Seo Yuhan","appearance":"old","referenceImageId":"srv-img-1","referenceCrop":{"x":0.1,"y":0.2,"w":0.5,"h":0.5},"outfits":[{"id":"suit","label":"Suit","prompt":"old","referenceImageId":"srv-outfit-1","referenceCrop":{"x":0.0,"y":0.0,"w":1.0,"h":1.0}}]}]}}},"module":null,"assets":[],"sourceHash":"old"}}}"#,
+                        )
+                    }
                     ("POST", "/api/resources/save") => {
                         let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
                         assert_eq!(parsed["model"]["kind"], "persona");

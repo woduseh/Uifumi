@@ -50,7 +50,7 @@
   --hairline-strong: #cfd5e0;
   --focus-ring: #2563eb;
 
-  --danger: #dc2626;
+  --danger: #b91c1c;
   --danger-tint: #fef2f2;
   --warning: #b45309;
   --warning-tint: #fffbeb;
@@ -103,8 +103,8 @@
   --ink-secondary: #cbd2df;
   --ink-muted: #939db0;
 
-  --accent: #3b82f6;
-  --accent-hover: #60a5fa;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
   --accent-ink: #ffffff;
   --accent-text: #93c5fd;
   --accent-tint: rgba(59, 130, 246, 0.16);

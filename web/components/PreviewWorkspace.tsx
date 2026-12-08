@@ -69,7 +69,7 @@ export function PreviewWorkspace({
     return { ...out, ...toggleOverrides };
   }, [toggleItems, toggleOverrides]);
 
-  const { safeIndex, rendered } = usePreviewSimulation({
+  const { safeIndex, simError, rendered } = usePreviewSimulation({
     doc,
     greetingIndex,
     userName,
@@ -286,6 +286,12 @@ export function PreviewWorkspace({
               </span>
             )}
           </div>
+        </div>
+      )}
+
+      {simError && (
+        <div className="notice-bar error" role="alert">
+          <span>미리보기 시뮬레이션 오류: {simError}</span>
         </div>
       )}
 

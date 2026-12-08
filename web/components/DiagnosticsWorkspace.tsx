@@ -41,7 +41,24 @@ const CATEGORY_LABELS: Record<string, string> = {
   lore: '로어북',
   assets: '에셋',
   variables: '변수',
+  toggles: '토글',
+  ui: 'UI/HTML',
+  meta: '설정·확장',
 };
+
+function matchesDiagnosticCategory(section: string, category: string): boolean {
+  if (category === 'all') return true;
+  if (category === 'ui') return section === 'ui' || section === 'html';
+  if (category === 'meta') {
+    return (
+      section === 'manifest' ||
+      section === 'module' ||
+      section === 'illustration_profiles' ||
+      section === 'translation_guide'
+    );
+  }
+  return section === category;
+}
 
 function severityMeta(sev: DiagnosticSeverity): { label: string; className: string } {
   if (sev === 'error') return { label: '오류', className: 'diag-sev-error' };
@@ -80,7 +97,7 @@ export function DiagnosticsWorkspace({
 
   const findings = diagnosis?.findings ?? [];
   const filteredFindings = useMemo(
-    () => (category === 'all' ? findings : findings.filter((f) => f.section === category)),
+    () => findings.filter((f) => matchesDiagnosticCategory(f.section, category)),
     [findings, category],
   );
 
@@ -107,6 +124,8 @@ export function DiagnosticsWorkspace({
         doc,
       );
       setSimResult(res);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
       setSimRunning(false);
     }
@@ -346,7 +365,7 @@ export function DiagnosticsWorkspace({
                 style={{
                   borderColor:
                     testReport.scenario_count === 0
-                      ? 'var(--line)'
+                      ? 'var(--hairline-strong)'
                       : testReport.ok
                         ? 'var(--ok)'
                         : 'var(--danger)',
@@ -382,7 +401,7 @@ export function DiagnosticsWorkspace({
                 {testReport.scenario_count === 0 ? (
                   <div
                     className="regex-output"
-                    style={{ fontSize: 'var(--text-xs)', whiteSpace: 'pre-wrap' }}
+                    style={{ fontSize: '0.75rem', whiteSpace: 'pre-wrap' }}
                   >
                     {
                       '공방 폴더에 .uifumi/tests/smoke.yaml 파일을 추가하면 멀티턴 변수·로어북·프롬프트 단언을 자동 검증합니다.\n예: scenarios: [{ name: "basic", turns: [{ user: "안녕", expect: { no_unexpanded_cbs: true } }] }]'

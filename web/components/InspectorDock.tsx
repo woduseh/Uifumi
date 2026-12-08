@@ -36,7 +36,24 @@ const DOCK_CATEGORIES: Record<string, string> = {
   lore: '로어북',
   assets: '에셋',
   variables: '변수',
+  toggles: '토글',
+  ui: 'UI/HTML',
+  meta: '설정·확장',
 };
+
+function matchesDockCategory(section: string, category: string): boolean {
+  if (category === 'all') return true;
+  if (category === 'ui') return section === 'ui' || section === 'html';
+  if (category === 'meta') {
+    return (
+      section === 'manifest' ||
+      section === 'module' ||
+      section === 'illustration_profiles' ||
+      section === 'translation_guide'
+    );
+  }
+  return section === category;
+}
 
 function severityMeta(sev: DiagnosticSeverity): { label: string; className: string } {
   if (sev === 'error') return { label: '오류', className: 'diag-sev-error' };
@@ -69,7 +86,7 @@ export function InspectorDock({
     direction: 'left',
   });
 
-  const { safeIndex, rendered } = usePreviewSimulation({
+  const { safeIndex, simError, rendered } = usePreviewSimulation({
     doc,
     greetingIndex,
     enabled: activeTab === 'preview',
@@ -77,7 +94,7 @@ export function InspectorDock({
 
   const findings = diagnosis?.findings ?? [];
   const filteredFindings = useMemo(
-    () => (category === 'all' ? findings : findings.filter((f) => f.section === category)),
+    () => findings.filter((f) => matchesDockCategory(f.section, category)),
     [findings, category],
   );
   const errorCount = diagnosis?.error_count ?? 0;
@@ -182,6 +199,12 @@ export function InspectorDock({
                 </button>
               </div>
             </div>
+
+            {simError && (
+              <div className="notice-bar error" role="alert" style={{ borderRadius: 6 }}>
+                <span>미리보기 시뮬레이션 오류: {simError}</span>
+              </div>
+            )}
 
             <div className={`preview-stage${viewport === 'mobile' ? ' mobile-width' : ''}`}>
               <PreviewFrame

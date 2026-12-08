@@ -38,9 +38,11 @@ export function LuaTriggerPane({
   const [luaTestMsg, setLuaTestMsg] = useState('');
   const [luaTestBusy, setLuaTestBusy] = useState(false);
   const [luaTestResult, setLuaTestResult] = useState<SimulateResult | null>(null);
+  const [luaTestError, setLuaTestError] = useState<string | null>(null);
 
   const runLuaSandbox = async () => {
     setLuaTestBusy(true);
+    setLuaTestError(null);
     try {
       const modeMap: Record<string, string> = {
         display: 'editdisplay',
@@ -61,6 +63,8 @@ export function LuaTriggerPane({
         doc,
       );
       setLuaTestResult(res);
+    } catch (err) {
+      setLuaTestError(err instanceof Error ? err.message : String(err));
     } finally {
       setLuaTestBusy(false);
     }
@@ -142,6 +146,12 @@ export function LuaTriggerPane({
             </button>
           </div>
         </div>
+
+        {luaTestError && (
+          <div className="notice-bar error" role="alert" style={{ borderRadius: 6 }}>
+            <span>Lua 실험 오류: {luaTestError}</span>
+          </div>
+        )}
 
         {luaTestResult && (
           <div className="field-row">

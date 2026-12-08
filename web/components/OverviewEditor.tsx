@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { filterFindingsForFile } from '../lib/cm-diagnostics';
 import { reorderList } from '../lib/reorder';
 import type { DiagnosticFinding, FocusRequest, VarLocation, WorkspaceDocument } from '../lib/types';
@@ -51,6 +51,47 @@ export function OverviewEditor({
   const isRisup = doc.kind === 'risup';
   const descFile = isRisup ? 'main-prompt.md' : 'description.md';
   const [slotDraft, setSlotDraft] = useState<string>('main');
+  const [showProfilesJson, setShowProfilesJson] = useState(
+    () => doc.illustration_profiles !== undefined,
+  );
+  const [profilesDraft, setProfilesDraft] = useState(() =>
+    doc.illustration_profiles !== undefined
+      ? JSON.stringify(doc.illustration_profiles, null, 2)
+      : '',
+  );
+  const [profilesErr, setProfilesErr] = useState<string | null>(null);
+  const [showGuideJson, setShowGuideJson] = useState(() => doc.translation_guide !== undefined);
+  const [guideDraft, setGuideDraft] = useState(() =>
+    doc.translation_guide !== undefined ? JSON.stringify(doc.translation_guide, null, 2) : '',
+  );
+  const [guideErr, setGuideErr] = useState<string | null>(null);
+
+  const profilesSyncKey = `${doc.workspace_dir}\0${doc.illustration_profiles !== undefined ? JSON.stringify(doc.illustration_profiles, null, 2) : ''}`;
+  const guideSyncKey = `${doc.workspace_dir}\0${doc.translation_guide !== undefined ? JSON.stringify(doc.translation_guide, null, 2) : ''}`;
+
+  useEffect(() => {
+    const sep = profilesSyncKey.indexOf('\0');
+    const serialized = sep >= 0 ? profilesSyncKey.slice(sep + 1) : '';
+    setProfilesDraft(serialized);
+    setProfilesErr(null);
+    setShowProfilesJson(serialized.length > 0);
+  }, [profilesSyncKey]);
+
+  useEffect(() => {
+    const sep = guideSyncKey.indexOf('\0');
+    const serialized = sep >= 0 ? guideSyncKey.slice(sep + 1) : '';
+    setGuideDraft(serialized);
+    setGuideErr(null);
+    setShowGuideJson(serialized.length > 0);
+  }, [guideSyncKey]);
+
+  useEffect(() => {
+    if (focusRequest?.file === 'illustration-profiles.json') {
+      setShowProfilesJson(true);
+    } else if (focusRequest?.file === 'translation-guide.json') {
+      setShowGuideJson(true);
+    }
+  }, [focusRequest]);
 
   const descDiags = useMemo(() => filterFindingsForFile(findings, descFile), [findings, descFile]);
   const jailbreakDiags = useMemo(() => filterFindingsForFile(findings, 'jailbreak.md'), [findings]);
@@ -138,6 +179,95 @@ export function OverviewEditor({
                   }
                 />
               </div>
+              <div className="field-row">
+                <label htmlFor="ov-uimori-kind">Uimori 서재 종류 (uimori_kind)</label>
+                <Select
+                  id="ov-uimori-kind"
+                  value={doc.manifest.uimori_kind ?? ''}
+                  options={[
+                    { value: '', label: '자동 (기본값)' },
+                    { value: 'bot', label: '봇 (bot)' },
+                    { value: 'persona', label: '페르소나 (persona)' },
+                    { value: 'module', label: '모듈 (module)' },
+                  ]}
+                  onChange={(val) =>
+                    onChange((p) => ({
+                      ...p,
+                      manifest: { ...p.manifest, uimori_kind: val || undefined },
+                    }))
+                  }
+                />
+              </div>
+              {doc.kind === 'risum' && (
+                <>
+                  <div className="field-row">
+                    <label htmlFor="ov-mod-id">모듈 ID (module_id)</label>
+                    <input
+                      id="ov-mod-id"
+                      className="text-input mono"
+                      value={doc.manifest.module_id ?? ''}
+                      placeholder="예: my-module-v1"
+                      onChange={(e) =>
+                        onChange((p) => ({
+                          ...p,
+                          manifest: {
+                            ...p.manifest,
+                            module_id: e.target.value.trim() || undefined,
+                          },
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="field-row">
+                    <label htmlFor="ov-mod-ns">네임스페이스 (module_namespace)</label>
+                    <input
+                      id="ov-mod-ns"
+                      className="text-input mono"
+                      value={doc.manifest.module_namespace ?? ''}
+                      placeholder="선택 사항"
+                      onChange={(e) =>
+                        onChange((p) => ({
+                          ...p,
+                          manifest: {
+                            ...p.manifest,
+                            module_namespace: e.target.value.trim() || undefined,
+                          },
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="field-row" style={{ gridColumn: '1 / -1' }}>
+                    <div className="props-switches">
+                      <label className="prop-check">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(doc.manifest.low_level_access)}
+                          onChange={(e) =>
+                            onChange((p) => ({
+                              ...p,
+                              manifest: { ...p.manifest, low_level_access: e.target.checked },
+                            }))
+                          }
+                        />
+                        <span>Low Level Access (모듈 전역)</span>
+                      </label>
+                      <label className="prop-check">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(doc.manifest.hide_icon)}
+                          onChange={(e) =>
+                            onChange((p) => ({
+                              ...p,
+                              manifest: { ...p.manifest, hide_icon: e.target.checked },
+                            }))
+                          }
+                        />
+                        <span>아이콘 숨김 (hide_icon)</span>
+                      </label>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <>
@@ -162,11 +292,15 @@ export function OverviewEditor({
                     id="ov-temp"
                     type="number"
                     className="text-input"
-                    value={doc.manifest.temperature ?? 80}
+                    value={doc.manifest.temperature ?? ''}
+                    placeholder="80"
                     onChange={(e) =>
                       onChange((p) => ({
                         ...p,
-                        manifest: { ...p.manifest, temperature: Number(e.target.value) },
+                        manifest: {
+                          ...p.manifest,
+                          temperature: parseOptionalNumber(e.target.value),
+                        },
                       }))
                     }
                   />
@@ -177,11 +311,15 @@ export function OverviewEditor({
                     id="ov-maxctx"
                     type="number"
                     className="text-input"
-                    value={doc.manifest.max_context ?? 4000}
+                    value={doc.manifest.max_context ?? ''}
+                    placeholder="4000"
                     onChange={(e) =>
                       onChange((p) => ({
                         ...p,
-                        manifest: { ...p.manifest, max_context: Number(e.target.value) },
+                        manifest: {
+                          ...p.manifest,
+                          max_context: parseOptionalNumber(e.target.value),
+                        },
                       }))
                     }
                   />
@@ -192,11 +330,15 @@ export function OverviewEditor({
                     id="ov-maxres"
                     type="number"
                     className="text-input"
-                    value={doc.manifest.max_response ?? 1000}
+                    value={doc.manifest.max_response ?? ''}
+                    placeholder="1000"
                     onChange={(e) =>
                       onChange((p) => ({
                         ...p,
-                        manifest: { ...p.manifest, max_response: Number(e.target.value) },
+                        manifest: {
+                          ...p.manifest,
+                          max_response: parseOptionalNumber(e.target.value),
+                        },
                       }))
                     }
                   />
@@ -450,6 +592,185 @@ export function OverviewEditor({
             )}
           </section>
         )}
+
+        <section className="sheet-section">
+          <h2>Uimori 확장 메타데이터</h2>
+
+          <div className="field-row">
+            <div className="field-label-row">
+              <label htmlFor="ov-translation-guide">번역 가이드 (translation-guide.json)</label>
+              <div className="header-cluster">
+                {!showGuideJson ? (
+                  <button
+                    type="button"
+                    className="btn-subtle btn-compact"
+                    onClick={() => {
+                      const initVal = { instructions: '', terms: [] };
+                      setShowGuideJson(true);
+                      setGuideDraft(JSON.stringify(initVal, null, 2));
+                      setGuideErr(null);
+                      onChange((p) => ({ ...p, translation_guide: initVal }));
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>번역 가이드 추가</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-ghost btn-compact"
+                    onClick={() => {
+                      setShowGuideJson(false);
+                      setGuideDraft('');
+                      setGuideErr(null);
+                      onChange((p) => ({ ...p, translation_guide: undefined }));
+                    }}
+                  >
+                    <Trash2 size={13} />
+                    <span>제거</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {showGuideJson && (
+              <>
+                <textarea
+                  id="ov-translation-guide"
+                  className="text-input mono"
+                  rows={8}
+                  style={{ height: 'auto', padding: '8px 10px', resize: 'vertical' }}
+                  value={guideDraft}
+                  onChange={(e) => {
+                    const nextRaw = e.target.value;
+                    setGuideDraft(nextRaw);
+                    if (!nextRaw.trim()) {
+                      setGuideErr(null);
+                      onChange((p) => ({ ...p, translation_guide: undefined }));
+                      return;
+                    }
+                    try {
+                      const parsed = JSON.parse(nextRaw) as unknown;
+                      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                        setGuideErr('translation-guide.json은 JSON 객체여야 합니다.');
+                        return;
+                      }
+                      setGuideErr(null);
+                      onChange((p) => ({
+                        ...p,
+                        translation_guide: parsed as Record<string, unknown>,
+                      }));
+                    } catch (err) {
+                      setGuideErr(err instanceof Error ? err.message : 'JSON 파싱 오류');
+                    }
+                  }}
+                  placeholder={
+                    '{\n  "instructions": "",\n  "terms": [{ "source": "", "target": "" }]\n}'
+                  }
+                />
+                {guideErr && (
+                  <span
+                    className="diag-sev-error"
+                    role="alert"
+                    style={{ fontSize: 'var(--text-sm)' }}
+                  >
+                    JSON 오류: {guideErr}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+
+          {doc.kind === 'charx' && (
+            <div className="field-row">
+              <div className="field-label-row">
+                <label htmlFor="ov-illustration-profiles">
+                  삽화 프로필 (illustration-profiles.json)
+                </label>
+                <div className="header-cluster">
+                  {!showProfilesJson ? (
+                    <button
+                      type="button"
+                      className="btn-subtle btn-compact"
+                      onClick={() => {
+                        const initVal = [
+                          {
+                            id: 'main',
+                            name: doc.manifest.name || 'Character',
+                            baseAppearance: '',
+                          },
+                        ];
+                        setShowProfilesJson(true);
+                        setProfilesDraft(JSON.stringify(initVal, null, 2));
+                        setProfilesErr(null);
+                        onChange((p) => ({ ...p, illustration_profiles: initVal }));
+                      }}
+                    >
+                      <Plus size={13} />
+                      <span>삽화 프로필 추가</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-compact"
+                      onClick={() => {
+                        setShowProfilesJson(false);
+                        setProfilesDraft('');
+                        setProfilesErr(null);
+                        onChange((p) => ({ ...p, illustration_profiles: undefined }));
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      <span>제거</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              {showProfilesJson && (
+                <>
+                  <textarea
+                    id="ov-illustration-profiles"
+                    className="text-input mono"
+                    rows={8}
+                    style={{ height: 'auto', padding: '8px 10px', resize: 'vertical' }}
+                    value={profilesDraft}
+                    onChange={(e) => {
+                      const nextRaw = e.target.value;
+                      setProfilesDraft(nextRaw);
+                      if (!nextRaw.trim()) {
+                        setProfilesErr(null);
+                        onChange((p) => ({ ...p, illustration_profiles: undefined }));
+                        return;
+                      }
+                      try {
+                        const parsed = JSON.parse(nextRaw) as unknown;
+                        if (!Array.isArray(parsed)) {
+                          setProfilesErr('illustration-profiles.json은 JSON 배열이어야 합니다.');
+                          return;
+                        }
+                        setProfilesErr(null);
+                        onChange((p) => ({ ...p, illustration_profiles: parsed }));
+                      } catch (err) {
+                        setProfilesErr(err instanceof Error ? err.message : 'JSON 파싱 오류');
+                      }
+                    }}
+                    placeholder={
+                      '[\n  {\n    "id": "main",\n    "name": "Character",\n    "baseAppearance": ""\n  }\n]'
+                    }
+                  />
+                  {profilesErr && (
+                    <span
+                      className="diag-sev-error"
+                      role="alert"
+                      style={{ fontSize: 'var(--text-sm)' }}
+                    >
+                      JSON 오류: {profilesErr}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

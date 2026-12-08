@@ -32,6 +32,7 @@ export function useResizablePane({
   );
   const [dragging, setDragging] = useState(false);
   const widthRef = useRef(width);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
   widthRef.current = width;
 
   const persist = useCallback(
@@ -68,8 +69,9 @@ export function useResizablePane({
         persist(next);
         return;
       }
+      cleanupDragRef.current?.();
       const target = e.currentTarget;
-      target.setPointerCapture(e.pointerId);
+      target.setPointerCapture?.(e.pointerId);
       const startX = e.clientX;
       const startWidth = widthRef.current;
       setDragging(true);
@@ -83,6 +85,7 @@ export function useResizablePane({
       };
 
       const finish = () => {
+        cleanupDragRef.current = null;
         setDragging(false);
         document.body.classList.remove('resizing-pane');
         persist(widthRef.current);
@@ -91,6 +94,7 @@ export function useResizablePane({
         window.removeEventListener('pointercancel', finish);
       };
 
+      cleanupDragRef.current = finish;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', finish);
       window.addEventListener('pointercancel', finish);
@@ -129,10 +133,20 @@ export function useResizablePane({
   );
 
   useEffect(() => {
+    const onResize = () => {
+      const clamped = clamp(widthRef.current);
+      if (clamped !== widthRef.current) {
+        widthRef.current = clamped;
+        setWidth(clamped);
+      }
+    };
+    window.addEventListener('resize', onResize);
     return () => {
+      window.removeEventListener('resize', onResize);
+      cleanupDragRef.current?.();
       document.body.classList.remove('resizing-pane');
     };
-  }, []);
+  }, [clamp]);
 
   return {
     width,

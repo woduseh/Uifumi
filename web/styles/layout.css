@@ -833,6 +833,24 @@
   gap: 2px;
 }
 
+button.list-item-main {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+button.list-item-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 .list-item-title {
   font-size: var(--text-sm);
   font-weight: 600;
