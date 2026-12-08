@@ -420,10 +420,13 @@ export function openInOs(workspaceDir: string, target: 'explorer' | 'terminal' |
 }
 
 export function getAppInfo() {
-  return callRawBackend<{ version: string; cli_path: string; home_dir: string }>(
-    'get_app_info',
-    {},
-  );
+  return callRawBackend<{
+    version: string;
+    cli_path: string;
+    home_dir: string;
+    default_uimori_url?: string;
+    has_env_uimori_token?: boolean;
+  }>('get_app_info', {});
 }
 
 export function inspectDroppedPath(path: string) {
@@ -491,12 +494,18 @@ export function assetUrl(workspaceDir: string, relPath: string): string {
   return `/api/asset?${params.toString()}`;
 }
 
-export function thumbUrl(workspaceDir: string, relPath: string): string {
+export function thumbUrl(
+  workspaceDir: string,
+  relPath: string,
+  cacheKey?: string | number,
+): string {
   if (isTauriRuntime()) {
     const clean = `${workspaceDir.replace(/\\/g, '/')}/${relPath.replace(/^\/+/, '')}`;
-    return convertFileSrc(clean, 'uifumi-thumb');
+    const base = convertFileSrc(clean, 'uifumi-thumb');
+    return cacheKey !== undefined ? `${base}?v=${encodeURIComponent(String(cacheKey))}` : base;
   }
   const params = new URLSearchParams({ workspace: workspaceDir, path: relPath });
+  if (cacheKey !== undefined) params.set('v', String(cacheKey));
   return `/api/thumb?${params.toString()}`;
 }
 

@@ -70,4 +70,28 @@ describe('preview-render', () => {
     expect(srcDoc).toContain('data-theme="dark"');
     expect(srcDoc).toContain('<p>Hi</p>');
   });
+
+  it('substitutes asset macros in background HTML and CSS, and preserves fenced code style blocks', () => {
+    const bg =
+      '<style>.bg { background: url({{raw::bg.night}}); }</style><div class="hero">{{raw::hero_smile}}</div>';
+    const text = '```html\n<style>.code-example { color: green; }</style>\n```\nHello';
+
+    const { html, rawCss } = renderPreviewHtml(text, bg, 'C:/work/bot', ASSETS);
+    expect(rawCss).toContain(
+      '/api/asset?workspace=C%3A%2Fwork%2Fbot&path=assets%2Fother%2Fbg.night.png',
+    );
+    expect(rawCss).not.toContain('.code-example');
+    expect(html).toContain('hero_smile.webp');
+    expect(html).toContain('&lt;style&gt;.code-example');
+  });
+
+  it('allows asset:// URIs through DOMPurify', () => {
+    const { html } = renderPreviewHtml(
+      '<img src="asset://localhost/hero.webp" alt="hero" />',
+      '',
+      'C:/work/bot',
+      ASSETS,
+    );
+    expect(html).toContain('src="asset://localhost/hero.webp"');
+  });
 });

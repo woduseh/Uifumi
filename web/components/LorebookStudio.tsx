@@ -387,7 +387,15 @@ export function LorebookStudio({
                     }}
                   >
                     <GripVertical size={13} className="drag-grip" aria-hidden="true" />
-                    <div className="list-item-main">
+                    <button
+                      type="button"
+                      className="list-item-main"
+                      aria-current={selectedIdx === index ? 'true' : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedIdx(index);
+                      }}
+                    >
                       <span className="list-item-title">
                         {isFolder && (
                           <Folder size={13} style={{ marginRight: 6, verticalAlign: -2 }} />
@@ -401,7 +409,7 @@ export function LorebookStudio({
                             : `${item.keys || '키워드 없음'} · 순서 ${item.insert_order}`}
                         </span>
                       )}
-                    </div>
+                    </button>
                     <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"

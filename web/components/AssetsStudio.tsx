@@ -1,4 +1,16 @@
-import { Copy, PenSquare, Plus, Search, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import {
+  Copy,
+  Film,
+  Music,
+  PenSquare,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   analyzeAssetWizard,
@@ -31,6 +43,8 @@ const GRID_GAP = 14;
 const MIN_TILE_WIDTH = 172;
 const TILE_META_HEIGHT = 68;
 const LIST_ROW_STEP = 66;
+const AUDIO_EXTS = new Set(['mp3', 'ogg', 'wav', 'flac', 'm4a', 'aac']);
+const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'mkv']);
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -466,54 +480,77 @@ export function AssetsStudio({
                         gap: GRID_GAP,
                       }}
                     >
-                      {rowItems.map((a) => (
-                        <div key={a.path} className="asset-tile">
-                          <img
-                            className="asset-thumb"
-                            src={thumbUrl(doc.workspace_dir, a.path)}
-                            alt={a.name}
-                            loading="lazy"
-                            decoding="async"
-                          />
-                          <div className="asset-meta">
-                            <span className="asset-name" title={a.path}>
-                              {a.name}.{a.ext}
-                            </span>
-                            <div className="asset-meta-bottom">
-                              <span className="asset-size">{formatBytes(a.size_bytes)}</span>
-                              <div className="asset-actions">
-                                <button
-                                  type="button"
-                                  className="icon-mini"
-                                  title={`{{raw::${a.name}}} 복사`}
-                                  aria-label={`${a.name} 태그 복사`}
-                                  onClick={() => void handleCopyTag(a)}
-                                >
-                                  <Copy size={13} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon-mini"
-                                  title="이름 변경"
-                                  aria-label={`${a.name} 이름 변경`}
-                                  onClick={() => setRenaming(a)}
-                                >
-                                  <PenSquare size={13} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon-mini danger"
-                                  title="에셋 삭제"
-                                  aria-label={`${a.name} 삭제`}
-                                  onClick={() => setDeleting(a)}
-                                >
-                                  <Trash2 size={13} />
-                                </button>
+                      {rowItems.map((a) => {
+                        const lowerExt = a.ext.toLowerCase();
+                        const isAudio = AUDIO_EXTS.has(lowerExt);
+                        const isVideo = VIDEO_EXTS.has(lowerExt);
+                        return (
+                          <div key={a.path} className="asset-tile">
+                            {isAudio || isVideo ? (
+                              <div
+                                className="asset-thumb"
+                                style={{
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  gap: 8,
+                                  color: 'var(--ink-muted)',
+                                  background: 'var(--bg-subtle)',
+                                }}
+                              >
+                                {isAudio ? <Music size={28} /> : <Film size={28} />}
+                                <span className="doc-kind-text">{a.ext.toUpperCase()}</span>
+                              </div>
+                            ) : (
+                              <img
+                                className="asset-thumb"
+                                src={thumbUrl(doc.workspace_dir, a.path, a.size_bytes)}
+                                alt={a.name}
+                                loading="lazy"
+                                decoding="async"
+                              />
+                            )}
+                            <div className="asset-meta">
+                              <span className="asset-name" title={a.path}>
+                                {a.name}.{a.ext}
+                              </span>
+                              <div className="asset-meta-bottom">
+                                <span className="asset-size">{formatBytes(a.size_bytes)}</span>
+                                <div className="asset-actions">
+                                  <button
+                                    type="button"
+                                    className="icon-mini"
+                                    title={`{{raw::${a.name}}} 복사`}
+                                    aria-label={`${a.name} 태그 복사`}
+                                    onClick={() => void handleCopyTag(a)}
+                                  >
+                                    <Copy size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-mini"
+                                    title="이름 변경"
+                                    aria-label={`${a.name} 이름 변경`}
+                                    onClick={() => setRenaming(a)}
+                                  >
+                                    <PenSquare size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-mini danger"
+                                    title="에셋 삭제"
+                                    aria-label={`${a.name} 삭제`}
+                                    onClick={() => setDeleting(a)}
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   );
                 })}

@@ -8,9 +8,7 @@ use crate::{
     danbooru::search_tags,
     diagnose::diagnose_document,
     diff::diff_targets,
-    doctor::{
-        unpack_and_verify_fast, verify_archive_roundtrip, verify_workspace_roundtrip,
-    },
+    doctor::{unpack_and_verify_fast, verify_archive_roundtrip, verify_workspace_roundtrip},
     refactor::rename_variable_in_doc,
     simulate::{simulate_document, simulate_single_regex, SimulateRequest},
     store::WorkspaceStore,
@@ -287,7 +285,10 @@ pub struct DiagnoseParams {
 #[serde(rename_all = "camelCase")]
 pub struct SimulateParams {
     #[serde(default)]
-    #[cfg_attr(test, ts(type = "Partial<SimulateRequest> & Pick<SimulateRequest, 'message' | 'mode'>"))]
+    #[cfg_attr(
+        test,
+        ts(type = "Partial<SimulateRequest> & Pick<SimulateRequest, 'message' | 'mode'>")
+    )]
     pub request: SimulateRequest,
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
@@ -491,7 +492,8 @@ impl StudioSession {
     }
 
     pub fn is_path_within_opened_root(&self, workspace_dir: &Path, full_path: &Path) -> bool {
-        self.store.is_path_within_opened_root(workspace_dir, full_path)
+        self.store
+            .is_path_within_opened_root(workspace_dir, full_path)
     }
 
     pub fn resolve_opened_asset_path(&self, full_path: &Path) -> Option<(PathBuf, String)> {
@@ -571,12 +573,9 @@ impl StudioSession {
                 })
             }
             RpcRequest::PatchWorkspace(p) => {
-                let saved = self.store.apply_patches(
-                    &p.workspace_dir,
-                    p.patches,
-                    p.save,
-                    p.force_paths,
-                )?;
+                let saved =
+                    self.store
+                        .apply_patches(&p.workspace_dir, p.patches, p.save, p.force_paths)?;
                 let self_written: Vec<String> = saved
                     .written
                     .iter()
@@ -631,9 +630,24 @@ impl StudioSession {
                 ))
             }),
             RpcRequest::PushToUimori(p) => {
-                let req: UimoriPushRequest =
-                    serde_json::from_value(if p.request.is_null() { json!({}) } else { p.request })
-                        .map_err(|e| e.to_string())?;
+                let mut req: UimoriPushRequest = serde_json::from_value(if p.request.is_null() {
+                    json!({})
+                } else {
+                    p.request
+                })
+                .map_err(|e| e.to_string())?;
+                if req.base_url.trim().is_empty() {
+                    req.base_url = crate::uimori::resolve_uimori_url(None);
+                }
+                if req
+                    .access_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    req.access_token = crate::uimori::resolve_uimori_token(None, None);
+                }
                 self.store.with_write_lock(&p.workspace_dir, || {
                     let result = push_to_uimori(Path::new(&p.workspace_dir), &req)
                         .map_err(|e| e.to_string())?;
@@ -643,16 +657,38 @@ impl StudioSession {
                 })
             }
             RpcRequest::ListUimoriLibrary(p) => {
-                let token = p.access_token.as_deref().filter(|s| !s.trim().is_empty());
-                let items = list_uimori_library(&p.base_url, token).map_err(|e| e.to_string())?;
+                let base_url = if p.base_url.trim().is_empty() {
+                    crate::uimori::resolve_uimori_url(None)
+                } else {
+                    p.base_url.clone()
+                };
+                let resolved_token =
+                    crate::uimori::resolve_uimori_token(p.access_token.as_deref(), None);
+                let items = list_uimori_library(&base_url, resolved_token.as_deref())
+                    .map_err(|e| e.to_string())?;
                 Ok(DispatchOutcome::ok(
                     serde_json::to_value(items).map_err(|e| e.to_string())?,
                 ))
             }
             RpcRequest::PullFromUimori(p) => {
-                let req: UimoriPullRequest =
-                    serde_json::from_value(if p.request.is_null() { json!({}) } else { p.request })
-                        .map_err(|e| e.to_string())?;
+                let mut req: UimoriPullRequest = serde_json::from_value(if p.request.is_null() {
+                    json!({})
+                } else {
+                    p.request
+                })
+                .map_err(|e| e.to_string())?;
+                if req.base_url.trim().is_empty() {
+                    req.base_url = crate::uimori::resolve_uimori_url(None);
+                }
+                if req
+                    .access_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    req.access_token = crate::uimori::resolve_uimori_token(None, None);
+                }
                 let (out, doc) = self.store.with_write_lock(&p.target_dir, || {
                     let out = pull_from_uimori(&req, Path::new(&p.target_dir))
                         .map_err(|e| e.to_string())?;
@@ -695,15 +731,14 @@ impl StudioSession {
                 ))
             }
             RpcRequest::RenameVariable(p) => {
-                let (report, doc, written) = self.store.mutate_doc_with_cas(
-                    &p.workspace_dir,
-                    |_ws, doc| {
-                        let rep = rename_variable_in_doc(doc, &p.old_name, &p.new_name)
-                            .map_err(|e| e.to_string())?;
-                        let should_save = rep.occurrences > 0;
-                        Ok((rep, should_save))
-                    },
-                )?;
+                let (report, doc, written) =
+                    self.store
+                        .mutate_doc_with_cas(&p.workspace_dir, |_ws, doc| {
+                            let rep = rename_variable_in_doc(doc, &p.old_name, &p.new_name)
+                                .map_err(|e| e.to_string())?;
+                            let should_save = rep.occurrences > 0;
+                            Ok((rep, should_save))
+                        })?;
                 let mut self_written = written;
                 self_written.extend(report.updated_files.iter().cloned());
                 let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
@@ -844,12 +879,13 @@ impl StudioSession {
                     let target = p.target.as_deref().unwrap_or("global_note").to_string();
                     let custom = p.custom_block.clone();
                     let (block, doc, written) =
-                        self.store.mutate_doc_with_cas(&p.workspace_dir, |ws, doc| {
-                            let block =
-                                apply_asset_wizard_in_doc(ws, doc, &target, custom.as_deref())
-                                    .map_err(|e| e.to_string())?;
-                            Ok((block, true))
-                        })?;
+                        self.store
+                            .mutate_doc_with_cas(&p.workspace_dir, |ws, doc| {
+                                let block =
+                                    apply_asset_wizard_in_doc(ws, doc, &target, custom.as_deref())
+                                        .map_err(|e| e.to_string())?;
+                                Ok((block, true))
+                            })?;
                     let mut val = json!({ "block": block });
                     attach_document(&mut val, Some(doc));
                     Ok(DispatchOutcome {
@@ -1073,7 +1109,9 @@ fn open_in_os(dir: &str, target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{init_workspace, materialize_workspace_files, LorebookItem, RootTextField};
+    use crate::workspace::{
+        init_workspace, materialize_workspace_files, LorebookItem, RootTextField,
+    };
     use std::{
         sync::{
             mpsc::{self, RecvTimeoutError},
@@ -1190,7 +1228,10 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0]["path"], json!("first-message.md"));
         assert_eq!(conflicts[0]["ours"], json!("GUI local edit"));
-        assert_eq!(conflicts[0]["disk"], json!("Agent wrote this first message"));
+        assert_eq!(
+            conflicts[0]["disk"],
+            json!("Agent wrote this first message")
+        );
         assert_eq!(
             fs::read_to_string(&fm_path).unwrap(),
             "Agent wrote this first message"
@@ -1341,7 +1382,10 @@ mod tests {
         assert_eq!(rem[0]["baseline"], json!("base-desc"));
         assert_eq!(rem[0]["ours"], json!("ours-desc"));
         assert_eq!(rem[0]["disk"], json!("disk-desc"));
-        assert_eq!(fs::read_to_string(ws.join("description.md")).unwrap(), "disk-desc");
+        assert_eq!(
+            fs::read_to_string(ws.join("description.md")).unwrap(),
+            "disk-desc"
+        );
     }
 
     #[test]
@@ -1399,13 +1443,20 @@ mod tests {
             .unwrap();
         let doc_after_rename: WorkspaceDocument =
             serde_json::from_value(ren.value["document"].clone()).unwrap();
-        assert_eq!(doc_after_rename.first_message, "Unsaved {{getvar::vitality}}");
+        assert_eq!(
+            doc_after_rename.first_message,
+            "Unsaved {{getvar::vitality}}"
+        );
         assert_eq!(
             fs::read_to_string(ws.join("first-message.md")).unwrap(),
             "Unsaved {{getvar::vitality}}"
         );
 
-        fs::write(ws.join("first-message.md"), "External agent edit {{getvar::vitality}}").unwrap();
+        fs::write(
+            ws.join("first-message.md"),
+            "External agent edit {{getvar::vitality}}",
+        )
+        .unwrap();
         let blocked = session.dispatch_with_meta(
             "rename_variable",
             json!({
@@ -1515,10 +1566,7 @@ mod tests {
             b_load.wait();
             for _ in 0..12 {
                 let out = s_load
-                    .dispatch_with_meta(
-                        "load_workspace",
-                        json!({ "workspaceDir": dir_load }),
-                    )
+                    .dispatch_with_meta("load_workspace", json!({ "workspaceDir": dir_load }))
                     .expect("concurrent load_workspace failed");
                 let doc: WorkspaceDocument = serde_json::from_value(out.value).unwrap();
                 assert_eq!(doc.manifest.name, "RaceBot");
@@ -1625,10 +1673,8 @@ mod tests {
         let s_diag = Arc::clone(&session);
         let dir_a_diag = ws_a_str.clone();
         let t_diag = thread::spawn(move || {
-            let res = s_diag.dispatch_with_meta(
-                "diagnose_workspace",
-                json!({ "workspaceDir": dir_a_diag }),
-            );
+            let res = s_diag
+                .dispatch_with_meta("diagnose_workspace", json!({ "workspaceDir": dir_a_diag }));
             let _ = diag_tx.send(res.is_ok());
         });
         assert_eq!(diag_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
@@ -1655,7 +1701,11 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let s_wait = Arc::clone(&session);
         let dir_a_wait = ws_a_str.clone();
-        let out_charx = stage.path().join("packed_a.charx").to_string_lossy().to_string();
+        let out_charx = stage
+            .path()
+            .join("packed_a.charx")
+            .to_string_lossy()
+            .to_string();
         let t_wait = thread::spawn(move || {
             let _ = started_tx.send(());
             let res = s_wait.dispatch_with_meta(
@@ -1733,7 +1783,9 @@ mod tests {
 
         let written = save_res.value["written"].as_array().unwrap();
         assert!(written.iter().any(|v| v.as_str() == Some("description.md")));
-        assert!(written.iter().any(|v| v.as_str() == Some("first-message.md")));
+        assert!(written
+            .iter()
+            .any(|v| v.as_str() == Some("first-message.md")));
 
         let reloaded = load_workspace(&ws).unwrap();
         assert_eq!(reloaded.description, "Buffered description edit");

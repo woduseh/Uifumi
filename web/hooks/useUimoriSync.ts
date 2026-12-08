@@ -9,6 +9,14 @@ import type {
 
 const UIMORI_KEY = 'uifumi.uimori.v1';
 
+function hasStoredUimoriConfig(): boolean {
+  try {
+    return Boolean(localStorage.getItem(UIMORI_KEY));
+  } catch {
+    return false;
+  }
+}
+
 function readUimoriConfig(): UimoriConfig {
   try {
     const raw = localStorage.getItem(UIMORI_KEY);
@@ -55,6 +63,8 @@ export function useUimoriSync({
 
   const liveSyncTimerRef = useRef<number | null>(null);
   const linkGenRef = useRef(0);
+  const pushingRef = useRef(false);
+  const liveFailuresRef = useRef(0);
   const liveLinkRef = useRef(liveLinkEnabled);
   const uimoriConfigRef = useRef(uimoriConfig);
   const uimoriLinkRef = useRef(uimoriLink);
@@ -78,9 +88,20 @@ export function useUimoriSync({
     writeUimoriConfig(next);
   }, []);
 
+  const applyEnvDefaultUrl = useCallback((defaultUrl?: string) => {
+    const trimmed = defaultUrl?.trim();
+    if (!trimmed || hasStoredUimoriConfig()) return;
+    setUimoriConfig((prev) =>
+      prev.url === 'http://127.0.0.1:4310' && prev.url !== trimmed
+        ? { ...prev, url: trimmed }
+        : prev,
+    );
+  }, []);
+
   const refreshUimoriLink = useCallback((workspaceDir: string) => {
     const gen = linkGenRef.current + 1;
     linkGenRef.current = gen;
+    liveFailuresRef.current = 0;
     void getUimoriLink(workspaceDir)
       .then((link) => {
         if (linkGenRef.current === gen) setUimoriLink(link);
@@ -92,6 +113,7 @@ export function useUimoriSync({
 
   const resetUimoriLink = useCallback(() => {
     linkGenRef.current += 1;
+    liveFailuresRef.current = 0;
     if (liveSyncTimerRef.current !== null) {
       window.clearTimeout(liveSyncTimerRef.current);
       liveSyncTimerRef.current = null;
@@ -107,7 +129,8 @@ export function useUimoriSync({
       if (liveSyncTimerRef.current !== null) window.clearTimeout(liveSyncTimerRef.current);
       liveSyncTimerRef.current = window.setTimeout(() => {
         liveSyncTimerRef.current = null;
-        if (!liveLinkRef.current || linkGenRef.current !== gen) return;
+        if (!liveLinkRef.current || linkGenRef.current !== gen || pushingRef.current) return;
+        pushingRef.current = true;
         const cfg = uimoriConfigRef.current;
         void pushToUimori(workspaceDir, {
           base_url: cfg.url,
@@ -115,6 +138,7 @@ export function useUimoriSync({
           create_chat: false,
         })
           .then((res) => {
+            liveFailuresRef.current = 0;
             if (linkGenRef.current !== gen) return;
             void getUimoriLink(workspaceDir)
               .then((link) => {
@@ -127,10 +151,21 @@ export function useUimoriSync({
           })
           .catch((err) => {
             if (linkGenRef.current !== gen) return;
-            showNotice(
-              `Live Link 동기화 실패: ${err instanceof Error ? err.message : String(err)}`,
-              true,
-            );
+            liveFailuresRef.current += 1;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (liveFailuresRef.current >= 3) {
+              liveLinkRef.current = false;
+              setLiveLinkEnabled(false);
+              showNotice(
+                `Live Link 연속 ${liveFailuresRef.current}회 실패로 자동 동기화를 일시 중지했습니다: ${msg}`,
+                true,
+              );
+            } else {
+              showNotice(`Live Link 동기화 실패: ${msg}`, true);
+            }
+          })
+          .finally(() => {
+            pushingRef.current = false;
           });
       }, 450);
     },
@@ -143,18 +178,24 @@ export function useUimoriSync({
       flushSave: (force?: boolean) => Promise<boolean>,
       cfg: UimoriConfig = uimoriConfigRef.current,
     ) => {
-      if (!current) return;
+      if (!current || pushingRef.current) return;
+      if (liveSyncTimerRef.current !== null) {
+        window.clearTimeout(liveSyncTimerRef.current);
+        liveSyncTimerRef.current = null;
+      }
       const gen = linkGenRef.current;
+      pushingRef.current = true;
       setPushingUimori(true);
       clearError();
       try {
         const saved = await flushSave(false);
-        if (!saved) return;
+        if (!saved || linkGenRef.current !== gen) return;
         const res = await pushToUimori(current.workspace_dir, {
           base_url: cfg.url,
           access_token: cfg.accessToken || undefined,
           create_chat: cfg.createChat,
         });
+        liveFailuresRef.current = 0;
         if (linkGenRef.current !== gen) return;
         void getUimoriLink(current.workspace_dir)
           .then((link) => {
@@ -167,12 +208,14 @@ export function useUimoriSync({
           : `${(res.byte_size / 1024).toFixed(1)} KB`;
         showToast(`Uimori 서재에 '${res.title}'을(를) 반영했습니다 (${modeLabel}).`);
       } catch (err) {
+        if (linkGenRef.current !== gen) return;
         const msg = err instanceof Error ? err.message : String(err);
         showNotice(msg, true);
         if (msg.includes('401') || msg.includes('토큰') || msg.includes('연결하지 못했습니다')) {
           setUimoriModalOpen(true);
         }
       } finally {
+        pushingRef.current = false;
         setPushingUimori(false);
       }
     },
@@ -214,6 +257,7 @@ export function useUimoriSync({
 
   const toggleLiveLink = useCallback(() => {
     const next = !liveLinkRef.current;
+    liveFailuresRef.current = 0;
     liveLinkRef.current = next;
     setLiveLinkEnabled(next);
     showToast(
@@ -229,6 +273,7 @@ export function useUimoriSync({
       setUimoriModalOpen,
       uimoriConfig,
       saveUimoriConfig,
+      applyEnvDefaultUrl,
       uimoriLink,
       liveLinkEnabled,
       setLiveLinkEnabled,
@@ -244,6 +289,7 @@ export function useUimoriSync({
       uimoriModalOpen,
       uimoriConfig,
       saveUimoriConfig,
+      applyEnvDefaultUrl,
       uimoriLink,
       liveLinkEnabled,
       toggleLiveLink,

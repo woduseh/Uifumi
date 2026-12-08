@@ -6,6 +6,7 @@ import type { UimoriLibraryItem } from '../lib/types';
 interface UimoriPullFormProps {
   homeDir?: string;
   nativeDialog: boolean;
+  hasEnvToken?: boolean;
   url: string;
   token: string;
   selectedItem: UimoriLibraryItem | null;
@@ -18,7 +19,14 @@ interface UimoriPullFormProps {
 }
 
 function suggestPullPath(homeDir: string, item: UimoriLibraryItem): string {
-  const safe = item.title.replace(/[\\/:*?"<>|]/g, '_').trim() || item.id;
+  const noCtrl = Array.from(item.title, (ch) => (ch.charCodeAt(0) < 0x20 ? '_' : ch)).join('');
+  const safe =
+    noCtrl
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/\.{2,}/g, '_')
+      .replace(/^[.\s]+|[.\s]+$/g, '') ||
+    item.id.replace(/[^a-zA-Z0-9_-]/g, '_') ||
+    'workspace';
   const sep = homeDir.includes('/') && !homeDir.includes('\\') ? '/' : '\\';
   const base = homeDir.replace(/[\\/]+$/, '');
   return `${base}${sep}uifumi-workspaces${sep}${safe}`;
@@ -27,6 +35,7 @@ function suggestPullPath(homeDir: string, item: UimoriLibraryItem): string {
 export function UimoriPullForm({
   homeDir,
   nativeDialog,
+  hasEnvToken = false,
   url,
   token,
   selectedItem,
@@ -95,7 +104,11 @@ export function UimoriPullForm({
               className="text-input mono"
               value={token}
               onChange={(e) => onChangeToken(e.target.value)}
-              placeholder="로컬 단독 실행 시 비워 두세요"
+              placeholder={
+                hasEnvToken
+                  ? '환경변수(UIMORI_ACCESS_TOKEN) 자동 사용됨'
+                  : '로컬 단독 실행 시 비워 두세요'
+              }
             />
             <button
               type="button"

@@ -395,13 +395,21 @@ export function ScriptsStudio({
                     }}
                   >
                     <GripVertical size={13} className="drag-grip" aria-hidden="true" />
-                    <div className="list-item-main">
+                    <button
+                      type="button"
+                      className="list-item-main"
+                      aria-current={selectedLua === idx ? 'true' : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedLua(idx);
+                      }}
+                    >
                       <span className="list-item-title">{sec.name || '(이름 없음)'}</span>
                       <span className="list-item-sub">
                         {sec.event}
                         {sec.low_level_access ? ' · LLA' : ''} · {sec.content.split('\n').length}줄
                       </span>
-                    </div>
+                    </button>
                     <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
@@ -471,10 +479,18 @@ export function ScriptsStudio({
                     }}
                   >
                     <GripVertical size={13} className="drag-grip" aria-hidden="true" />
-                    <div className="list-item-main">
+                    <button
+                      type="button"
+                      className="list-item-main"
+                      aria-current={selectedRegex === idx ? 'true' : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedRegex(idx);
+                      }}
+                    >
                       <span className="list-item-title">{rule.comment || '(이름 없음)'}</span>
                       <span className="list-item-sub">{rule.type}</span>
-                    </div>
+                    </button>
                     <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
@@ -515,6 +531,7 @@ export function ScriptsStudio({
         {subTab === 'lua' ? (
           activeLua ? (
             <LuaTriggerPane
+              key={`${doc.workspace_dir}:lua:${activeLua.id || activeLua.file_path || selectedLua}`}
               doc={doc}
               activeLua={activeLua}
               diagnostics={luaDiags}
@@ -528,6 +545,7 @@ export function ScriptsStudio({
           )
         ) : activeRegex ? (
           <RegexRulePane
+            key={`${doc.workspace_dir}:rx:${activeRegex.id || activeRegex.file_path || selectedRegex}`}
             doc={doc}
             activeRegex={activeRegex}
             diagnostics={regexDiags}

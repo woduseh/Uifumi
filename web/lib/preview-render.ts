@@ -4,6 +4,8 @@ import { assetUrl } from './api';
 import type { AssetEntry, ThemeMode } from './types';
 
 const PURIFY_CONFIG = {
+  ALLOWED_URI_REGEXP:
+    /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|asset):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
   ADD_TAGS: [
     'details',
     'summary',
@@ -83,11 +85,57 @@ function lookupAsset(lookup: Map<string, string>, rawSrc: string): string | unde
 function extractStyles(source: string): { stripped: string; css: string } {
   let css = '';
   const styleRe = /<style[^>]*>([\s\S]*?)<\/style>/gi;
-  const stripped = source.replace(styleRe, (_full, body: string) => {
-    css += `${body}\n`;
-    return '';
+  // Preserve <style> blocks that appear inside Markdown fenced code blocks (``` or ~~~).
+  const fenceRe =
+    /(^|\n)([ \t]{0,3}(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?\n[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*(?=\n|$))/g;
+  const segments: string[] = [];
+  let lastIdx = 0;
+  for (const m of source.matchAll(fenceRe)) {
+    const start = m.index ?? 0;
+    const before = source.slice(lastIdx, start);
+    segments.push(
+      before.replace(styleRe, (_full, body: string) => {
+        css += `${body}\n`;
+        return '';
+      }),
+    );
+    segments.push(m[0]);
+    lastIdx = start + m[0].length;
+  }
+  const tail = source.slice(lastIdx);
+  segments.push(
+    tail.replace(styleRe, (_full, body: string) => {
+      css += `${body}\n`;
+      return '';
+    }),
+  );
+  return { stripped: segments.join(''), css };
+}
+
+function replaceAssetMacrosInCss(rawCss: string, lookup: Map<string, string>): string {
+  return rawCss.replace(/\{\{(?:raw|image|img|asset)::([^}]+)\}\}/gi, (full, rawName: string) => {
+    const found = lookupAsset(lookup, rawName);
+    return found ?? full;
   });
-  return { stripped, css };
+}
+
+function replaceAssetMacrosInMarkup(source: string, lookup: Map<string, string>): string {
+  // Inside HTML attribute quotes or CSS url(...), substitute the resolved URL directly.
+  const attrReplaced = source.replace(
+    /((?:src|href|poster)\s*=\s*["']|url\(\s*["']?)\{\{(?:raw|image|img|asset)::([^}]+)\}\}/gi,
+    (full, prefix: string, rawName: string) => {
+      const found = lookupAsset(lookup, rawName);
+      return found ? `${prefix}${escapeHtmlAttr(found)}` : full;
+    },
+  );
+  return attrReplaced.replace(
+    /\{\{(?:raw|image|img|asset)::([^}]+)\}\}/gi,
+    (_m, rawName: string) => {
+      const key = rawName.trim();
+      const found = lookupAsset(lookup, key);
+      return found ? `<img src="${escapeHtmlAttr(found)}" alt="${escapeHtmlAttr(key)}" />` : '';
+    },
+  );
 }
 
 function rewriteImagesBeforeSanitize(rawHtml: string, lookup: Map<string, string>): string {
@@ -140,20 +188,13 @@ export function renderPreviewHtml(
 
   const bgExtracted = extractStyles(backgroundHtml);
   const textExtracted = extractStyles(text);
-  const rawCss = `${bgExtracted.css}\n${textExtracted.css}`.trim();
+  const rawCss = replaceAssetMacrosInCss(`${bgExtracted.css}\n${textExtracted.css}`.trim(), lookup);
 
-  const replacedAssets = textExtracted.stripped.replace(
-    /\{\{(?:raw|image|img|asset)::([^}]+)\}\}/gi,
-    (_m, rawName: string) => {
-      const key = rawName.trim();
-      const found = lookupAsset(lookup, key);
-      return found ? `<img src="${escapeHtmlAttr(found)}" alt="${escapeHtmlAttr(key)}" />` : '';
-    },
-  );
+  const replacedAssets = replaceAssetMacrosInMarkup(textExtracted.stripped, lookup);
 
   const rawHtml = marked.parse(replacedAssets, { async: false, breaks: true }) as string;
   const bodyHtml = sanitizeAndRewriteImages(rawHtml, lookup);
-  const bgTrimmed = bgExtracted.stripped.trim();
+  const bgTrimmed = replaceAssetMacrosInMarkup(bgExtracted.stripped.trim(), lookup);
   const bgMarkup = bgTrimmed
     ? `<div class="risu-bg-layer">${sanitizeAndRewriteImages(bgTrimmed, lookup)}</div>`
     : '';

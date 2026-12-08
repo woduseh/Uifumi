@@ -58,7 +58,10 @@ fn is_mutating_command(cmd: &str, params: &Value) -> bool {
         | "pull_from_uimori"
         | "open_archive_unpack"
         | "init_new_workspace" => true,
-        "patch_workspace" => params.get("save").and_then(|v| v.as_bool()).unwrap_or(false),
+        "patch_workspace" => params
+            .get("save")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         "manage_assets" => !matches!(
             params.get("action").and_then(|v| v.as_str()),
             Some("list" | "analyze_wizard")
@@ -128,10 +131,7 @@ fn ensure_watching(app: &AppHandle, state: &WatcherState, workspace_dir: &str) {
     });
 
     if let Ok(mut watcher) = watcher_res {
-        if watcher
-            .watch(&root_canon, RecursiveMode::Recursive)
-            .is_ok()
-        {
+        if watcher.watch(&root_canon, RecursiveMode::Recursive).is_ok() {
             *slot = Some(ActiveWatcher {
                 root_canon,
                 _watcher: watcher,
@@ -156,10 +156,14 @@ fn build_app_info() -> Value {
     let home_dir = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_default();
+    let default_uimori_url = uifumi_core::uimori::resolve_uimori_url(None);
+    let has_env_uimori_token = uifumi_core::uimori::resolve_uimori_token(None, None).is_some();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "cli_path": resolve_cli_path(),
-        "home_dir": home_dir
+        "home_dir": home_dir,
+        "default_uimori_url": default_uimori_url,
+        "has_env_uimori_token": has_env_uimori_token
     })
 }
 
@@ -395,7 +399,11 @@ fn ensure_windows_protocol_registered() {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()
-        .and_then(|out| out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()));
+        .and_then(|out| {
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        });
 
     if existing
         .as_deref()
@@ -555,11 +563,18 @@ mod tests {
 
     #[test]
     fn thumb_protocol_path_decoding_handles_percent_encoding_and_is_mutating_patch() {
-        let decoded = decode_thumb_protocol_path("/C%3A%2FWork%2FMy%20Bot%2Fassets%2Fother%2Fhi.png");
+        let decoded =
+            decode_thumb_protocol_path("/C%3A%2FWork%2FMy%20Bot%2Fassets%2Fother%2Fhi.png");
         let as_str = decoded.to_string_lossy().replace('\\', "/");
         assert!(as_str.ends_with("Work/My Bot/assets/other/hi.png"));
 
-        assert!(!is_mutating_command("patch_workspace", &json!({ "save": false })));
-        assert!(is_mutating_command("patch_workspace", &json!({ "save": true })));
+        assert!(!is_mutating_command(
+            "patch_workspace",
+            &json!({ "save": false })
+        ));
+        assert!(is_mutating_command(
+            "patch_workspace",
+            &json!({ "save": true })
+        ));
     }
 }

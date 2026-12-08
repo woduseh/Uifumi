@@ -194,12 +194,22 @@ export function GreetingsStudio({
                 }}
               >
                 <GripVertical size={13} className="drag-grip" aria-hidden="true" />
-                <div className="list-item-main">
-                  <span className="list-item-title">대체 인사말 {idx + 1}</span>
+                <button
+                  type="button"
+                  className="list-item-main"
+                  aria-current={safeIdx === idx ? 'true' : undefined}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectIdx(idx);
+                  }}
+                >
+                  <span className="list-item-title">
+                    {g.title?.trim() || `대체 인사말 ${idx + 1}`}
+                  </span>
                   <span className="list-item-sub">
                     {g.content.trim().slice(0, 44) || '내용이 비어 있습니다'}
                   </span>
-                </div>
+                </button>
                 <div className="list-item-actions" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
@@ -239,7 +249,9 @@ export function GreetingsStudio({
       <div className="detail-pane">
         <div className="detail-header">
           <div className="detail-header-title">
-            <h2>{activeAlt ? `대체 인사말 ${safeIdx + 1}` : '첫 메시지'}</h2>
+            <h2>
+              {activeAlt ? activeAlt.title?.trim() || `대체 인사말 ${safeIdx + 1}` : '첫 메시지'}
+            </h2>
             <span className="field-filename">
               {activeAlt
                 ? activeAlt.file_path || `greetings/${String(safeIdx + 1).padStart(3, '0')}.md`
@@ -256,6 +268,34 @@ export function GreetingsStudio({
             <span>화면 크게 보기</span>
           </button>
         </div>
+
+        {activeAlt && (
+          <div className="props-panel">
+            <div className="field-row">
+              <label htmlFor="greeting-title-input">
+                인사말 제목 (선택 · greetings/_order.yaml)
+              </label>
+              <input
+                id="greeting-title-input"
+                className="text-input"
+                value={activeAlt.title ?? ''}
+                placeholder={`대체 인사말 ${safeIdx + 1}`}
+                onChange={(e) => {
+                  const targetId = activeAlt.id;
+                  const nextTitle = e.target.value;
+                  onChange((prev) => ({
+                    ...prev,
+                    greetings: prev.greetings.map((item, i) =>
+                      (targetId ? item.id === targetId : i === safeIdx)
+                        ? { ...item, title: nextTitle }
+                        : item,
+                    ),
+                  }));
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         <CodeEditor
           docKey={editorKey}

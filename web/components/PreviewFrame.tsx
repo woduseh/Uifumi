@@ -29,9 +29,23 @@ export function PreviewFrame({ title, html, rawCss, theme, layout }: PreviewFram
 
   const [initialSrcDoc] = useState(() => buildPreviewSrcDoc(html, rawCss, theme, layout));
 
+  const linkGuardAttachedRef = useRef<Document | null>(null);
+
   const patchInPlace = useCallback((state: FrameState) => {
     const doc = iframeRef.current?.contentDocument;
     if (!doc) return;
+    if (linkGuardAttachedRef.current !== doc) {
+      linkGuardAttachedRef.current = doc;
+      doc.addEventListener('click', (e) => {
+        const target = e.target as Element | null;
+        const anchor = target?.closest?.('a[href]');
+        if (!anchor) return;
+        const href = (anchor.getAttribute('href') ?? '').trim();
+        if (!href.startsWith('#')) {
+          e.preventDefault();
+        }
+      });
+    }
     const styleEl = doc.getElementById('uifumi-preview-style');
     const canvas = doc.querySelector('.risu-preview-canvas');
     if (!styleEl || !canvas) return;

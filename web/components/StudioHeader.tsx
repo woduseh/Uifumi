@@ -286,6 +286,33 @@ export const StudioHeader = memo(function StudioHeader({
                     type="button"
                     role="menuitem"
                     className="menu-item"
+                    disabled={pushingUimori}
+                    onClick={() => {
+                      onPushUimori();
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <Send size={15} />
+                    <span>{pushingUimori ? 'Uimori 반영 중...' : 'Uimori 서재로 반영'}</span>
+                  </button>
+                  {uimoriLink && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="menu-item"
+                      onClick={() => {
+                        onToggleLiveLink();
+                        setMenuOpen(false);
+                      }}
+                    >
+                      <Radio size={15} />
+                      <span>{liveLinkEnabled ? 'Live Link 끄기' : 'Live Link 켜기'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item"
                     onClick={() => {
                       onOpenUimoriSettings();
                       setMenuOpen(false);

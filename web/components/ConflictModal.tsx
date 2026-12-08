@@ -16,15 +16,23 @@ interface DiffLine {
   text: string;
 }
 
-function buildSimpleLineDiff(leftText: string, rightText: string): DiffLine[] {
+interface SimpleDiffResult {
+  lines: DiffLine[];
+  truncated: boolean;
+}
+
+function buildSimpleLineDiff(leftText: string, rightText: string): SimpleDiffResult {
   const a = leftText.split('\n');
   const b = rightText.split('\n');
   const MAX_CELLS = 160_000;
   if (a.length * b.length > MAX_CELLS) {
-    return [
-      ...a.slice(0, 120).map((text): DiffLine => ({ kind: 'del', text })),
-      ...b.slice(0, 120).map((text): DiffLine => ({ kind: 'add', text })),
-    ];
+    return {
+      truncated: true,
+      lines: [
+        ...a.slice(0, 120).map((text): DiffLine => ({ kind: 'del', text })),
+        ...b.slice(0, 120).map((text): DiffLine => ({ kind: 'add', text })),
+      ],
+    };
   }
 
   const m = a.length;
@@ -66,7 +74,7 @@ function buildSimpleLineDiff(leftText: string, rightText: string): DiffLine[] {
     out.push({ kind: 'add', text: b[j] });
     j += 1;
   }
-  return out;
+  return { lines: out, truncated: false };
 }
 
 export function ConflictModal({
@@ -86,8 +94,8 @@ export function ConflictModal({
     [conflicts, selectedPath],
   );
 
-  const diffLines = useMemo(() => {
-    if (!active || diffMode === 'side_by_side') return [];
+  const diffResult = useMemo<SimpleDiffResult>(() => {
+    if (!active || diffMode === 'side_by_side') return { lines: [], truncated: false };
     if (diffMode === 'base_vs_disk') {
       return buildSimpleLineDiff(active.baseline, active.disk);
     }
@@ -234,8 +242,14 @@ export function ConflictModal({
                   ? '- 디스크 버전  /  + 내 편집 버전'
                   : '- 저장 기준(baseline)  /  + 디스크 외부 변경'}
               </div>
+              {diffResult.truncated && (
+                <div className="conflict-note">
+                  파일이 커서 줄 단위 비교의 앞부분(각 120줄)만 요약 표시합니다. 전체 원문 비교는
+                  &lsquo;나란히 보기&rsquo; 탭을 이용해 주세요.
+                </div>
+              )}
               <pre className="conflict-diff-pre">
-                {diffLines.map((line, idx) => (
+                {diffResult.lines.map((line, idx) => (
                   <div key={idx} className={`conflict-line ${line.kind}`}>
                     <span className="conflict-gutter">
                       {line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}

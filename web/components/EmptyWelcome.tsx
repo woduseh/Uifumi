@@ -16,6 +16,7 @@ interface EmptyWelcomeProps {
   recent: RecentWorkspace[];
   homeDir?: string;
   uimoriConfig: UimoriConfig;
+  hasEnvUimoriToken?: boolean;
   showFirstRunBanner: boolean;
   prefillUnpack?: { sourcePath: string; targetDir: string } | null;
   prefillPull?: UimoriDeepLink | null;
@@ -54,6 +55,7 @@ export function EmptyWelcome({
   recent,
   homeDir,
   uimoriConfig,
+  hasEnvUimoriToken = false,
   showFirstRunBanner,
   prefillUnpack,
   prefillPull,
@@ -80,6 +82,12 @@ export function EmptyWelcome({
   const [pullDir, setPullDir] = useState('');
 
   const nativeDialog = isTauriRuntime();
+
+  useEffect(() => {
+    setUimoriUrl((prev) =>
+      prev === 'http://127.0.0.1:4310' && uimoriConfig.url !== prev ? uimoriConfig.url : prev,
+    );
+  }, [uimoriConfig.url]);
 
   useEffect(() => {
     if (!prefillUnpack) return;
@@ -356,6 +364,7 @@ export function EmptyWelcome({
               <UimoriPullForm
                 homeDir={homeDir}
                 nativeDialog={nativeDialog}
+                hasEnvToken={hasEnvUimoriToken}
                 url={uimoriUrl}
                 token={uimoriToken}
                 selectedItem={selectedItem}
@@ -377,7 +386,13 @@ export function EmptyWelcome({
               <button
                 type="submit"
                 className="btn-primary"
-                disabled={busy || (mode === 'uimori' && (!selectedItem || !pullDir.trim()))}
+                disabled={
+                  busy ||
+                  (mode === 'open' && !folderPath.trim()) ||
+                  (mode === 'unpack' && (!sourcePath.trim() || !targetDir.trim())) ||
+                  (mode === 'create' && !newDir.trim()) ||
+                  (mode === 'uimori' && (!selectedItem || !pullDir.trim()))
+                }
               >
                 {mode === 'open' && <FolderOpen size={15} />}
                 {mode === 'unpack' && <PackageOpen size={15} />}

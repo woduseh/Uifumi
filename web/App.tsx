@@ -109,7 +109,13 @@ export function App() {
   const [showFirstRunBanner, setShowFirstRunBanner] = useState(
     () => localStorage.getItem(ONBOARDED_KEY) !== '1',
   );
-  const [appInfo, setAppInfo] = useState<{ version: string; cli_path: string; home_dir: string }>({
+  const [appInfo, setAppInfo] = useState<{
+    version: string;
+    cli_path: string;
+    home_dir: string;
+    default_uimori_url?: string;
+    has_env_uimori_token?: boolean;
+  }>({
     version: '',
     cli_path: '',
     home_dir: '',
@@ -287,11 +293,15 @@ export function App() {
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
 
+  const applyEnvDefaultUrlRef = useRef(uimori.applyEnvDefaultUrl);
+  applyEnvDefaultUrlRef.current = uimori.applyEnvDefaultUrl;
+
   useEffect(() => {
     void getAppInfo()
       .then((info) => {
         homeDirRef.current = info.home_dir;
         setAppInfo(info);
+        applyEnvDefaultUrlRef.current(info.default_uimori_url);
         return consumePendingDeepLink();
       })
       .then((pending) => {
@@ -474,6 +484,7 @@ export function App() {
           setSection('greetings');
         } else if (file.startsWith('scripts/')) setSection('scripts');
         else if (file.startsWith('styles/')) setSection('styles');
+        else if (file.startsWith('assets/')) setSection('assets');
         else if (file.startsWith('prompts/')) setSection('prompts');
         else if (file === 'toggles.txt') setSection('toggles');
         else if (file === 'variables.txt' && docRef.current?.kind === 'risup') {
@@ -691,6 +702,7 @@ export function App() {
               recent={recent}
               homeDir={appInfo.home_dir}
               uimoriConfig={uimori.uimoriConfig}
+              hasEnvUimoriToken={appInfo.has_env_uimori_token}
               showFirstRunBanner={showFirstRunBanner}
               prefillUnpack={prefillUnpack}
               prefillPull={prefillPull}
@@ -929,6 +941,7 @@ export function App() {
           config={uimori.uimoriConfig}
           link={uimori.uimoriLink}
           liveLinkEnabled={uimori.liveLinkEnabled}
+          hasEnvToken={appInfo.has_env_uimori_token}
           busy={uimori.pushingUimori}
           hasWorkspace={Boolean(doc)}
           onToggleLiveLink={uimori.setLiveLinkEnabled}

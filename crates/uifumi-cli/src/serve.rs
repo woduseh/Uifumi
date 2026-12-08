@@ -76,8 +76,7 @@ fn is_allowed_loopback_origin(origin: &str) -> bool {
     }
 
     if let Some(after_v6) = rest.strip_prefix("[::1]") {
-        return after_v6.is_empty()
-            || after_v6.strip_prefix(':').is_some_and(is_valid_port);
+        return after_v6.is_empty() || after_v6.strip_prefix(':').is_some_and(is_valid_port);
     }
 
     let (host, port) = match rest.split_once(':') {
@@ -112,8 +111,7 @@ fn is_allowed_loopback_host(host_hdr: &str) -> bool {
         return false;
     }
     if let Some(after_v6) = trimmed.strip_prefix("[::1]") {
-        return after_v6.is_empty()
-            || after_v6.strip_prefix(':').is_some_and(is_valid_port);
+        return after_v6.is_empty() || after_v6.strip_prefix(':').is_some_and(is_valid_port);
     }
     let (host, port) = match trimmed.split_once(':') {
         Some((h, p)) => (h, Some(p)),
@@ -143,10 +141,7 @@ fn validate_origin(req: &Request) -> Result<Option<String>, ()> {
     }
 }
 
-fn attach_cors<R: std::io::Read>(
-    mut resp: Response<R>,
-    origin: Option<&str>,
-) -> Response<R> {
+fn attach_cors<R: std::io::Read>(mut resp: Response<R>, origin: Option<&str>) -> Response<R> {
     if let Some(orig) = origin {
         if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", orig) {
             resp = resp.with_header(h);
@@ -271,10 +266,14 @@ fn build_cli_app_info() -> Value {
     let home_dir = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_default();
+    let default_uimori_url = uifumi_core::uimori::resolve_uimori_url(None);
+    let has_env_uimori_token = uifumi_core::uimori::resolve_uimori_token(None, None).is_some();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "cli_path": cli_path,
-        "home_dir": home_dir
+        "home_dir": home_dir,
+        "default_uimori_url": default_uimori_url,
+        "has_env_uimori_token": has_env_uimori_token
     })
 }
 
@@ -282,10 +281,7 @@ fn attach_sandbox_asset_headers<R: std::io::Read>(mut resp: Response<R>) -> Resp
     if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
         resp = resp.with_header(h);
     }
-    if let Ok(h) = Header::from_bytes(
-        "Content-Security-Policy",
-        "default-src 'none'; sandbox",
-    ) {
+    if let Ok(h) = Header::from_bytes("Content-Security-Policy", "default-src 'none'; sandbox") {
         resp = resp.with_header(h);
     }
     resp
@@ -320,9 +316,10 @@ fn handle_request(mut req: Request, session: &StudioSession) {
         if let Ok(h) = Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS") {
             resp = resp.with_header(h);
         }
-        if let Ok(h) =
-            Header::from_bytes("Access-Control-Allow-Headers", "Content-Type, X-Uifumi-Client")
-        {
+        if let Ok(h) = Header::from_bytes(
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-Uifumi-Client",
+        ) {
             resp = resp.with_header(h);
         }
         let _ = req.respond(attach_cors(resp, origin_ref));
@@ -354,10 +351,7 @@ fn handle_request(mut req: Request, session: &StudioSession) {
         let ws = parse_query_param(&url, "workspace").unwrap_or_default();
         let rel = parse_query_param(&url, "path").unwrap_or_default();
         let norm_rel = rel.replace('\\', "/");
-        if ws.is_empty()
-            || !is_safe_rel_asset_path(&norm_rel)
-            || !norm_rel.starts_with("assets/")
-        {
+        if ws.is_empty() || !is_safe_rel_asset_path(&norm_rel) || !norm_rel.starts_with("assets/") {
             let _ = req.respond(attach_cors(Response::empty(400), origin_ref));
             return;
         }

@@ -304,7 +304,9 @@ fn check_rx_group_redos(g: &RxGroup) -> Option<&'static str> {
         }
         for atom in branch {
             if let RxAtomKind::Group(ref sub) = atom.kind {
-                if !sub.atomic_or_lookaround && atom.unbounded && group_has_all_unbounded_branch(sub)
+                if !sub.atomic_or_lookaround
+                    && atom.unbounded
+                    && group_has_all_unbounded_branch(sub)
                 {
                     return Some("고정 구분자 없이 중첩된 무제한 양화사 그룹");
                 }
@@ -335,7 +337,10 @@ fn strip_final_extension(path: &str) -> Option<&str> {
 
 fn normalize_asset_ref(raw: &str) -> String {
     let stripped = raw.strip_prefix("embeded://").unwrap_or(raw);
-    stripped.replace('\\', "/").trim_start_matches('/').to_string()
+    stripped
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string()
 }
 
 fn validate_js_regex_flags(flag: &str) -> Option<String> {
@@ -591,10 +596,7 @@ fn check_illustration_profiles(
                         file: FILE_LABEL.into(),
                         line: 1,
                         column: 1,
-                        message: format!(
-                            "인물 '{}'의 outfits[{oidx}]는 객체여야 합니다.",
-                            pid
-                        ),
+                        message: format!("인물 '{}'의 outfits[{oidx}]는 객체여야 합니다.", pid),
                     });
                     continue;
                 };
@@ -740,13 +742,18 @@ fn root_doc_labels(kind: ArtifactKind) -> (&'static str, &'static str) {
     }
 }
 
-pub fn diagnose_workspace(workspace_dir: &Path) -> Result<DiagnosisReport> {
-    let doc = load_workspace(workspace_dir)?;
-    let mut report = diagnose_document(&doc);
+pub fn append_workspace_sidecar_diagnostics(
+    workspace_dir: &Path,
+    doc: &WorkspaceDocument,
+    report: &mut DiagnosisReport,
+) {
+    if !workspace_dir.is_dir() {
+        return;
+    }
     let raw = read_raw_sidecar(workspace_dir);
     let mut sidecar_findings = Vec::new();
     check_raw_sidecar_rules(doc.kind, &raw, &mut sidecar_findings);
-    check_charx_legacy_module_fields(&doc, &raw, &mut sidecar_findings);
+    check_charx_legacy_module_fields(doc, &raw, &mut sidecar_findings);
     check_lore_order_dangling_folders(workspace_dir, &mut sidecar_findings);
     if !sidecar_findings.is_empty() {
         report.findings.extend(sidecar_findings);
@@ -762,6 +769,12 @@ pub fn diagnose_workspace(workspace_dir: &Path) -> Result<DiagnosisReport> {
             .count();
         report.ok = report.error_count == 0;
     }
+}
+
+pub fn diagnose_workspace(workspace_dir: &Path) -> Result<DiagnosisReport> {
+    let doc = load_workspace(workspace_dir)?;
+    let mut report = diagnose_document(&doc);
+    append_workspace_sidecar_diagnostics(workspace_dir, &doc, &mut report);
     Ok(report)
 }
 
@@ -803,7 +816,10 @@ where
         }
     });
 
-    slots.into_iter().map(|opt| opt.expect("worker slot filled")).collect()
+    slots
+        .into_iter()
+        .map(|opt| opt.expect("worker slot filled"))
+        .collect()
 }
 
 pub fn discover_workspaces(root_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -827,8 +843,7 @@ pub fn discover_workspaces(root_dir: &Path) -> Result<Vec<PathBuf>> {
                 let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                     return false;
                 };
-                !name.starts_with('.')
-                    && !matches!(name, "node_modules" | "target" | "dist")
+                !name.starts_with('.') && !matches!(name, "node_modules" | "target" | "dist")
             })
             .collect();
         children.sort();
@@ -1232,9 +1247,7 @@ fn merge_text_unit(
                 file: file.to_string(),
                 line: *line,
                 column: 1,
-                message: format!(
-                    "에셋 참조 '{raw}'에 해당하는 파일이 assets/ 폴더에 없습니다."
-                ),
+                message: format!("에셋 참조 '{raw}'에 해당하는 파일이 assets/ 폴더에 없습니다."),
             });
         }
     }
@@ -1289,9 +1302,7 @@ fn check_text_block_cached(
     cache: Option<&mut IncrementalDiagnosisCache>,
     acc: &mut DiagnoseAccum,
 ) {
-    check_text_block_cached_inner(
-        cache_key, file, text, mode, asset_keys, cache, acc, None,
-    );
+    check_text_block_cached_inner(cache_key, file, text, mode, asset_keys, cache, acc, None);
 }
 
 pub fn diagnose_document(doc: &WorkspaceDocument) -> DiagnosisReport {
@@ -1309,9 +1320,8 @@ fn diagnose_document_inner(
     doc: &WorkspaceDocument,
     mut cache: Option<&mut IncrementalDiagnosisCache>,
 ) -> DiagnosisReport {
-    let mut defined_chat_vars: HashSet<String> = parse_default_vars(&doc.variables)
-        .into_keys()
-        .collect();
+    let mut defined_chat_vars: HashSet<String> =
+        parse_default_vars(&doc.variables).into_keys().collect();
     for key in parse_default_toggles(&doc.toggles).into_keys() {
         defined_chat_vars.insert(format!("toggle_{key}"));
         defined_chat_vars.insert(key);
@@ -1801,7 +1811,9 @@ mod tests {
     fn reports_missing_assets_even_when_empty_and_handles_dotted_names() {
         let mut doc = WorkspaceDocument {
             kind: ArtifactKind::Charx,
-            first_message: "{{img::hero.v2}} {{raw::missing_sprite}} <img src=\"assets/other/hero.v2.png\">".into(),
+            first_message:
+                "{{img::hero.v2}} {{raw::missing_sprite}} <img src=\"assets/other/hero.v2.png\">"
+                    .into(),
             ..Default::default()
         };
         let empty_rep = diagnose_document(&doc);
@@ -1881,10 +1893,7 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "lua.syntax-error" && f.line >= 3));
-        assert!(rep
-            .findings
-            .iter()
-            .any(|f| f.code == "regex.invalid-flag"));
+        assert!(rep.findings.iter().any(|f| f.code == "regex.invalid-flag"));
         assert!(!rep.findings.iter().any(|f| f.code == "regex.invalid-type"));
     }
 
@@ -2111,9 +2120,7 @@ mod tests {
 
         let rep = diagnose_document(&doc);
         assert!(
-            !rep.findings
-                .iter()
-                .any(|f| f.code == "vars.undefined-read"),
+            !rep.findings.iter().any(|f| f.code == "vars.undefined-read"),
             "declared_flag should not be flagged undefined: {:?}",
             rep.findings
         );
@@ -2250,11 +2257,10 @@ mod tests {
             1
         );
         // Disabled regex script must NOT trigger ui.forbidden-element
-        assert!(
-            !rep.findings
-                .iter()
-                .any(|f| f.file == "scripts/regex/03_disabled.yaml")
-        );
+        assert!(!rep
+            .findings
+            .iter()
+            .any(|f| f.file == "scripts/regex/03_disabled.yaml"));
 
         // Raw sidecar checks: module.forbidden-cjs (nested module.cjs) & translation-guide.invalid-schema
         let mut sidecar_findings = Vec::new();
@@ -2279,9 +2285,12 @@ mod tests {
         assert!(sidecar_findings
             .iter()
             .any(|f| f.code == "module.forbidden-cjs" && f.severity == Severity::Error));
-        assert!(sidecar_findings
-            .iter()
-            .any(|f| f.code == "translation-guide.invalid-schema" && f.severity == Severity::Error));
+        assert!(
+            sidecar_findings
+                .iter()
+                .any(|f| f.code == "translation-guide.invalid-schema"
+                    && f.severity == Severity::Error)
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join("lorebook")).unwrap();
@@ -2319,7 +2328,11 @@ mod tests {
         )
         .unwrap();
         let ok_rep = diagnose_workspace(&mod_dir).unwrap();
-        assert!(ok_rep.ok, "expected valid module extensions to pass, got: {:?}", ok_rep.findings);
+        assert!(
+            ok_rep.ok,
+            "expected valid module extensions to pass, got: {:?}",
+            ok_rep.findings
+        );
 
         fs::write(
             mod_dir.join("translation-guide.json"),
@@ -2382,9 +2395,9 @@ mod tests {
 
         let mut legacy_findings = Vec::new();
         check_charx_legacy_module_fields(&doc, &legacy_raw, &mut legacy_findings);
-        assert!(legacy_findings
-            .iter()
-            .any(|f| f.code == "charx.legacy-module-only-toggles" && f.severity == Severity::Warning));
+        assert!(legacy_findings.iter().any(
+            |f| f.code == "charx.legacy-module-only-toggles" && f.severity == Severity::Warning
+        ));
         assert!(legacy_findings.iter().any(|f| {
             f.code == "charx.legacy-module-only-low-level-access" && f.severity == Severity::Warning
         }));
