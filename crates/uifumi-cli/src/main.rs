@@ -352,7 +352,7 @@ enum Commands {
         #[arg(long, hide = true)]
         json: bool,
     },
-    /// 6개 도메인 도구를 제공하는 MCP stdio 서버를 실행합니다.
+    /// 7개 도메인 도구를 제공하는 MCP stdio 서버를 실행합니다.
     Mcp,
     /// 웹 스튜디오 개발용 로컬 루프백 HTTP 브리지를 실행합니다.
     Serve {
