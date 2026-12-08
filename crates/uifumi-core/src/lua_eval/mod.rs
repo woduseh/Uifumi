@@ -799,7 +799,7 @@ end)
             "editoutput",
             "공격!",
             "공격이 적중했다.",
-            "재연",
+            "서진",
             vars,
             &BTreeMap::new(),
         );

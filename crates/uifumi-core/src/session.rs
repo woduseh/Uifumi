@@ -1152,7 +1152,7 @@ mod tests {
                 json!({
                     "workspaceDir": ws.to_string_lossy().to_string(),
                     "document": modified,
-                    "request": { "message": "hi", "mode": "editdisplay", "user_name": "Jaeyeon" }
+                    "request": { "message": "hi", "mode": "editdisplay", "user_name": "Alex" }
                 }),
             )
             .unwrap();
@@ -1161,7 +1161,7 @@ mod tests {
                 .get("after_cbs")
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
-            "Hello Jaeyeon from unsaved memory"
+            "Hello Alex from unsaved memory"
         );
     }
 

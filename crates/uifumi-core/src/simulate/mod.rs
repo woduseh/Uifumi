@@ -2455,7 +2455,7 @@ mod tests {
 
         let req = SimulateRequest {
             message: "Open the gate".into(),
-            user_name: "Jaeyeon".into(),
+            user_name: "Alex".into(),
             persona_prompt: Some("Night traveler".into()),
             chat_history: vec![
                 SimChatMessage {
@@ -2779,7 +2779,7 @@ mod tests {
         let res = simulate_document(
             &doc,
             &SimulateRequest {
-                user_name: "Jaeyeon".into(),
+                user_name: "Alex".into(),
                 message: "Ready?".into(),
                 toggles,
                 ..Default::default()
@@ -2841,7 +2841,7 @@ mod tests {
             .collect();
         assert_eq!(ex_msgs.len(), 3);
         assert_eq!(ex_msgs[1].content, "Hi PhemeV6");
-        assert_eq!(ex_msgs[2].content, "Hello Jaeyeon!");
+        assert_eq!(ex_msgs[2].content, "Hello Alex!");
     }
 
     #[test]
