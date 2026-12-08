@@ -7,7 +7,7 @@ RisuAI 캐릭터 카드(`.charx`, PNG, JSON), 모듈(`.risum`), 프롬프트 프
 - **평문 폴더 우선(Unpacked-First)**: 마크다운·YAML·Lua·에셋 파일과 고정 슬러그 + `_order.yaml`로 순서를 바꿔도 파일 경로와 Git 이력을 안정적으로 유지합니다.
 - **무손실 왕복 보존**: 미승격 확장 필드, `x_meta`, `.risup` 압축 모드를 `.uifumi/raw.json`에 보존해 `unpack → pack` 왕복 드리프트를 막습니다.
 - **정적 진단·테스트·시뮬레이션**: CBS·Lua AST·정규식·에셋·변수·삽화 프로필을 정적 검사하고, 공방 전체 변수명 변경, 로컬 4단계 시뮬레이션, 선언형 멀티턴 YAML 테스트를 지원합니다.
-- **Uimori 실시간 연동 & 6-Tool MCP**: 로컬/원격 HTTPS Uimori 서재와 Pull/인플레이스 Push를 주고받으며, AI 에이전트에 6개 핵심 도메인 도구만 stdio MCP로 제공합니다.
+- **Uimori 실시간 연동 & 7-Tool MCP**: 로컬/원격 HTTPS Uimori 서재와 Pull/인플레이스 Push를 주고받으며, AI 에이전트에 7개 핵심 도메인 도구를 stdio MCP(`2025-06-18`)로 제공합니다.
 
 ## Unpacked v2 공방 폴더 구조
 
@@ -21,6 +21,7 @@ my-bot/
 ├── variables.txt               # 기본 변수 (key=value)
 ├── toggles.txt                 # 커스텀 토글 정의
 ├── illustration-profiles.json  # Uimori 삽화 프로필 (.charx, 존재 시)
+├── translation-guide.json      # Uimori 번역 가이드 (존재 시)
 ├── greetings/                  # 대체 인사말 (.md) + _order.yaml
 ├── lorebook/                   # OS 하위 폴더 = 로어북 폴더, 항목 = YAML 프론트매터 .md + _order.yaml
 ├── prompts/                    # 프롬프트 템플릿 블록 (.risup) + _order.yaml
@@ -69,7 +70,7 @@ my-bot/
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
 
-파일 읽기·쓰기·검색은 에이전트 기본 파일 도구에 맡기고, stdio MCP로는 6개 도메인 도구(`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_simulate`, `risu_assets`, `danbooru_tag`)만 제공합니다.
+파일 읽기·쓰기·검색은 에이전트 기본 파일 도구에 맡기고, stdio MCP로는 7개 도메인 도구(`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_refactor`, `risu_simulate`, `risu_assets`, `danbooru_tag`)를 제공합니다.
 
 ```json
 {

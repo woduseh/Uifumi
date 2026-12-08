@@ -7,7 +7,7 @@ Uifumi is a Windows-native authoring studio, lightweight CLI, and MCP server for
 - **Unpacked-first editing**: Plain-text Markdown, YAML, Lua, and asset files with stable slugs and `_order.yaml` so reordering preserves paths and Git history.
 - **Zero-loss round-trip**: Preserves unpromoted extension fields, `x_meta`, and `.risup` compression modes in `.uifumi/raw.json`.
 - **Diagnostics, testing & simulation**: Static checks (CBS, Lua AST, regex, assets, variables, illustration profiles), workspace-wide variable rename, 4-stage local simulator, and declarative multi-turn YAML tests.
-- **Uimori live sync & 6-tool MCP**: Pull from and push in-place to local or remote HTTPS Uimori servers, or connect AI coding agents via stdio MCP.
+- **Uimori live sync & 7-tool MCP**: Pull from and push in-place to local or remote HTTPS Uimori servers, or connect AI coding agents via stdio MCP (`2025-06-18`).
 
 > [!NOTE]
 > The desktop studio UI and CLI help messages are written in Korean. Unpacked character cards, lorebooks, scripts, and presets support any language.
@@ -24,6 +24,7 @@ my-bot/
 ├── variables.txt               # Default variables (key=value)
 ├── toggles.txt                 # Custom toggle definitions
 ├── illustration-profiles.json  # Uimori illustration profiles (.charx, when present)
+├── translation-guide.json      # Uimori translation guide (when present)
 ├── greetings/                  # Alternate greetings (.md) + _order.yaml
 ├── lorebook/                   # OS subfolders = lorebook folders; entries = YAML-frontmatter .md + _order.yaml
 ├── prompts/                    # Prompt template blocks (.risup) + _order.yaml
@@ -72,7 +73,7 @@ Run `uifumi.exe --help` for full options.
 
 ## MCP Server Setup (Antigravity / Claude Code / Codex)
 
-Uifumi leaves file reading, writing, and search to the agent's built-in file tools and exposes 6 focused domain tools over stdio MCP (`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_simulate`, `risu_assets`, `danbooru_tag`).
+Uifumi leaves file reading, writing, and search to the agent's built-in file tools and exposes 7 focused domain tools over stdio MCP (`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_refactor`, `risu_simulate`, `risu_assets`, `danbooru_tag`).
 
 ```json
 {

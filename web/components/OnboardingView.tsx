@@ -18,6 +18,7 @@ const FOLDER_TREE = `my-bot/
 ├── variables.txt            # 기본 변수 (key=value)
 ├── toggles.txt              # 커스텀 토글 정의
 ├── illustration-profiles.json # Uimori 캐릭터 외형·5파트 복장 프로필 (.charx, 존재 시)
+├── translation-guide.json     # Uimori 번역 가이드 (존재 시)
 ├── greetings/               # 대체 인사말 (.md) + _order.yaml
 ├── lorebook/                # 폴더 = OS 하위 디렉터리, 항목 = YAML 프론트매터 .md + _order.yaml
 ├── scripts/
@@ -28,7 +29,8 @@ const FOLDER_TREE = `my-bot/
 ├── assets/                  # 원본 이름과 확장자가 유지된 이미지/미디어 에셋
 └── .uifumi/
     ├── raw.json             # 미지원 확장 필드·압축 메타데이터 무손실 보존 스냅샷
-    └── uimori-link.json     # Uimori 서재 연결 정보 및 에셋 해시 캐시 (연결 시)`;
+    ├── uimori-link.json     # Uimori 서재 연결 정보 및 에셋 해시 캐시 (연결 시)
+    └── tests/*.yaml         # 선언형 멀티턴 시뮬레이션 테스트 스위트 (존재 시)`;
 
 export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: OnboardingViewProps) {
   const [copied, setCopied] = useState(false);
