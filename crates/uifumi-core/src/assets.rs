@@ -576,12 +576,32 @@ pub struct UploadedAssetBytes {
     pub data_base64: String,
 }
 
-fn safe_asset_subdir(subdir: &str) -> &str {
+pub fn validate_asset_subdir(subdir: &str) -> Result<&'static str> {
     match subdir.trim() {
-        "icon" => "icon",
-        "background" => "background",
-        _ => "other",
+        "" | "other" => Ok("other"),
+        "icon" => Ok("icon"),
+        "background" => Ok("background"),
+        other => Err(UifumiError::Format(format!(
+            "지원하지 않는 에셋 하위 폴더입니다: '{other}' (허용: icon, background, other)"
+        ))),
     }
+}
+
+pub fn preview_optimize_assets_webp(workspace_dir: &Path, lossless: bool) -> Result<Vec<String>> {
+    let assets = scan_assets(workspace_dir)?;
+    let candidates = assets
+        .into_iter()
+        .filter(|asset| {
+            if asset.is_icon || !is_webp_candidate_ext(&asset.ext, lossless) {
+                return false;
+            }
+            let full_path =
+                workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            !full_path.with_extension("webp").exists()
+        })
+        .map(|a| a.path)
+        .collect();
+    Ok(candidates)
 }
 
 fn maybe_convert_to_webp(
@@ -627,7 +647,7 @@ fn write_imported_asset(
     let (final_bytes, final_ext, saved) =
         maybe_convert_to_webp(raw_bytes, &orig_ext, convert_webp, lossless);
     let clean_stem = sanitize_slug(orig_stem, "asset");
-    let sub = safe_asset_subdir(subdir);
+    let sub = validate_asset_subdir(subdir)?;
     let target_dir = workspace_dir.join("assets").join(sub);
     fs::create_dir_all(&target_dir)?;
 
@@ -687,11 +707,23 @@ pub fn import_asset_files_with_options(
     let mut converted_webp = 0usize;
     let mut saved_bytes = 0u64;
 
-    let valid_paths: Vec<&Path> = source_paths
-        .iter()
-        .map(Path::new)
-        .filter(|p| p.is_file())
-        .collect();
+    let sub = validate_asset_subdir(subdir)?;
+    let mut missing = Vec::new();
+    let mut valid_paths: Vec<&Path> = Vec::with_capacity(source_paths.len());
+    for raw_p in source_paths {
+        let p = Path::new(raw_p);
+        if p.is_file() {
+            valid_paths.push(p);
+        } else {
+            missing.push(raw_p.clone());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(UifumiError::Format(format!(
+            "입고할 원본 파일을 찾을 수 없습니다: {}",
+            missing.join(", ")
+        )));
+    }
 
     let prepared: Vec<Result<PreparedImportAsset>> =
         crate::diagnose::parallel_map(&valid_paths, |p| {
@@ -722,7 +754,6 @@ pub fn import_asset_files_with_options(
             })
         });
 
-    let sub = safe_asset_subdir(subdir);
     let target_dir = workspace_dir.join("assets").join(sub);
     if !prepared.is_empty() {
         fs::create_dir_all(&target_dir)?;
@@ -1013,10 +1044,8 @@ pub fn delete_workspace_assets_batch(
     workspace_dir: &Path,
     rel_paths: &[String],
 ) -> Result<Vec<String>> {
-    let mut raw = read_raw_sidecar(workspace_dir);
-    let prev_len = raw.risum_asset_map.len();
-    let mut deleted = Vec::with_capacity(rel_paths.len());
-
+    let mut normalized = Vec::with_capacity(rel_paths.len());
+    let mut missing = Vec::new();
     for rel_path in rel_paths {
         let norm_rel = sanitize_rel_path(rel_path)?;
         if !norm_rel.starts_with("assets/") {
@@ -1025,9 +1054,25 @@ pub fn delete_workspace_assets_batch(
             )));
         }
         let full = workspace_dir.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if full.is_file() {
-            fs::remove_file(&full)?;
+        if !full.is_file() {
+            missing.push(norm_rel);
+        } else {
+            normalized.push((norm_rel, full));
         }
+    }
+    if !missing.is_empty() {
+        return Err(UifumiError::Format(format!(
+            "삭제할 에셋 파일을 찾을 수 없습니다: {}",
+            missing.join(", ")
+        )));
+    }
+
+    let mut raw = read_raw_sidecar(workspace_dir);
+    let prev_len = raw.risum_asset_map.len();
+    let mut deleted = Vec::with_capacity(normalized.len());
+
+    for (norm_rel, full) in normalized {
+        fs::remove_file(&full)?;
         raw.risum_asset_map.retain(|r| r.file_path != norm_rel);
         deleted.push(norm_rel);
     }

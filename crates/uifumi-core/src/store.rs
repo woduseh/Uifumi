@@ -724,11 +724,16 @@ pub fn notify_studio_workspace_changed(workspace_dir: &Path, changed_paths: &[St
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
+    let normalized_ws = canonical_or_raw(workspace_dir)
+        .to_string_lossy()
+        .strip_prefix(r"\\?\")
+        .map(String::from)
+        .unwrap_or_else(|| canonical_or_raw(workspace_dir).to_string_lossy().to_string());
     let payload = StudioForwardPayload {
         nonce: info.nonce,
         deep_link: None,
         changed_workspace: Some(WorkspaceChangedNotice {
-            workspace_dir: workspace_dir.to_string_lossy().to_string(),
+            workspace_dir: normalized_ws,
             changed_paths: changed_paths.to_vec(),
         }),
     };

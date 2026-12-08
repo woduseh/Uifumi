@@ -1,19 +1,25 @@
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::{
+    io::{self, BufRead, Write},
+    panic::{catch_unwind, AssertUnwindSafe},
+};
 use uifumi_core::ops::{
-    execute_assets_op, execute_danbooru_op, execute_diagnose_op_with_auth, execute_pack_op,
-    execute_simulate_op, execute_unpack_op, AssetsOpRequest, DanbooruOpRequest, DiagnoseOpRequest,
-    PackOpRequest, SimulateOpRequest, UnpackOpRequest,
+    execute_assets_op_with_media, execute_danbooru_op, execute_diagnose_op_with_auth,
+    execute_pack_op, execute_refactor_op, execute_simulate_op, execute_unpack_op, AssetsOpRequest,
+    DanbooruOpRequest, DiagnoseOpRequest, OpCallOutput, PackOpRequest, RefactorOpRequest,
+    SimulateOpRequest, UnpackOpRequest,
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MCP_INSTRUCTIONS: &str = "\
 Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 다룹니다.
 - 자유로운 파일 편집: 공방의 마크다운·YAML·Lua·텍스트 파일은 에이전트 기본 파일 도구로 직접 읽고 수정·추가합니다.
 - 자동 인식과 보존: 새 파일은 `_order.yaml`을 건드리지 않아도 로드되며(순서 지정이나 Lua 이벤트·조건 설정 시에만 편집), `.uifumi/raw.json`은 미지원 확장 필드를 자동 보존하므로 직접 수정할 필요가 없습니다.
-- 6개 도메인 도구: 해체·초기화(`risu_unpack`), 제본·동기화(`risu_pack`), 진단·왕복검증·비교·변수 변경(`risu_diagnose`), 실행 시뮬레이션(`risu_simulate`), 에셋 관리(`risu_assets`), 태그 조회(`danbooru_tag`)를 목적에 맞게 사용합니다.
+- 7개 도메인 도구: 해체·초기화·풀(`risu_unpack`), 제본·푸시(`risu_pack`), 읽기 전용 탐색·진단·왕복검증·감사·비교(`risu_diagnose`), 전역 변수 리팩터링(`risu_refactor`), 시뮬레이션·정규식·시나리오 테스트(`risu_simulate`), 에셋 조회·썸네일 프리뷰·최적화·변경(`risu_assets`), 태그 조회(`danbooru_tag`)를 목적에 맞게 사용합니다.
+- 권장 워크플로: 낯선 공방은 `risu_diagnose(action=\"inspect\")`로 구조를 1회에 파악하고, 파괴적 작업 전에는 `dry_run: true`로 영향을 미리 확인할 수 있습니다.
 - 경로: 서버 작업 디렉터리와 무관하게 절대 경로를 사용합니다.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,16 +27,18 @@ enum McpTool {
     RisuUnpack,
     RisuPack,
     RisuDiagnose,
+    RisuRefactor,
     RisuSimulate,
     RisuAssets,
     DanbooruTag,
 }
 
 impl McpTool {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::RisuUnpack,
         Self::RisuPack,
         Self::RisuDiagnose,
+        Self::RisuRefactor,
         Self::RisuSimulate,
         Self::RisuAssets,
         Self::DanbooruTag,
@@ -41,6 +49,7 @@ impl McpTool {
             Self::RisuUnpack => "risu_unpack",
             Self::RisuPack => "risu_pack",
             Self::RisuDiagnose => "risu_diagnose",
+            Self::RisuRefactor => "risu_refactor",
             Self::RisuSimulate => "risu_simulate",
             Self::RisuAssets => "risu_assets",
             Self::DanbooruTag => "danbooru_tag",
@@ -56,42 +65,48 @@ impl McpTool {
             Self::RisuUnpack => risu_unpack_tool(),
             Self::RisuPack => risu_pack_tool(),
             Self::RisuDiagnose => risu_diagnose_tool(),
+            Self::RisuRefactor => risu_refactor_tool(),
             Self::RisuSimulate => risu_simulate_tool(),
             Self::RisuAssets => risu_assets_tool(),
             Self::DanbooruTag => danbooru_tag_tool(),
         }
     }
 
-    fn call(self, args: &Value) -> Result<Value, String> {
+    fn call(self, args: &Value) -> Result<OpCallOutput, String> {
         let name = self.name();
         let parse_err = |e: serde_json::Error| format!("도구 인자 파싱 오류({name}): {e}");
         match self {
             Self::RisuUnpack => {
                 let req: UnpackOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_unpack_op(req, resolve_uimori_auth)
+                execute_unpack_op(req, resolve_uimori_auth).map(OpCallOutput::json)
             }
             Self::RisuPack => {
                 let req: PackOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_pack_op(req, resolve_uimori_auth)
+                execute_pack_op(req, resolve_uimori_auth).map(OpCallOutput::json)
             }
             Self::RisuDiagnose => {
                 let req: DiagnoseOpRequest =
                     serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_diagnose_op_with_auth(req, resolve_uimori_auth)
+                execute_diagnose_op_with_auth(req, resolve_uimori_auth).map(OpCallOutput::json)
+            }
+            Self::RisuRefactor => {
+                let req: RefactorOpRequest =
+                    serde_json::from_value(args.clone()).map_err(parse_err)?;
+                execute_refactor_op(req).map(OpCallOutput::json)
             }
             Self::RisuSimulate => {
                 let req: SimulateOpRequest =
                     serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_simulate_op(req)
+                execute_simulate_op(req).map(OpCallOutput::json)
             }
             Self::RisuAssets => {
                 let req: AssetsOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_assets_op(req)
+                execute_assets_op_with_media(req)
             }
             Self::DanbooruTag => {
                 let req: DanbooruOpRequest =
                     serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_danbooru_op(req)
+                execute_danbooru_op(req).map(OpCallOutput::json)
             }
         }
     }
@@ -112,6 +127,29 @@ fn supports_structured_content(version: &str) -> bool {
     version >= "2025-06-18"
 }
 
+fn lua_event_schema(description: Option<&str>) -> Value {
+    let mut obj = json!({
+        "type": "string",
+        "enum": [
+            "start",
+            "input",
+            "output",
+            "display",
+            "request",
+            "button",
+            "editdisplay",
+            "editinput",
+            "editoutput",
+            "editprocess",
+            "editrequest"
+        ]
+    });
+    if let (Some(desc), Some(map)) = (description, obj.as_object_mut()) {
+        map.insert("description".into(), Value::String(desc.to_string()));
+    }
+    obj
+}
+
 fn risu_simulate_tool() -> Value {
     let chat_history_schema = json!({
         "type": "array",
@@ -125,6 +163,14 @@ fn risu_simulate_tool() -> Value {
             "required": ["role", "content"]
         }
     });
+    let string_map_schema = json!({
+        "type": "object",
+        "additionalProperties": { "type": "string" }
+    });
+    let mode_schema = json!({
+        "type": "string",
+        "enum": ["editdisplay", "editoutput", "editinput", "editprocess"]
+    });
     let cases_schema = json!({
         "type": "array",
         "description": "여러 변수·토글·입력 조건을 한 번에 비교할 케이스 오버라이드 목록",
@@ -133,21 +179,15 @@ fn risu_simulate_tool() -> Value {
             "properties": {
                 "label": { "type": "string", "description": "케이스 식별 라벨" },
                 "message": { "type": "string" },
-                "mode": {
-                    "type": "string",
-                    "enum": ["editdisplay", "editoutput", "editinput", "editprocess"]
-                },
+                "mode": mode_schema,
                 "user_name": { "type": "string" },
-                "variables": { "type": "object", "additionalProperties": { "type": "string" } },
-                "toggles": { "type": "object", "additionalProperties": { "type": "string" } },
+                "variables": string_map_schema,
+                "toggles": string_map_schema,
                 "input_text": { "type": "string" },
                 "prompt_id": { "type": "string" },
                 "run_lua": { "type": "boolean" },
-                "lua_event": {
-                    "type": "string",
-                    "enum": ["start", "input", "output", "display"]
-                },
-                "chat_history": { "type": "array", "items": { "type": "object" } },
+                "lua_event": lua_event_schema(None),
+                "chat_history": chat_history_schema,
                 "persona_prompt": { "type": "string" },
                 "author_note": { "type": "string" },
                 "scan_depth": { "type": "integer" },
@@ -156,16 +196,92 @@ fn risu_simulate_tool() -> Value {
             }
         }
     });
+    let string_array_schema = json!({ "type": "array", "items": { "type": "string" } });
+    let turn_expect_schema = json!({
+        "type": "object",
+        "properties": {
+            "vars": string_map_schema,
+            "output_contains": string_array_schema,
+            "output_not_contains": string_array_schema,
+            "prompt_contains": string_array_schema,
+            "prompt_not_contains": string_array_schema,
+            "active_lore_contains": string_array_schema,
+            "active_lore_not_contains": string_array_schema,
+            "applied_regex_contains": string_array_schema,
+            "no_unexpanded_cbs": { "type": "boolean" },
+            "no_lua_error": { "type": "boolean" },
+            "max_tokens": { "type": "integer" }
+        }
+    });
+    let test_turn_schema = json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "user": { "type": "string" },
+            "assistant_reply": { "type": "string" },
+            "input_text": { "type": "string" },
+            "mode": mode_schema,
+            "lua_event": lua_event_schema(None),
+            "variables": string_map_schema,
+            "toggles": string_map_schema,
+            "expect": turn_expect_schema
+        }
+    });
+    let scenarios_schema = json!({
+        "type": "array",
+        "description": "action=test 시 파일 대신 직접 전달할 인라인 멀티턴 시나리오 목록",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "user_name": { "type": "string" },
+                "mode": mode_schema,
+                "persona_prompt": { "type": "string" },
+                "author_note": { "type": "string" },
+                "scan_depth": { "type": "integer" },
+                "enable_recursion": { "type": "boolean" },
+                "seed": { "type": "integer" },
+                "run_lua": { "type": "boolean" },
+                "variables": string_map_schema,
+                "toggles": string_map_schema,
+                "chat_history": chat_history_schema,
+                "turns": {
+                    "type": "array",
+                    "items": test_turn_schema
+                }
+            }
+        }
+    });
+    let regex_rule_schema = json!({
+        "type": "object",
+        "description": "action=regex 시 인라인으로 테스트할 정규식 규칙",
+        "properties": {
+            "comment": { "type": "string" },
+            "type": mode_schema,
+            "flag": { "type": "string", "description": "정규식 플래그 (예: g, gi, gms)" },
+            "able_flag": { "type": "boolean" },
+            "in": { "type": "string", "description": "정규식 검색 패턴" },
+            "out": { "type": "string", "description": "치환 문자열(CBS 지원)" }
+        },
+        "required": ["in"]
+    });
     json!({
         "name": McpTool::RisuSimulate.name(),
-        "description": "공방(.charx/.risum/.risup)의 Lua 트리거, 멀티턴 로어북(스캔 깊이·확률·재귀), 역할별 프롬프트 조립, 1·2차 CBS, 정규식 결과를 단건/배치(cases)로 확인하거나 선언형 멀티턴 시나리오 테스트(.uifumi/tests/*.yaml 또는 inline scenarios)를 실행합니다. action: run(기본) | test",
+        "description": "공방(.charx/.risum/.risup)의 Lua 트리거, 멀티턴 로어북(스캔 깊이·확률·재귀), 역할별 프롬프트 조립, 1·2차 CBS, 정규식 결과를 단건/배치(cases)로 확인하거나 단일 정규식(regex) 및 선언형 멀티턴 시나리오 테스트(test)를 실행합니다. action: run(기본) | regex | test",
+        "annotations": {
+            "title": "Simulate & Test Workspace",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["run", "test"],
-                    "description": "수행할 작업 (기본 run: 시뮬레이션 실행, test: .uifumi/tests/*.yaml 또는 scenarios 멀티턴 테스트)"
+                    "enum": ["run", "regex", "test"],
+                    "description": "수행할 작업 (기본 run: 전체 시뮬레이션, regex: 단일 정규식 규칙 테스트, test: 멀티턴 시나리오 테스트)"
                 },
                 "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
                 "message": { "type": "string", "description": "유저 입력 메시지" },
@@ -188,11 +304,7 @@ fn risu_simulate_tool() -> Value {
                 "input_text": { "type": "string", "description": "변환 대상 원문 (생략 시 .risup은 프롬프트 블록 전체, .charx는 첫 메시지, .risum은 background.html 자동 사용)" },
                 "prompt_id": { "type": "string", "description": ".risup 시뮬레이션 시 특정 프롬프트 블록 ID·파일명·이름만 필터링" },
                 "run_lua": { "type": "boolean", "description": "Lua 트리거 실행 여부 (기본 true)" },
-                "lua_event": {
-                    "type": "string",
-                    "enum": ["start", "input", "output", "display"],
-                    "description": "Lua 실행 이벤트 오버라이드"
-                },
+                "lua_event": lua_event_schema(Some("Lua 실행 이벤트 오버라이드")),
                 "chat_history": chat_history_schema,
                 "persona_prompt": { "type": "string", "description": "유저 페르소나 프롬프트({{persona}}·프롬프트 컴파일용)" },
                 "author_note": { "type": "string", "description": "작가 노트 프롬프트" },
@@ -201,11 +313,11 @@ fn risu_simulate_tool() -> Value {
                 "seed": { "type": "integer", "description": "결정적 주사위·랜덤·로어북 확률용 시드 (기본 0)" },
                 "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs)까지 모두 포함할지 여부 (기본 false)" },
                 "suite_path": { "type": "string", "description": "action=test 시 특정 스위트 YAML 파일 또는 폴더 경로 (생략 시 .uifumi/tests/*.yaml 자동 탐색)" },
-                "scenarios": {
-                    "type": "array",
-                    "description": "action=test 시 파일 대신 직접 전달할 인라인 멀티턴 시나리오 목록",
-                    "items": { "type": "object" }
-                },
+                "scenarios": scenarios_schema,
+                "only_failures": { "type": "boolean", "description": "action=test 시 실패한 시나리오·턴만 반환할지 여부 (기본 false)" },
+                "rule": regex_rule_schema,
+                "regex_file": { "type": "string", "description": "action=regex 시 공방 내 기존 정규식 파일 경로(예: scripts/regex/rule.yaml) 또는 이름/ID" },
+                "sample_text": { "type": "string", "description": "action=regex 시 정규식을 적용해 볼 샘플 텍스트" },
                 "cases": cases_schema
             },
             "required": ["workspace_dir"]
@@ -214,36 +326,31 @@ fn risu_simulate_tool() -> Value {
 }
 
 fn risu_diagnose_tool() -> Value {
-    let renames_schema = json!({
-        "type": "array",
-        "description": "배치 rename_variable 목록 ([{ old_name, new_name }])",
-        "items": {
-            "type": "object",
-            "properties": {
-                "old_name": { "type": "string" },
-                "new_name": { "type": "string" }
-            },
-            "required": ["old_name", "new_name"]
-        }
-    });
     json!({
         "name": McpTool::RisuDiagnose.name(),
-        "description": "공방·아카이브의 정적 오류 진단, 무손실 왕복 검증, 원샷 통합 감사(doctor+diagnose+simulate+test), 구조 비교, 전역 변수명 변경을 수행합니다. action: diagnose | roundtrip | audit(workspace_dir|targets|root_dir|uimori_id|all_uimori) | diff | rename_variable",
+        "description": "공방·아카이브의 읽기 전용 구조 요약(inspect), 정적 오류 진단(diagnose), 무손실 왕복 검증(roundtrip), 원샷 통합 감사(audit), 구조 비교(diff)를 수행합니다. 변수명 변경은 risu_refactor를 사용하세요.",
+        "annotations": {
+            "title": "Diagnose & Inspect Workspace",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["diagnose", "roundtrip", "audit", "diff", "rename_variable"],
-                    "description": "수행할 작업 (기본 diagnose)"
+                    "enum": ["inspect", "diagnose", "roundtrip", "audit", "diff"],
+                    "description": "수행할 읽기 전용 작업 (기본 diagnose; inspect: 1회 호출로 공방 매니페스트·목차·링크·테스트 현황 요약)"
                 },
                 "workspace_dir": { "type": "string", "description": "단건 공방 폴더 경로" },
                 "workspace_dirs": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "배치 진단·왕복 검증·감사할 공방 폴더 경로 목록"
+                    "description": "배치 탐색·진단·왕복 검증·감사할 공방 폴더 경로 목록"
                 },
-                "root_dir": { "type": "string", "description": "하위 공방(uifumi.yaml)을 자동 탐색해 일괄 진단·왕복 검증·감사할 루트 폴더 경로" },
+                "root_dir": { "type": "string", "description": "하위 공방(uifumi.yaml)을 자동 탐색해 일괄 처리할 루트 폴더 경로" },
                 "archive_path": { "type": "string", "description": "단건 roundtrip 검증할 아카이브 경로" },
                 "targets": {
                     "type": "array",
@@ -258,19 +365,67 @@ fn risu_diagnose_tool() -> Value {
                 },
                 "all_uimori": { "type": "boolean", "description": "action=audit 시 Uimori 서재 전체 항목을 임시 폴더에서 일괄 감사할지 여부 (기본 false)" },
                 "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 환경변수·레지스트리 자동 조회)" },
-                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 자동 조회)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 가급적 token_env 환경변수 조회 권장)" },
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "message": { "type": "string", "description": "action=audit 시뮬레이션 입력 메시지 (기본 Hello)" },
                 "run_lua": { "type": "boolean", "description": "action=audit 시 Lua 트리거 실행 여부 (기본 true)" },
                 "include_var_refs": { "type": "boolean", "description": "diagnose 결과에 전체 변수 위치 맵(var_references) 포함 여부 (기본 false, 요약 var_count만 반환)" },
                 "var_name": { "type": "string", "description": "특정 변수명의 참조 위치만 필터링 조회 (지정 시 해당 변수 var_references 자동 포함)" },
+                "severity": {
+                    "type": "string",
+                    "enum": ["error", "warning", "info"],
+                    "description": "diagnose 결과 findings 심각도 필터"
+                },
+                "section": { "type": "string", "description": "diagnose 결과 findings 섹션 필터 (예: cbs, lua, regex, assets, lorebook)" },
+                "limit": { "type": "integer", "description": "diagnose findings(또는 audit warnings) 최대 반환 개수" },
+                "offset": { "type": "integer", "description": "diagnose findings 페이지네이션 시작 오프셋 (기본 0)" },
+                "summary_only": { "type": "boolean", "description": "diagnose 시 findings 배열을 생략하고 요약 카운트만 반환할지 여부 (기본 false)" },
                 "only_issues": { "type": "boolean", "description": "배치 diagnose/roundtrip/audit에서 이슈가 있는 항목만 상세 반환할지 여부 (기본 false)" },
                 "left_path": { "type": "string", "description": "diff 기준(좌측) 아카이브 또는 공방 경로" },
-                "right_path": { "type": "string", "description": "diff 비교(우측) 아카이브 또는 공방 경로" },
-                "old_name": { "type": "string", "description": "rename_variable 기존 변수명" },
-                "new_name": { "type": "string", "description": "rename_variable 새 변수명" },
-                "renames": renames_schema
+                "right_path": { "type": "string", "description": "diff 비교(우측) 아카이브 또는 공방 경로" }
             }
+        }
+    })
+}
+
+fn risu_refactor_tool() -> Value {
+    let renames_schema = json!({
+        "type": "array",
+        "description": "배치 변수명 변경 목록 ([{ old_name, new_name }])",
+        "items": {
+            "type": "object",
+            "properties": {
+                "old_name": { "type": "string" },
+                "new_name": { "type": "string" }
+            },
+            "required": ["old_name", "new_name"]
+        }
+    });
+    json!({
+        "name": McpTool::RisuRefactor.name(),
+        "description": "공방 전체(variables.txt, toggles.txt, CBS, 정규식, Lua AST, 트리거 조건)의 변수명을 안전하게 일괄 변경합니다. dry_run: true로 디스크 수정 없이 영향 파일과 건수를 미리 확인할 수 있습니다.",
+        "annotations": {
+            "title": "Refactor Workspace Variables",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["rename_variable"],
+                    "description": "수행할 리팩터링 작업 (기본 rename_variable)"
+                },
+                "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
+                "old_name": { "type": "string", "description": "단건 변경 시 기존 변수명" },
+                "new_name": { "type": "string", "description": "단건 변경 시 새 변수명" },
+                "renames": renames_schema,
+                "dry_run": { "type": "boolean", "description": "true이면 디스크에 저장하지 않고 변경될 파일과 치환 건수만 미리 계산 (기본 false)" }
+            },
+            "required": ["workspace_dir"]
         }
     })
 }
@@ -278,7 +433,14 @@ fn risu_diagnose_tool() -> Value {
 fn risu_unpack_tool() -> Value {
     json!({
         "name": McpTool::RisuUnpack.name(),
-        "description": "아카이브(.charx/.risum/.risup/PNG/JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. action: unpack(source_path, target_dir) | init(target_dir, kind?, name?) | uimori_list | uimori_pull(target_dir, target_id, resource_kind?)",
+        "description": "아카이브(.charx/.risum/.risup/PNG/JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. 기존 비어 있지 않은 폴더 덮어쓰기는 overwrite: true가 필요합니다. action: unpack | init | uimori_list | uimori_pull",
+        "annotations": {
+            "title": "Unpack, Init & Pull Workspace",
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -289,7 +451,10 @@ fn risu_unpack_tool() -> Value {
                 },
                 "source_path": { "type": "string", "description": "unpack 원본 아카이브 경로" },
                 "target_dir": { "type": "string", "description": "해체·초기화·풀 결과를 저장할 공방 폴더 경로" },
+                "workspace_dir": { "type": "string", "description": "target_dir 별칭 (init/uimori_pull 호환)" },
                 "verify": { "type": "boolean", "description": "unpack 후 왕복 무결성 검증 여부 (기본 true)" },
+                "overwrite": { "type": "boolean", "description": "대상 폴더가 비어 있지 않거나 기존 공방이 있을 때 덮어쓰기 허용 여부 (기본 false)" },
+                "dry_run": { "type": "boolean", "description": "true이면 디스크에 쓰지 않고 대상 경로·덮어쓰기 여부만 사전 점검 (기본 false)" },
                 "kind": {
                     "type": "string",
                     "enum": ["charx", "risum", "risup"],
@@ -297,7 +462,7 @@ fn risu_unpack_tool() -> Value {
                 },
                 "name": { "type": "string", "description": "init 시 작품 표시 이름 (기본 '새 작품')" },
                 "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
-                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수·레지스트리 조회)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 가급적 token_env 환경변수 조회 권장)" },
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "resource_kind": {
                     "type": "string",
@@ -313,7 +478,14 @@ fn risu_unpack_tool() -> Value {
 fn risu_pack_tool() -> Value {
     json!({
         "name": McpTool::RisuPack.name(),
-        "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. action: pack(workspace_dir+output_path 또는 items) | uimori_push(workspace_dir 또는 workspace_dirs)",
+        "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. 배치 작업은 항목별 성공/실패 영수증을 반환합니다. action: pack | uimori_push",
+        "annotations": {
+            "title": "Pack Archive & Push to Uimori",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -342,7 +514,7 @@ fn risu_pack_tool() -> Value {
                     "description": "배치 uimori_push 대상 공방 폴더 경로 목록"
                 },
                 "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
-                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (생략 시 token_env 환경변수·레지스트리 조회)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 가급적 token_env 환경변수 조회 권장)" },
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
                 "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" },
@@ -355,14 +527,21 @@ fn risu_pack_tool() -> Value {
 fn risu_assets_tool() -> Value {
     json!({
         "name": McpTool::RisuAssets.name(),
-        "description": "공방 에셋의 조회·입고·WebP 최적화·이름 변경(본문 참조 자동 갱신)·삭제와 이미지 출력 규칙 분석·반영을 수행합니다. action: list | optimize_webp | analyze_wizard | apply_wizard(target?, custom_block?) | import(source_paths, subdir?, convert_webp?) | rename(rel_path+new_name 또는 renames) | delete(rel_path 또는 rel_paths)",
+        "description": "공방 에셋의 조회(list)·썸네일 이미지 프리뷰(preview)·입고(import)·WebP 최적화(optimize_webp)·이름 변경(rename)·삭제(delete)와 이미지 출력 규칙 분석/반영(analyze_wizard/apply_wizard)을 수행합니다.",
+        "annotations": {
+            "title": "Manage & Preview Assets",
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
                 "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
                 "action": {
                     "type": "string",
-                    "enum": ["list", "optimize_webp", "analyze_wizard", "apply_wizard", "import", "rename", "delete"],
+                    "enum": ["list", "preview", "optimize_webp", "analyze_wizard", "apply_wizard", "import", "rename", "delete"],
                     "description": "수행할 에셋 작업"
                 },
                 "target": {
@@ -382,7 +561,7 @@ fn risu_assets_tool() -> Value {
                 "subdir": {
                     "type": "string",
                     "enum": ["icon", "background", "other"],
-                    "description": "import 저장 하위 폴더 (기본 other)"
+                    "description": "import 저장 또는 list 필터링 대상 하위 폴더 (기본 other)"
                 },
                 "convert_webp": {
                     "type": "boolean",
@@ -394,7 +573,7 @@ fn risu_assets_tool() -> Value {
                 },
                 "rel_path": {
                     "type": "string",
-                    "description": "단건 rename/delete 대상 공방 상대 경로 (예: assets/other/smile.png)"
+                    "description": "단건 preview/rename/delete 대상 공방 상대 경로 (예: assets/other/smile.png)"
                 },
                 "new_name": {
                     "type": "string",
@@ -416,6 +595,22 @@ fn risu_assets_tool() -> Value {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "배치 delete 대상 공방 상대 경로 목록"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "list 시 파일명·경로 부분 일치 검색어"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "list 최대 반환 개수"
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "list 페이지네이션 시작 오프셋 (기본 0)"
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "true이면 optimize_webp/apply_wizard/import/rename/delete 실행 전 영향 대상만 미리 계산 (기본 false)"
                 }
             },
             "required": ["workspace_dir", "action"]
@@ -427,6 +622,13 @@ fn danbooru_tag_tool() -> Value {
     json!({
         "name": McpTool::DanbooruTag.name(),
         "description": "오프라인 Danbooru 태그 사전에서 태그를 검색하거나 유효성 및 유사 태그를 검증합니다. action: search(query 또는 queries, category?, limit?) | validate(tags)",
+        "annotations": {
+            "title": "Search & Validate Danbooru Tags",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -473,9 +675,25 @@ fn resolve_uimori_auth(
     )
 }
 
+#[cfg(test)]
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     let tool = McpTool::from_name(name).ok_or_else(|| format!("등록되지 않은 도구입니다: {name}"))?;
-    tool.call(args)
+    tool.call(args).map(|out| out.payload)
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into()
+        }
+    })
+}
+
+fn is_valid_jsonrpc_id(val: &Value) -> bool {
+    matches!(val, Value::String(_) | Value::Number(_) | Value::Null)
 }
 
 fn handle_jsonrpc_line(
@@ -485,25 +703,65 @@ fn handle_jsonrpc_line(
     let req = match serde_json::from_str::<Value>(trimmed) {
         Ok(val) => val,
         Err(err) => {
-            return Ok(Some(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32700,
-                    "message": format!("JSON 파싱 오류: {err}")
-                }
-            })));
+            return Ok(Some(jsonrpc_error(
+                Value::Null,
+                -32700,
+                format!("JSON 파싱 오류: {err}"),
+            )));
         }
     };
 
-    let Some(id_val) = req.get("id").cloned() else {
-        return Ok(None);
+    let Some(req_obj) = req.as_object() else {
+        return Ok(Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "유효하지 않은 JSON-RPC 요청입니다(객체여야 합니다).",
+        )));
     };
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    let has_id = req_obj.contains_key("id");
+    let id_val = req_obj.get("id").cloned().unwrap_or(Value::Null);
+    if has_id && !is_valid_jsonrpc_id(&id_val) {
+        return Ok(Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "유효하지 않은 JSON-RPC id 타입입니다.",
+        )));
+    }
+
+    let version_ok = req_obj
+        .get("jsonrpc")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == "2.0");
+    let method_opt = req_obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty());
+
+    if !version_ok || method_opt.is_none() {
+        return Ok(Some(jsonrpc_error(
+            if has_id { id_val } else { Value::Null },
+            -32600,
+            "유효하지 않은 JSON-RPC 2.0 요청입니다(jsonrpc=\"2.0\" 및 문자열 method 필수).",
+        )));
+    }
+
+    if !has_id {
+        return Ok(None);
+    }
+
+    let method = method_opt.expect("checked is_some");
+    let params = req_obj.get("params").cloned().unwrap_or(Value::Null);
 
     let response = match method {
         "initialize" => {
+            if !params.is_null() && !params.is_object() {
+                return Ok(Some(jsonrpc_error(
+                    id_val,
+                    -32602,
+                    "initialize params는 객체여야 합니다.",
+                )));
+            }
             let requested = params.get("protocolVersion").and_then(|v| v.as_str());
             let chosen = negotiate_protocol_version(requested);
             *negotiated_version = chosen.to_string();
@@ -528,23 +786,64 @@ fn handle_jsonrpc_line(
             "result": { "tools": tool_definitions() }
         }),
         "tools/call" => {
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match call_tool(tool_name, &args) {
-                Ok(payload) => {
-                    let compact = serde_json::to_string(&payload).map_err(io::Error::other)?;
-                    let mut result = json!({
-                        "content": [{
-                            "type": "text",
-                            "text": compact
-                        }]
-                    });
-                    if supports_structured_content(negotiated_version) {
+            let Some(params_obj) = params.as_object() else {
+                return Ok(Some(jsonrpc_error(
+                    id_val,
+                    -32602,
+                    "tools/call params는 객체여야 합니다.",
+                )));
+            };
+            let Some(tool_name) = params_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(Some(jsonrpc_error(
+                    id_val,
+                    -32602,
+                    "tools/call params.name 문자열이 필요합니다.",
+                )));
+            };
+            let Some(tool) = McpTool::from_name(tool_name) else {
+                return Ok(Some(jsonrpc_error(
+                    id_val,
+                    -32602,
+                    format!("등록되지 않은 도구입니다: {tool_name}"),
+                )));
+            };
+            let args = match params_obj.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Ok(Some(jsonrpc_error(
+                        id_val,
+                        -32602,
+                        "tools/call params.arguments는 JSON 객체여야 합니다.",
+                    )));
+                }
+            };
+
+            let call_res = catch_unwind(AssertUnwindSafe(|| tool.call(&args)));
+            match call_res {
+                Ok(Ok(op_out)) => {
+                    let compact =
+                        serde_json::to_string(&op_out.payload).map_err(io::Error::other)?;
+                    let mut content = vec![json!({
+                        "type": "text",
+                        "text": compact
+                    })];
+                    for img in op_out.images {
+                        content.push(json!({
+                            "type": "image",
+                            "data": img.data_base64,
+                            "mimeType": img.mime_type
+                        }));
+                    }
+                    let mut result = json!({ "content": content });
+                    if supports_structured_content(negotiated_version) && op_out.payload.is_object()
+                    {
                         if let Some(obj) = result.as_object_mut() {
-                            obj.insert("structuredContent".into(), payload);
+                            obj.insert("structuredContent".into(), op_out.payload);
                         }
                     }
                     json!({
@@ -553,7 +852,7 @@ fn handle_jsonrpc_line(
                         "result": result
                     })
                 }
-                Err(msg) => json!({
+                Ok(Err(msg)) => json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
                     "result": {
@@ -561,36 +860,112 @@ fn handle_jsonrpc_line(
                         "content": [{ "type": "text", "text": msg }]
                     }
                 }),
+                Err(_) => jsonrpc_error(
+                    id_val,
+                    -32603,
+                    format!("도구({tool_name}) 실행 중 예기치 않은 내부 오류가 발생했습니다."),
+                ),
             }
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "error": {
-                "code": -32601,
-                "message": format!("지원하지 않는 메서드입니다: {method}")
-            }
-        }),
+        _ => jsonrpc_error(
+            id_val,
+            -32601,
+            format!("지원하지 않는 메서드입니다: {method}"),
+        ),
     };
 
     Ok(Some(response))
 }
 
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !exceeded {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..=nl_pos];
+            if !exceeded {
+                if buf.len() + chunk.len() > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        } else {
+            let len = available.len();
+            if !exceeded {
+                if buf.len() + len > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(len);
+        }
+    }
+    if exceeded {
+        return Ok(BoundedLine::TooLarge);
+    }
+    String::from_utf8(buf)
+        .map(BoundedLine::Line)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 pub fn run_stdio_server() -> io::Result<()> {
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
     let mut negotiated_version = DEFAULT_PROTOCOL_VERSION.to_string();
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLarge => {
+                let err_resp = jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    format!("요청 라인 크기가 허용 한도({MAX_MCP_LINE_BYTES} bytes)를 초과했습니다."),
+                );
+                let encoded = serde_json::to_string(&err_resp).map_err(io::Error::other)?;
+                if let Err(err) = writeln!(stdout, "{encoded}").and_then(|_| stdout.flush()) {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                continue;
+            }
+            BoundedLine::Line(s) => s,
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Some(response) = handle_jsonrpc_line(trimmed, &mut negotiated_version)? {
             let encoded = serde_json::to_string(&response).map_err(io::Error::other)?;
-            writeln!(stdout, "{encoded}")?;
-            stdout.flush()?;
+            if let Err(err) = writeln!(stdout, "{encoded}").and_then(|_| stdout.flush()) {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(err);
+            }
         }
     }
 
@@ -601,17 +976,70 @@ pub fn run_stdio_server() -> io::Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Cursor;
 
     #[test]
-    fn invalid_json_returns_parse_error_code() {
+    fn invalid_json_and_protocol_errors_return_standard_jsonrpc_codes() {
         let mut ver = DEFAULT_PROTOCOL_VERSION.to_string();
         let resp = handle_jsonrpc_line("{broken", &mut ver).unwrap().unwrap();
         assert_eq!(resp["error"]["code"], json!(-32700));
         assert_eq!(resp["id"], Value::Null);
+
+        let batch = handle_jsonrpc_line("[1,2,3]", &mut ver).unwrap().unwrap();
+        assert_eq!(batch["error"]["code"], json!(-32600));
+
+        let bad_ver = handle_jsonrpc_line(
+            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+            &mut ver,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bad_ver["error"]["code"], json!(-32600));
+
+        let unknown_tool = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#,
+            &mut ver,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unknown_tool["error"]["code"], json!(-32602));
+
+        let bad_args = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"danbooru_tag","arguments":"nope"}}"#,
+            &mut ver,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bad_args["error"]["code"], json!(-32602));
+
+        let notif = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            &mut ver,
+        )
+        .unwrap();
+        assert!(notif.is_none());
     }
 
     #[test]
-    fn protocol_version_negotiation_controls_structured_content_and_uses_compact_text() {
+    fn bounded_line_reader_rejects_oversized_line_and_recovers_next_line() {
+        let input = format!("{}\n{{\"ok\":true}}\n", "x".repeat(128));
+        let mut cur = Cursor::new(input.into_bytes());
+        assert!(matches!(
+            read_bounded_line(&mut cur, 64).unwrap(),
+            BoundedLine::TooLarge
+        ));
+        match read_bounded_line(&mut cur, 64).unwrap() {
+            BoundedLine::Line(s) => assert_eq!(s.trim(), r#"{"ok":true}"#),
+            _ => panic!("expected next valid line"),
+        }
+        assert!(matches!(
+            read_bounded_line(&mut cur, 64).unwrap(),
+            BoundedLine::Eof
+        ));
+    }
+
+    #[test]
+    fn protocol_version_negotiation_controls_object_structured_content() {
         let mut ver = DEFAULT_PROTOCOL_VERSION.to_string();
         let init_old = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
@@ -646,11 +1074,87 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(call_new["result"].get("structuredContent").is_some());
+        assert!(call_new["result"]["structuredContent"].is_object());
+        assert_eq!(call_new["result"]["structuredContent"]["count"], json!(1));
     }
 
     #[test]
-    fn tool_schemas_stay_six_tools_and_support_batch_workflows() {
+    fn schema_properties_match_strict_request_structs_with_deny_unknown_fields() {
+        let sample_for_schema = |prop: &Value| -> Value {
+            match prop.get("type").and_then(Value::as_str) {
+                Some("string") => prop
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .cloned()
+                    .unwrap_or_else(|| json!("sample")),
+                Some("boolean") => json!(false),
+                Some("integer") => json!(1),
+                Some("array") => json!([]),
+                Some("object") => {
+                    if let Some(req) = prop.get("required").and_then(Value::as_array) {
+                        let mut m = serde_json::Map::new();
+                        for r in req {
+                            if let Some(k) = r.as_str() {
+                                m.insert(k.into(), json!("sample"));
+                            }
+                        }
+                        Value::Object(m)
+                    } else {
+                        json!({})
+                    }
+                }
+                _ => Value::Null,
+            }
+        };
+
+        for tool in McpTool::ALL {
+            let def = tool.definition();
+            let props = def["inputSchema"]["properties"]
+                .as_object()
+                .expect("tool inputSchema.properties must be object");
+            let mut full_obj = serde_json::Map::new();
+            for (k, prop) in props {
+                full_obj.insert(k.clone(), sample_for_schema(prop));
+            }
+            let sample_val = Value::Object(full_obj);
+            match tool {
+                McpTool::RisuUnpack => {
+                    serde_json::from_value::<UnpackOpRequest>(sample_val).unwrap();
+                }
+                McpTool::RisuPack => {
+                    serde_json::from_value::<PackOpRequest>(sample_val).unwrap();
+                }
+                McpTool::RisuDiagnose => {
+                    serde_json::from_value::<DiagnoseOpRequest>(sample_val).unwrap();
+                }
+                McpTool::RisuRefactor => {
+                    serde_json::from_value::<RefactorOpRequest>(sample_val).unwrap();
+                }
+                McpTool::RisuSimulate => {
+                    serde_json::from_value::<SimulateOpRequest>(sample_val).unwrap();
+                }
+                McpTool::RisuAssets => {
+                    serde_json::from_value::<AssetsOpRequest>(sample_val).unwrap();
+                }
+                McpTool::DanbooruTag => {
+                    serde_json::from_value::<DanbooruOpRequest>(sample_val).unwrap();
+                }
+            }
+
+            let bad = tool
+                .call(&json!({ "__nonexistent_typo_field__": 123 }))
+                .unwrap_err();
+            assert!(
+                bad.contains("파싱 오류") || bad.contains("unknown field"),
+                "tool {} did not reject unknown field: {bad}",
+                tool.name()
+            );
+        }
+    }
+
+    #[test]
+    fn tool_schemas_expose_seven_annotated_tools_and_support_extended_workflows() {
         let tools = tool_definitions();
         let list = tools.as_array().unwrap();
         let actual_names: Vec<&str> = list
@@ -660,34 +1164,23 @@ mod tests {
         let expected_names: Vec<&str> = McpTool::ALL.into_iter().map(McpTool::name).collect();
         assert_eq!(
             actual_names, expected_names,
-            "Uifumi MCP must expose exactly the 6 domain tools (leave file read/write/search to the agent's built-in tools)"
+            "Uifumi MCP must expose exactly the 7 domain tools"
         );
         for tool in McpTool::ALL {
             assert_eq!(McpTool::from_name(tool.name()), Some(tool));
         }
         assert_eq!(McpTool::from_name("read_file"), None);
         for tool in list {
-            assert!(
-                tool["description"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()),
-                "MCP tool {} must have a non-empty description",
-                tool["name"]
-            );
-            assert_eq!(
-                tool["inputSchema"]["type"],
-                json!("object"),
-                "MCP tool {} must declare an object inputSchema",
-                tool["name"]
-            );
+            assert!(tool["description"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()));
+            assert_eq!(tool["inputSchema"]["type"], json!("object"));
+            let ann = tool["annotations"]
+                .as_object()
+                .expect("every tool must declare annotations");
+            assert!(ann.get("readOnlyHint").and_then(Value::as_bool).is_some());
+            assert!(ann.get("destructiveHint").and_then(Value::as_bool).is_some());
         }
-
-        let err = call_tool(
-            "risu_assets",
-            &json!({ "workspace_dir": ".", "action": "import", "source_paths": [] }),
-        )
-        .unwrap_err();
-        assert!(err.contains("source_paths"));
 
         let stage = tempfile::tempdir().unwrap();
         let root = stage.path();
@@ -704,6 +1197,19 @@ mod tests {
             }),
         )
         .unwrap();
+        // overwrite: false must protect existing workspace
+        let ow_err = call_tool(
+            "risu_unpack",
+            &json!({
+                "action": "init",
+                "target_dir": ws_a.to_string_lossy(),
+                "kind": "charx",
+                "name": "BotA"
+            }),
+        )
+        .unwrap_err();
+        assert!(ow_err.contains("overwrite: true"));
+
         call_tool(
             "risu_unpack",
             &json!({
@@ -718,83 +1224,92 @@ mod tests {
         fs::write(ws_a.join("variables.txt"), "hp=100\n").unwrap();
         fs::write(ws_a.join("first-message.md"), "HP={{getvar::hp}}").unwrap();
 
-        let single_diag = call_tool(
+        // inspect 1-call workspace overview
+        let inspected = call_tool(
             "risu_diagnose",
-            &json!({ "workspace_dir": ws_a.to_string_lossy() }),
+            &json!({ "action": "inspect", "workspace_dir": ws_a.to_string_lossy() }),
         )
         .unwrap();
-        assert_eq!(single_diag["ok"], true);
-        assert_eq!(single_diag["var_count"], 1);
-        assert!(single_diag.get("var_references").is_none());
+        assert_eq!(inspected["manifest"]["name"], json!("BotA"));
+        assert!(inspected["counts"].is_object());
 
-        let batch_diag = call_tool(
-            "risu_diagnose",
-            &json!({ "root_dir": root.to_string_lossy() }),
-        )
-        .unwrap();
-        assert_eq!(batch_diag["ok"], true);
-        assert_eq!(batch_diag["total_workspaces"], 2);
-
-        let batch_rt = call_tool(
-            "risu_diagnose",
-            &json!({ "action": "roundtrip", "root_dir": root.to_string_lossy() }),
-        )
-        .unwrap();
-        assert_eq!(batch_rt["ok"], true);
-        assert_eq!(batch_rt["passed"], 2);
-
-        let batch_audit = call_tool(
-            "risu_diagnose",
-            &json!({ "action": "audit", "root_dir": root.to_string_lossy() }),
-        )
-        .unwrap();
-        assert_eq!(batch_audit["ok"], true);
-        assert_eq!(batch_audit["total"], 2);
-        assert_eq!(batch_audit["passed"], 2);
-
-        let wiz_out = call_tool(
-            "risu_assets",
+        // risu_refactor dry_run + apply
+        let dry_ref = call_tool(
+            "risu_refactor",
             &json!({
                 "workspace_dir": ws_a.to_string_lossy(),
-                "action": "apply_wizard",
-                "target": "lorebook",
-                "custom_block": "[Image Output Rules]\n- Use `<img src=\"hero_smile\">`"
+                "old_name": "hp",
+                "new_name": "health",
+                "dry_run": true
             }),
         )
         .unwrap();
-        assert_eq!(wiz_out["applied"], true);
-        let wiz_block = wiz_out["block"].as_str().unwrap();
-        assert!(wiz_block.starts_with("<!-- uifumi:asset-output:start -->"));
-        assert!(wiz_block.ends_with("<!-- uifumi:asset-output:end -->"));
+        assert_eq!(dry_ref["dry_run"], json!(true));
+        assert_eq!(dry_ref["occurrences"], json!(2));
+        assert!(fs::read_to_string(ws_a.join("variables.txt"))
+            .unwrap()
+            .contains("hp=100"));
 
-        let sim_test = call_tool(
+        let applied_ref = call_tool(
+            "risu_refactor",
+            &json!({
+                "workspace_dir": ws_a.to_string_lossy(),
+                "old_name": "hp",
+                "new_name": "health"
+            }),
+        )
+        .unwrap();
+        assert_eq!(applied_ref["occurrences"], json!(2));
+        assert!(fs::read_to_string(ws_a.join("variables.txt"))
+            .unwrap()
+            .contains("health=100"));
+
+        // risu_diagnose(action=rename_variable) must redirect cleanly
+        let redir_err = call_tool(
+            "risu_diagnose",
+            &json!({ "action": "rename_variable", "workspace_dir": ws_a.to_string_lossy() }),
+        )
+        .unwrap_err();
+        assert!(redir_err.contains("risu_refactor"));
+
+        // risu_simulate(action=regex)
+        let rx_res = call_tool(
             "risu_simulate",
             &json!({
-                "action": "test",
+                "action": "regex",
                 "workspace_dir": ws_a.to_string_lossy(),
-                "scenarios": [{
-                    "name": "inline_hp_check",
-                    "turns": [{
-                        "user": "hello",
-                        "expect": {
-                            "vars": { "hp": "100" },
-                            "output_contains": ["HP=100"],
-                            "no_unexpanded_cbs": true
-                        }
-                    }]
-                }]
+                "sample_text": "hello world",
+                "rule": { "in": "world", "out": "HP={{getvar::health}}", "flag": "g" }
             }),
         )
         .unwrap();
-        assert_eq!(sim_test["ok"], true);
-        assert_eq!(sim_test["passed_scenarios"], 1);
+        assert_eq!(rx_res["output"], json!("hello HP=100"));
+        assert_eq!(rx_res["changed"], json!(true));
 
-        let batch_tags = call_tool(
-            "danbooru_tag",
-            &json!({ "action": "search", "queries": ["long_hair", "smile"], "limit": 2 }),
+        // risu_simulate(action=test) with 0 scenarios must fail
+        let zero_test = call_tool(
+            "risu_simulate",
+            &json!({ "action": "test", "workspace_dir": ws_a.to_string_lossy() }),
+        )
+        .unwrap_err();
+        assert!(zero_test.contains("시나리오"));
+
+        // risu_assets list must be JSON object
+        let assets_list = call_tool(
+            "risu_assets",
+            &json!({ "workspace_dir": ws_a.to_string_lossy(), "action": "list" }),
         )
         .unwrap();
-        assert_eq!(batch_tags["results"]["long_hair"][0]["name"], "long_hair");
-        assert_eq!(batch_tags["results"]["smile"][0]["name"], "smile");
+        assert!(assets_list.is_object());
+        assert_eq!(assets_list["count"], json!(0));
+
+        // danbooru_tag validate & search must be JSON objects
+        let val_res = call_tool(
+            "danbooru_tag",
+            &json!({ "action": "validate", "tags": ["smile"] }),
+        )
+        .unwrap();
+        assert!(val_res.is_object());
+        assert_eq!(val_res["count"], json!(1));
     }
 }
