@@ -14,7 +14,13 @@ pub(super) fn extract_origin(base_url: &str) -> Result<String> {
         )));
     };
     let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() || (scheme != "http" && scheme != "https") {
+    if host.is_empty()
+        || (scheme != "http" && scheme != "https")
+        || host.contains('@')
+        || host.contains('?')
+        || host.contains('#')
+        || host.bytes().any(|b| b <= 0x20)
+    {
         return Err(UifumiError::Format(format!(
             "유효한 http/https Uimori URL이 아닙니다: {base_url}"
         )));
@@ -66,6 +72,7 @@ impl UimoriClient {
         let config = Agent::config_builder()
             .tls_config(tls_config)
             .http_status_as_error(false)
+            .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(120)))
             .build();

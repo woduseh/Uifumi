@@ -10,6 +10,7 @@ use std::{
 // RisuAI .risum binary framing:
 // [0x6F, 0x00] + u32_le(len) + rpack(json) + repeat([0x01] + u32_le(len) + rpack(asset)) + [0x00]
 const RISUM_MAGIC: u8 = 0x6F;
+const MAX_RISUM_JSON_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RisumArchive {
@@ -46,6 +47,11 @@ pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
             .try_into()
             .map_err(|_| UifumiError::Format("RISUM 본문 길이를 읽을 수 없습니다.".into()))?,
     ) as usize;
+    if (main_len as u64) > MAX_RISUM_JSON_BYTES {
+        return Err(UifumiError::Format(
+            "RISUM 본문 크기가 허용 한도(128 MiB)를 초과합니다.".into(),
+        ));
+    }
     offset += 4;
 
     let main_end = offset
@@ -149,6 +155,11 @@ pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
     }
 
     let main_len = u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as u64;
+    if main_len > MAX_RISUM_JSON_BYTES {
+        return Err(UifumiError::Format(
+            "RISUM 본문 크기가 허용 한도(128 MiB)를 초과합니다.".into(),
+        ));
+    }
     let main_end = 6u64
         .checked_add(main_len)
         .filter(|&end| end <= file_len)
@@ -228,33 +239,17 @@ pub fn extract_risum_asset_streaming(
 
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-
-    if dst_path.exists() {
-        let parent = dst_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let tmp = tempfile::Builder::new()
-            .prefix(".uifumi-")
-            .suffix(".tmp")
-            .tempfile_in(parent)?;
-        {
-            let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file());
-            loop {
-                let n = limited.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                rpack::decode_in_place(&mut buf[..n]);
-                hasher.update(&buf[..n]);
-                writer.write_all(&buf[..n])?;
-            }
-            writer.flush()?;
-        }
-        tmp.persist(dst_path).map_err(|e| e.error)?;
-    } else {
-        let file = File::create(dst_path)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let parent = dst_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = tempfile::Builder::new()
+        .prefix(".uifumi-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    let mut total_read: u64 = 0;
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file());
         loop {
             let n = limited.read(&mut buf)?;
             if n == 0 {
@@ -263,9 +258,16 @@ pub fn extract_risum_asset_streaming(
             rpack::decode_in_place(&mut buf[..n]);
             hasher.update(&buf[..n]);
             writer.write_all(&buf[..n])?;
+            total_read += n as u64;
         }
         writer.flush()?;
     }
+    if total_read != len as u64 {
+        return Err(UifumiError::Format(format!(
+            "RISUM 에셋 데이터가 예상 길이({len} B)보다 짧습니다({total_read} B)."
+        )));
+    }
+    tmp.persist(dst_path).map_err(|e| e.error)?;
 
     Ok(format!("{:x}", hasher.finalize()))
 }
@@ -287,14 +289,14 @@ pub fn build_risum_streaming_to_writer<W: Write>(
     let mut written = 6u64 + json_bytes.len() as u64;
 
     for path in asset_paths {
-        let meta = fs::metadata(path)?;
-        let asset_len = u32::try_from(meta.len())
+        let mut file = File::open(path)?;
+        let expected_len = file.metadata()?.len();
+        let asset_len = u32::try_from(expected_len)
             .map_err(|_| UifumiError::Format("RISUM 에셋 크기가 4GB 제한을 초과합니다.".into()))?;
         out.write_all(&[0x01])?;
         out.write_all(&asset_len.to_le_bytes())?;
-        let mut file = File::open(path)?;
         let copied = rpack::copy_encoded(&mut file, &mut out)?;
-        if copied != meta.len() {
+        if copied != expected_len {
             return Err(UifumiError::Format(format!(
                 "RISUM 에셋 스트리밍 중 파일 크기가 변경되었습니다: {}",
                 path.display()

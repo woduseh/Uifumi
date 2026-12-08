@@ -3,6 +3,7 @@ import {
   ROOT_FIELD_KEYS,
   type RootTextFieldKey,
   applyResolvedPaths,
+  computeDirtyPaths,
   computeWorkspacePatches,
 } from '../doc-diff';
 import type { LorebookItem, RootTextField, WorkspaceDocument } from '../types';
@@ -128,5 +129,33 @@ describe('doc-diff', () => {
       const next: WorkspaceDocument = { ...prev, [key]: value };
       expect(computeWorkspacePatches(prev, next)).toEqual([{ op: 'set_root_field', field, value }]);
     }
+  });
+
+  it('computes exact dirty workspace paths for root fields, risup files, and keyed arrays', () => {
+    const base = makeDoc();
+    expect(computeDirtyPaths(base, base)).toEqual([]);
+
+    const editedBody: WorkspaceDocument = {
+      ...base,
+      first_message: 'edited hello',
+      lorebook: base.lorebook.map((item, idx) =>
+        idx === 0 ? { ...item, content: 'edited A' } : item,
+      ),
+    };
+    expect(computeDirtyPaths(base, editedBody)).toEqual(['first-message.md', 'lorebook/A.md']);
+
+    const reordered: WorkspaceDocument = {
+      ...base,
+      lorebook: [base.lorebook[1], base.lorebook[0]],
+    };
+    expect(computeDirtyPaths(base, reordered)).toEqual(['lorebook/_order.yaml']);
+
+    const risupBase: WorkspaceDocument = { ...base, kind: 'risup' };
+    const risupEdited: WorkspaceDocument = {
+      ...risupBase,
+      description: 'new main prompt',
+      first_message: 'new jailbreak',
+    };
+    expect(computeDirtyPaths(risupBase, risupEdited)).toEqual(['jailbreak.md', 'main-prompt.md']);
   });
 });

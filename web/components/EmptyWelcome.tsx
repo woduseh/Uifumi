@@ -29,6 +29,25 @@ interface EmptyWelcomeProps {
   onDismissFirstRun: () => void;
 }
 
+function getUrlOrigin(raw: string): string {
+  try {
+    return new URL(raw.trim()).origin.toLowerCase();
+  } catch {
+    return raw.trim().replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function sanitizeWorkspaceFolderSegment(raw: string, fallback: string): string {
+  const noCtrl = Array.from(raw, (ch) => (ch.charCodeAt(0) < 0x20 ? '_' : ch)).join('');
+  const cleaned = noCtrl
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (cleaned) return cleaned;
+  const safeFallback = fallback.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '');
+  return safeFallback || 'workspace';
+}
+
 type WelcomeMode = 'unpack' | 'open' | 'create' | 'uimori';
 
 export function EmptyWelcome({
@@ -73,6 +92,11 @@ export function EmptyWelcome({
     if (!prefillPull) return;
     setMode('uimori');
     setUimoriUrl(prefillPull.base_url);
+    if (getUrlOrigin(prefillPull.base_url) !== getUrlOrigin(uimoriConfig.url)) {
+      setUimoriToken('');
+    } else {
+      setUimoriToken(uimoriConfig.accessToken);
+    }
     const title = prefillPull.title?.trim() || prefillPull.target_id;
     const item: UimoriLibraryItem = {
       resource_kind: prefillPull.resource_kind,
@@ -84,12 +108,12 @@ export function EmptyWelcome({
     };
     setSelectedItem(item);
     if (homeDir) {
-      const safe = title.replace(/[\\/:*?"<>|]/g, '_').trim() || item.id;
+      const safe = sanitizeWorkspaceFolderSegment(title, item.id);
       const sep = homeDir.includes('/') && !homeDir.includes('\\') ? '/' : '\\';
       const base = homeDir.replace(/[\\/]+$/, '');
       setPullDir(`${base}${sep}uifumi-workspaces${sep}${safe}`);
     }
-  }, [homeDir, prefillPull]);
+  }, [homeDir, prefillPull, uimoriConfig.accessToken, uimoriConfig.url]);
 
   const handleBrowse = async (
     directory: boolean,

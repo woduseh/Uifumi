@@ -241,26 +241,38 @@ fn collect_managed_disk_files(workspace_dir: &Path) -> BTreeMap<String, Vec<u8>>
     for rel_dir in managed_dirs {
         let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
         if dir.is_dir() {
-            collect_managed_recursive(workspace_dir, rel_dir, &dir, &mut out);
+            collect_managed_recursive(workspace_dir, rel_dir, &dir, 0, &mut out);
         }
     }
     out
 }
 
+const MAX_MANAGED_WALK_DEPTH: usize = 32;
+
 fn collect_managed_recursive(
     root: &Path,
     rel_dir: &str,
     dir: &Path,
+    depth: usize,
     out: &mut BTreeMap<String, Vec<u8>>,
 ) {
+    if depth > MAX_MANAGED_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            collect_managed_recursive(root, rel_dir, &path, out);
-        } else if path.is_file() && is_managed_dir_file(rel_dir, &path) {
+        if ft.is_dir() {
+            collect_managed_recursive(root, rel_dir, &path, depth + 1, out);
+        } else if ft.is_file() && is_managed_dir_file(rel_dir, &path) {
             if let Ok(rel) = path.strip_prefix(root) {
                 let norm = normalize_zip_path(&rel.to_string_lossy());
                 if !norm.ends_with(".tmp") {
@@ -273,16 +285,19 @@ fn collect_managed_recursive(
     }
 }
 
-fn prune_empty_dirs_under(dir: &Path, keep_dirs: &HashSet<PathBuf>) {
-    if !dir.is_dir() {
+fn prune_empty_dirs_under(dir: &Path, keep_dirs: &HashSet<PathBuf>, depth: usize) {
+    if depth > MAX_MANAGED_WALK_DEPTH || !dir.is_dir() {
         return;
     }
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.filter_map(|e| e.ok()) {
-            let p = entry.path();
-            if p.is_dir() {
-                prune_empty_dirs_under(&p, keep_dirs);
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
             }
+            prune_empty_dirs_under(&entry.path(), keep_dirs, depth + 1);
         }
     }
     if !keep_dirs.contains(dir) {
@@ -325,7 +340,7 @@ pub(crate) fn collect_normalized_managed_disk_files_under(
     let mut raw = BTreeMap::new();
     let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
     if dir.is_dir() {
-        collect_managed_recursive(workspace_dir, rel_dir, &dir, &mut raw);
+        collect_managed_recursive(workspace_dir, rel_dir, &dir, 0, &mut raw);
     }
     raw.into_iter()
         .map(|(k, v)| (k, normalize_disk_bytes_for_cas(&v)))
@@ -547,13 +562,13 @@ pub(crate) fn save_delta_files_with_cas(
     force_paths: &HashSet<String>,
 ) -> Result<(Vec<String>, Vec<String>, Vec<SaveConflict>)> {
     fs::create_dir_all(workspace_dir)?;
-    let mut written = Vec::new();
-    let mut deleted = Vec::new();
     let mut conflicts = Vec::new();
+    let mut pending_writes: Vec<(&String, &Vec<u8>)> = Vec::new();
+    let mut pending_deletes: Vec<(&String, bool)> = Vec::new();
+    let mut synced_writes: Vec<(&String, &Vec<u8>)> = Vec::new();
 
     for (rel, next_opt) in delta {
         let base_opt = baseline.get(rel);
-        let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let forced = force_paths.contains(rel);
 
         match next_opt {
@@ -564,7 +579,7 @@ pub(crate) fn save_delta_files_with_cas(
                 if !forced {
                     let disk_norm = read_normalized_disk_file(workspace_dir, rel);
                     if disk_norm.as_ref() == Some(bytes) {
-                        baseline.insert(rel.clone(), bytes.clone());
+                        synced_writes.push((rel, bytes));
                         continue;
                     }
                     let disk_matches_base = match (&disk_norm, base_opt) {
@@ -584,23 +599,20 @@ pub(crate) fn save_delta_files_with_cas(
                         continue;
                     }
                 }
-                write_atomic(&target, bytes)?;
-                baseline.insert(rel.clone(), bytes.clone());
-                written.push(rel.clone());
+                pending_writes.push((rel, bytes));
             }
             None => {
-                let Some(base_bytes) = base_opt.cloned() else {
+                let Some(base_bytes) = base_opt else {
                     continue;
                 };
                 if !forced {
                     let disk_norm = read_normalized_disk_file(workspace_dir, rel);
                     match disk_norm {
                         None => {
-                            baseline.remove(rel);
-                            deleted.push(rel.clone());
+                            pending_deletes.push((rel, false));
                             continue;
                         }
-                        Some(ref d) if d != &base_bytes => {
+                        Some(ref d) if d != base_bytes => {
                             conflicts.push(SaveConflict {
                                 path: rel.clone(),
                                 baseline: bytes_to_lossy_text(Some(base_bytes.as_slice())),
@@ -614,13 +626,45 @@ pub(crate) fn save_delta_files_with_cas(
                         Some(_) => {}
                     }
                 }
-                if target.exists() {
-                    let _ = fs::remove_file(&target);
-                }
-                baseline.remove(rel);
-                deleted.push(rel.clone());
+                pending_deletes.push((rel, true));
             }
         }
+    }
+
+    let only_forced = !conflicts.is_empty();
+    let mut written = Vec::new();
+    let mut deleted = Vec::new();
+
+    if !only_forced {
+        for (rel, bytes) in synced_writes {
+            baseline.insert(rel.clone(), bytes.clone());
+        }
+    }
+
+    for (rel, bytes) in pending_writes {
+        if only_forced && !force_paths.contains(rel) {
+            continue;
+        }
+        let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        write_atomic(&target, bytes)?;
+        baseline.insert(rel.clone(), bytes.clone());
+        written.push(rel.clone());
+    }
+
+    for (rel, remove_from_disk) in pending_deletes {
+        if only_forced && !force_paths.contains(rel) {
+            continue;
+        }
+        if remove_from_disk {
+            let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Err(err) = fs::remove_file(&target) {
+                if err.kind() != ErrorKind::NotFound {
+                    return Err(err.into());
+                }
+            }
+        }
+        baseline.remove(rel);
+        deleted.push(rel.clone());
     }
 
     Ok((written, deleted, conflicts))
@@ -649,34 +693,26 @@ pub fn save_workspace_incremental_with_options(
     fs::create_dir_all(workspace_dir)?;
     let (next_map, normalized_doc) = materialize_workspace_with_doc(doc)?;
 
-    let mut active_lore_dirs: HashSet<PathBuf> = HashSet::new();
-    for item in &normalized_doc.lorebook {
-        if item.mode == "folder" && !item.file_path.is_empty() {
-            let dir_path =
-                workspace_dir.join(item.file_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-            fs::create_dir_all(&dir_path)?;
-            active_lore_dirs.insert(dir_path);
-        }
-    }
-
     let mut written = Vec::new();
     let mut deleted = Vec::new();
     let mut conflicts = Vec::new();
-    let mut result_snapshot = next_map.clone();
+    let mut result_snapshot = baseline.cloned().unwrap_or_else(|| next_map.clone());
 
     if let Some(prev_map) = baseline {
+        let mut pending_writes: Vec<(&String, &Vec<u8>)> = Vec::new();
+        let mut pending_deletes: Vec<(&String, bool)> = Vec::new();
+        let mut synced_writes: Vec<(&String, &Vec<u8>)> = Vec::new();
+
         for (rel, bytes) in &next_map {
             let base_opt = prev_map.get(rel);
             if base_opt == Some(bytes) {
                 continue;
             }
-            let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             let forced = force_paths.contains(rel);
             if !forced {
-                let disk_norm = fs::read(&target)
-                    .ok()
-                    .map(|b| normalize_disk_bytes_for_cas(&b));
+                let disk_norm = read_normalized_disk_file(workspace_dir, rel);
                 if disk_norm.as_ref() == Some(bytes) {
+                    synced_writes.push((rel, bytes));
                     continue;
                 }
                 let disk_matches_base = match (&disk_norm, base_opt) {
@@ -693,30 +729,22 @@ pub fn save_workspace_incremental_with_options(
                         disk_deleted: disk_norm.is_none(),
                         ours_deleted: false,
                     });
-                    if let Some(base_bytes) = base_opt {
-                        result_snapshot.insert(rel.clone(), base_bytes.clone());
-                    } else {
-                        result_snapshot.remove(rel);
-                    }
                     continue;
                 }
             }
-            write_atomic(&target, bytes)?;
-            written.push(rel.clone());
+            pending_writes.push((rel, bytes));
         }
+
         for (rel, base_bytes) in prev_map {
             if next_map.contains_key(rel) {
                 continue;
             }
-            let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             let forced = force_paths.contains(rel);
             if !forced {
-                let disk_norm = fs::read(&target)
-                    .ok()
-                    .map(|b| normalize_disk_bytes_for_cas(&b));
+                let disk_norm = read_normalized_disk_file(workspace_dir, rel);
                 match disk_norm {
                     None => {
-                        deleted.push(rel.clone());
+                        pending_deletes.push((rel, false));
                         continue;
                     }
                     Some(ref d) if d != base_bytes => {
@@ -728,18 +756,82 @@ pub fn save_workspace_incremental_with_options(
                             disk_deleted: false,
                             ours_deleted: true,
                         });
-                        result_snapshot.insert(rel.clone(), base_bytes.clone());
                         continue;
                     }
                     Some(_) => {}
                 }
             }
-            if target.exists() {
-                let _ = fs::remove_file(&target);
+            pending_deletes.push((rel, true));
+        }
+
+        let only_forced = !conflicts.is_empty();
+        if !only_forced {
+            for (rel, bytes) in synced_writes {
+                result_snapshot.insert(rel.clone(), bytes.clone());
             }
+        }
+
+        let mut active_lore_dirs: HashSet<PathBuf> = HashSet::new();
+        if !only_forced {
+            for item in &normalized_doc.lorebook {
+                if item.mode == "folder" && !item.file_path.is_empty() {
+                    let dir_path = workspace_dir
+                        .join(item.file_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    fs::create_dir_all(&dir_path)?;
+                    active_lore_dirs.insert(dir_path);
+                }
+            }
+        }
+
+        for (rel, bytes) in pending_writes {
+            if only_forced && !force_paths.contains(rel) {
+                continue;
+            }
+            let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            write_atomic(&target, bytes)?;
+            result_snapshot.insert(rel.clone(), bytes.clone());
+            written.push(rel.clone());
+        }
+
+        for (rel, remove_from_disk) in pending_deletes {
+            if only_forced && !force_paths.contains(rel) {
+                continue;
+            }
+            if remove_from_disk {
+                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if let Err(err) = fs::remove_file(&target) {
+                    if err.kind() != ErrorKind::NotFound {
+                        return Err(err.into());
+                    }
+                }
+            }
+            result_snapshot.remove(rel);
             deleted.push(rel.clone());
         }
+
+        if !deleted.is_empty() && !only_forced {
+            for rel_dir in [
+                "greetings",
+                "lorebook",
+                "scripts/lua",
+                "scripts/regex",
+                "prompts",
+            ] {
+                let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
+                prune_empty_dirs_under(&dir, &active_lore_dirs, 0);
+            }
+        }
     } else {
+        let mut active_lore_dirs: HashSet<PathBuf> = HashSet::new();
+        for item in &normalized_doc.lorebook {
+            if item.mode == "folder" && !item.file_path.is_empty() {
+                let dir_path =
+                    workspace_dir.join(item.file_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                fs::create_dir_all(&dir_path)?;
+                active_lore_dirs.insert(dir_path);
+            }
+        }
+
         let disk_map = collect_managed_disk_files(workspace_dir);
         for (rel, bytes) in &next_map {
             if disk_map.get(rel) != Some(bytes) {
@@ -751,24 +843,26 @@ pub fn save_workspace_incremental_with_options(
         for rel in disk_map.keys() {
             if !next_map.contains_key(rel) {
                 let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if target.exists() {
-                    let _ = fs::remove_file(&target);
+                if let Err(err) = fs::remove_file(&target) {
+                    if err.kind() != ErrorKind::NotFound {
+                        return Err(err.into());
+                    }
                 }
                 deleted.push(rel.clone());
             }
         }
-    }
 
-    if !deleted.is_empty() {
-        for rel_dir in [
-            "greetings",
-            "lorebook",
-            "scripts/lua",
-            "scripts/regex",
-            "prompts",
-        ] {
-            let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
-            prune_empty_dirs_under(&dir, &active_lore_dirs);
+        if !deleted.is_empty() {
+            for rel_dir in [
+                "greetings",
+                "lorebook",
+                "scripts/lua",
+                "scripts/regex",
+                "prompts",
+            ] {
+                let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
+                prune_empty_dirs_under(&dir, &active_lore_dirs, 0);
+            }
         }
     }
 
@@ -779,6 +873,20 @@ pub fn save_workspace_incremental_with_options(
         document: normalized_doc,
         snapshot: result_snapshot,
     })
+}
+
+pub(crate) fn check_workspace_baselines_clean(
+    workspace_dir: &Path,
+    baseline: &BTreeMap<String, Vec<u8>>,
+) -> Vec<String> {
+    let mut diverged = Vec::new();
+    for (rel, base_bytes) in baseline {
+        let disk_norm = read_normalized_disk_file(workspace_dir, rel);
+        if disk_norm.as_ref() != Some(base_bytes) {
+            diverged.push(rel.clone());
+        }
+    }
+    diverged
 }
 
 pub fn save_workspace(workspace_dir: &Path, doc: &WorkspaceDocument) -> Result<()> {

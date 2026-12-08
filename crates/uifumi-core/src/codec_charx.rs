@@ -6,12 +6,12 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Mutex,
     },
 };
@@ -20,6 +20,12 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const ZIP_LOCAL_HEADER: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+const MAX_CHARX_ENTRIES: usize = 10_000;
+const MAX_CHARX_JSON_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHARX_RISUM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CHARX_ASSET_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CHARX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_PREALLOC_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CharxAsset {
@@ -41,6 +47,46 @@ pub fn normalize_zip_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn sanitize_ext(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 16
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 pub fn sanitize_rel_path(raw: &str) -> Result<String> {
     if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
         return Err(UifumiError::Format(format!(
@@ -59,9 +105,15 @@ pub fn sanitize_rel_path(raw: &str) -> Result<String> {
                 let s = seg
                     .to_str()
                     .ok_or_else(|| UifumiError::Format(format!("유효하지 않은 경로 문자입니다: {raw}")))?;
-                if parts.is_empty() && s.contains(':') {
+                if s.contains(':')
+                    || s.bytes()
+                        .any(|b| b < 0x20 || matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+                    || s.ends_with('.')
+                    || s.ends_with(' ')
+                    || is_windows_reserved_name(s)
+                {
                     return Err(UifumiError::Format(format!(
-                        "드라이브 경로는 허용되지 않습니다: {raw}"
+                        "허용되지 않은 경로 구성 요소입니다: {raw}"
                     )));
                 }
                 parts.push(s);
@@ -79,6 +131,25 @@ pub fn sanitize_rel_path(raw: &str) -> Result<String> {
         )));
     }
     Ok(parts.join("/"))
+}
+
+fn read_entry_bounded<R: Read>(
+    reader: R,
+    max_bytes: usize,
+    size_hint: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let cap = size_hint.min(MAX_PREALLOC_BYTES).min(max_bytes as u64) as usize;
+    let mut data = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        return Err(UifumiError::Format(format!(
+            "아카이브 항목 크기가 허용 한도({} MiB)를 초과합니다: {label}",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(data)
 }
 
 pub fn is_precompressed_ext(path: &str) -> bool {
@@ -497,15 +568,35 @@ pub fn parse_charx_bytes(buf: &[u8]) -> Result<CharxArchive> {
     let mut x_meta: BTreeMap<String, Value> = BTreeMap::new();
     let mut extra_entries: Vec<CharxAsset> = Vec::new();
 
+    if zip.len() > MAX_CHARX_ENTRIES {
+        return Err(UifumiError::Format(format!(
+            ".charx 아카이브 항목 수({})가 허용 한도({MAX_CHARX_ENTRIES})를 초과합니다.",
+            zip.len()
+        )));
+    }
+
+    let mut total_bytes: u64 = 0;
     for idx in 0..zip.len() {
-        let mut entry = zip.by_index(idx)?;
+        let entry = zip.by_index(idx)?;
         if entry.is_dir() {
             continue;
         }
         let name = normalize_zip_path(entry.name());
-        let cap = (entry.size().min(256 * 1024 * 1024)) as usize;
-        let mut data = Vec::with_capacity(cap);
-        entry.read_to_end(&mut data)?;
+        let entry_limit = if name == "module.risum" {
+            MAX_CHARX_RISUM_BYTES
+        } else if name.starts_with("assets/") {
+            MAX_CHARX_ASSET_BYTES
+        } else {
+            MAX_CHARX_JSON_BYTES
+        };
+        let hint = entry.size();
+        let data = read_entry_bounded(entry, entry_limit, hint, &name)?;
+        total_bytes = total_bytes.saturating_add(data.len() as u64);
+        if total_bytes > MAX_CHARX_TOTAL_BYTES {
+            return Err(UifumiError::Format(
+                ".charx 압축 해제 총 크기가 허용 한도를 초과합니다.".into(),
+            ));
+        }
 
         if name == "card.json" {
             card = Some(serde_json::from_slice(&data)?);
@@ -527,8 +618,8 @@ pub fn parse_charx_bytes(buf: &[u8]) -> Result<CharxArchive> {
             } else {
                 extra_entries.push(CharxAsset { path: safe, data });
             }
-        } else {
-            extra_entries.push(CharxAsset { path: name, data });
+        } else if let Ok(safe) = sanitize_rel_path(&name) {
+            extra_entries.push(CharxAsset { path: safe, data });
         }
     }
 
@@ -851,45 +942,51 @@ pub struct StreamedCharxMeta {
     pub asset_hashes: BTreeMap<String, String>,
 }
 
-fn stream_reader_to_file_and_hash<R: Read>(mut reader: R, dst: &Path) -> Result<String> {
+fn stream_reader_to_file_and_hash<R: Read>(
+    mut reader: R,
+    dst: &Path,
+    max_entry_bytes: u64,
+    total_extracted: &AtomicU64,
+) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-
-    if dst.exists() {
-        let parent = dst
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let tmp = tempfile::Builder::new()
-            .prefix(".uifumi-")
-            .suffix(".tmp")
-            .tempfile_in(parent)?;
-        {
-            let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file());
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                writer.write_all(&buf[..n])?;
-            }
-            writer.flush()?;
-        }
-        tmp.persist(dst).map_err(|e| e.error)?;
-    } else {
-        let file = File::create(dst)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = tempfile::Builder::new()
+        .prefix(".uifumi-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    let mut entry_written: u64 = 0;
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file());
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
+            }
+            let chunk_len = n as u64;
+            entry_written = entry_written.saturating_add(chunk_len);
+            if entry_written > max_entry_bytes {
+                return Err(UifumiError::Format(format!(
+                    "에셋 크기가 허용 한도({} MiB)를 초과합니다: {}",
+                    max_entry_bytes / (1024 * 1024),
+                    dst.display()
+                )));
+            }
+            let prev_total = total_extracted.fetch_add(chunk_len, Ordering::Relaxed);
+            if prev_total.saturating_add(chunk_len) > MAX_CHARX_TOTAL_BYTES {
+                return Err(UifumiError::Format(
+                    ".charx 압축 해제 총 크기가 허용 한도를 초과합니다.".into(),
+                ));
             }
             hasher.update(&buf[..n]);
             writer.write_all(&buf[..n])?;
         }
         writer.flush()?;
     }
+    tmp.persist(dst).map_err(|e| e.error)?;
 
     Ok(format!("{:x}", hasher.finalize()))
 }
@@ -899,15 +996,24 @@ pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Resul
     let reader = OffsetReader::new(BufReader::new(File::open(src_path)?), zip_start)?;
     let mut zip = ZipArchive::new(reader)?;
 
+    if zip.len() > MAX_CHARX_ENTRIES {
+        return Err(UifumiError::Format(format!(
+            ".charx 아카이브 항목 수({})가 허용 한도({MAX_CHARX_ENTRIES})를 초과합니다.",
+            zip.len()
+        )));
+    }
+
     let mut card: Option<Value> = None;
     let mut module_json: Option<Value> = None;
     let mut risum_assets: Vec<Vec<u8>> = Vec::new();
     let mut x_meta: BTreeMap<String, Value> = BTreeMap::new();
     let mut extra_entries: Vec<CharxAsset> = Vec::new();
     let mut asset_jobs: Vec<(usize, String)> = Vec::new();
+    let mut seen_asset_slot: HashMap<String, usize> = HashMap::new();
+    let total_extracted = AtomicU64::new(0);
 
     for idx in 0..zip.len() {
-        let mut entry = zip.by_index(idx)?;
+        let entry = zip.by_index(idx)?;
         if entry.is_dir() {
             continue;
         }
@@ -919,13 +1025,29 @@ pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Resul
                     "허용되지 않은 에셋 경로입니다: {safe}"
                 )));
             }
-            asset_jobs.push((idx, safe));
+            let dedup_key = safe.to_ascii_lowercase();
+            if let Some(&slot) = seen_asset_slot.get(&dedup_key) {
+                asset_jobs[slot] = (idx, safe);
+            } else {
+                seen_asset_slot.insert(dedup_key, asset_jobs.len());
+                asset_jobs.push((idx, safe));
+            }
             continue;
         }
 
-        let cap = (entry.size().min(256 * 1024 * 1024)) as usize;
-        let mut data = Vec::with_capacity(cap);
-        entry.read_to_end(&mut data)?;
+        let entry_limit = if name == "module.risum" {
+            MAX_CHARX_RISUM_BYTES
+        } else {
+            MAX_CHARX_JSON_BYTES
+        };
+        let hint = entry.size();
+        let data = read_entry_bounded(entry, entry_limit, hint, &name)?;
+        let prev_total = total_extracted.fetch_add(data.len() as u64, Ordering::Relaxed);
+        if prev_total.saturating_add(data.len() as u64) > MAX_CHARX_TOTAL_BYTES {
+            return Err(UifumiError::Format(
+                ".charx 압축 해제 총 크기가 허용 한도를 초과합니다.".into(),
+            ));
+        }
 
         if name == "card.json" {
             card = Some(serde_json::from_slice(&data)?);
@@ -944,8 +1066,8 @@ pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Resul
             } else {
                 extra_entries.push(CharxAsset { path: safe, data });
             }
-        } else {
-            extra_entries.push(CharxAsset { path: name, data });
+        } else if let Ok(safe) = sanitize_rel_path(&name) {
+            extra_entries.push(CharxAsset { path: safe, data });
         }
     }
 
@@ -969,7 +1091,12 @@ pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Resul
         for (idx, rel) in asset_jobs {
             let entry = zip.by_index(idx)?;
             let dst = target_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let hash = stream_reader_to_file_and_hash(entry, &dst)?;
+            let hash = stream_reader_to_file_and_hash(
+                entry,
+                &dst,
+                MAX_CHARX_ASSET_BYTES as u64,
+                &total_extracted,
+            )?;
             asset_hashes.insert(rel, hash);
         }
     } else {
@@ -982,6 +1109,7 @@ pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Resul
         let next_idx = AtomicUsize::new(0);
         let results: Mutex<Vec<Result<(String, String)>>> =
             Mutex::new(Vec::with_capacity(asset_jobs.len()));
+        let total_ref = &total_extracted;
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -1010,7 +1138,14 @@ pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Resul
                         let res = local_zip
                             .by_index(zip_idx)
                             .map_err(UifumiError::from)
-                            .and_then(|entry| stream_reader_to_file_and_hash(entry, &dst))
+                            .and_then(|entry| {
+                                stream_reader_to_file_and_hash(
+                                    entry,
+                                    &dst,
+                                    MAX_CHARX_ASSET_BYTES as u64,
+                                    total_ref,
+                                )
+                            })
                             .map(|hash| (rel.clone(), hash));
                         local_out.push(res);
                     }

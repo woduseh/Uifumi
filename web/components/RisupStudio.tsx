@@ -41,6 +41,7 @@ interface RisupStudioProps {
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
   onJumpFile: (file: string, line?: number) => void;
+  onNotifyUndo?: (text: string, onUndo: () => void) => void;
 }
 
 export function RisupStudio({
@@ -51,6 +52,7 @@ export function RisupStudio({
   onChange,
   varReferences,
   onJumpFile,
+  onNotifyUndo,
 }: RisupStudioProps) {
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -105,6 +107,17 @@ export function RisupStudio({
   const updateToggleItems = (next: ToggleItem[]) => {
     onChange((p) => ({ ...p, toggles: serializeToggleLines(next) }));
   };
+
+  const active = doc.prompts[selectedIdx] ?? null;
+  const activePromptFile = active ? active.file_path || `prompts/${active.id}` : '';
+  const activePromptDiags = useMemo(
+    () => filterFindingsForFile(findings, activePromptFile),
+    [findings, activePromptFile],
+  );
+  const activePromptFocusLine =
+    focusRequest && activePromptFile && focusRequest.file === activePromptFile && focusRequest.line
+      ? { line: focusRequest.line, nonce: focusRequest.nonce }
+      : null;
 
   if (mode === 'toggles') {
     const togglesDiags = filterFindingsForFile(findings, 'toggles.txt');
@@ -310,17 +323,6 @@ export function RisupStudio({
     );
   }
 
-  const active = doc.prompts[selectedIdx] ?? null;
-  const activePromptFile = active ? active.file_path || `prompts/${active.id}` : '';
-  const activePromptDiags = useMemo(
-    () => filterFindingsForFile(findings, activePromptFile),
-    [findings, activePromptFile],
-  );
-  const activePromptFocusLine =
-    focusRequest && activePromptFile && focusRequest.file === activePromptFile && focusRequest.line
-      ? { line: focusRequest.line, nonce: focusRequest.nonce }
-      : null;
-
   const updateActive = (patch: Partial<PromptBlockItem>) => {
     onChange((prev) => ({
       ...prev,
@@ -372,6 +374,8 @@ export function RisupStudio({
   };
 
   const removePrompt = (idx: number) => {
+    const removed = doc.prompts[idx];
+    if (!removed) return;
     const nextLen = doc.prompts.length - 1;
     onChange((prev) => ({
       ...prev,
@@ -382,6 +386,15 @@ export function RisupStudio({
       if (cur === idx) return Math.min(idx, nextLen - 1);
       if (cur > idx) return cur - 1;
       return cur;
+    });
+    const label = removed.name || PROMPT_TYPE_LABELS[removed.type] || removed.type;
+    onNotifyUndo?.(`프롬프트 블록 '${label}'을(를) 삭제했습니다.`, () => {
+      onChange((prev) => {
+        const copy = [...prev.prompts];
+        copy.splice(Math.min(idx, copy.length), 0, removed);
+        return { ...prev, prompts: copy };
+      });
+      setSelectedIdx(idx);
     });
   };
 

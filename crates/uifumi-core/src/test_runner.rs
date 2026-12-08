@@ -218,7 +218,7 @@ fn parse_suite_file(path: &Path) -> Result<Vec<TestScenario>> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let parsed: TestSuiteFile = serde_saphyr::from_str(&raw).map_err(|e| {
+    let parsed: TestSuiteFile = crate::frontmatter::deserialize_yaml_safe(&raw).map_err(|e| {
         UifumiError::Yaml(format!(
             "테스트 스위트 YAML 파싱 오류 ({}): {e}",
             path.display()

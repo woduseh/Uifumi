@@ -114,6 +114,10 @@ pub struct ReloadPathsParams {
     #[cfg_attr(not(test), serde(alias = "accept_disk_paths"))]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub accept_disk_paths: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "skip_baseline_paths"))]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub skip_baseline_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -392,6 +396,7 @@ pub enum RpcRequest {
     OpenArchiveUnpack(UnpackParams),
     InitNewWorkspace(InitParams),
     LoadWorkspace(WorkspaceDirParams),
+    CloseWorkspace(WorkspaceDirParams),
     ReloadWorkspacePaths(ReloadPathsParams),
     PatchWorkspace(PatchWorkspaceParams),
     SaveWorkspace(SaveParams),
@@ -548,11 +553,16 @@ impl StudioSession {
                     self_written_paths: Vec::new(),
                 })
             }
+            RpcRequest::CloseWorkspace(p) => {
+                self.store.close_workspace(&p.workspace_dir);
+                Ok(DispatchOutcome::ok(json!({ "ok": true })))
+            }
             RpcRequest::ReloadWorkspacePaths(p) => {
                 let next_doc = self.store.reload_paths(
                     &p.workspace_dir,
                     p.changed_paths,
                     p.accept_disk_paths,
+                    p.skip_baseline_paths,
                 )?;
                 Ok(DispatchOutcome {
                     value: serde_json::to_value(next_doc).map_err(|e| e.to_string())?,
@@ -811,12 +821,13 @@ impl StudioSession {
                 }),
                 "optimize_webp" => {
                     let (report, doc, mut written) =
-                        self.store.mutate_doc_with_cas(&p.workspace_dir, |ws, doc| {
-                            let rep = optimize_assets_webp_in_doc(ws, doc, p.lossless)
-                                .map_err(|e| e.to_string())?;
-                            let should_save = !rep.updated_files.is_empty();
-                            Ok((rep, should_save))
-                        })?;
+                        self.store
+                            .mutate_doc_with_cas_preflight(&p.workspace_dir, |ws, doc| {
+                                let rep = optimize_assets_webp_in_doc(ws, doc, p.lossless)
+                                    .map_err(|e| e.to_string())?;
+                                let should_save = !rep.updated_files.is_empty();
+                                Ok((rep, should_save))
+                            })?;
                     for (old_p, new_p) in &report.renamed_paths {
                         written.push(old_p.clone());
                         written.push(new_p.clone());
@@ -897,12 +908,13 @@ impl StudioSession {
                         .new_name
                         .ok_or_else(|| "필수 파라미터 누락: newName".to_string())?;
                     let (report, doc, mut written) =
-                        self.store.mutate_doc_with_cas(&p.workspace_dir, |ws, doc| {
-                            let rep = rename_workspace_asset_in_doc(ws, doc, &rel, &new_name)
-                                .map_err(|e| e.to_string())?;
-                            let should_save = rep.occurrences > 0;
-                            Ok((rep, should_save))
-                        })?;
+                        self.store
+                            .mutate_doc_with_cas_preflight(&p.workspace_dir, |ws, doc| {
+                                let rep = rename_workspace_asset_in_doc(ws, doc, &rel, &new_name)
+                                    .map_err(|e| e.to_string())?;
+                                let should_save = rep.occurrences > 0;
+                                Ok((rep, should_save))
+                            })?;
                     written.push(rel);
                     written.push(report.path.clone());
                     let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
@@ -941,6 +953,13 @@ impl StudioSession {
                 Ok(DispatchOutcome::ok(inspect_dropped_path(&p.path)))
             }
             RpcRequest::OpenInOs(p) => {
+                if p.workspace_dir.starts_with(r"\\") || p.workspace_dir.starts_with("//") {
+                    return Err("네트워크(UNC) 경로는 열 수 없습니다.".into());
+                }
+                let dir_path = Path::new(&p.workspace_dir);
+                if !self.store.is_dir_within_opened_root(dir_path) {
+                    return Err("열려 있는 공방 폴더만 OS에서 열 수 있습니다.".into());
+                }
                 open_in_os(&p.workspace_dir, &p.target)?;
                 Ok(DispatchOutcome::ok(json!({ "ok": true })))
             }
@@ -1166,7 +1185,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cas_res.value["ok"], json!(false));
-        assert_eq!(cas_res.value["written"], json!(["description.md"]));
+        assert_eq!(cas_res.value["written"], json!([]));
         let conflicts = cas_res.value["conflicts"].as_array().unwrap();
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0]["path"], json!("first-message.md"));
@@ -1190,6 +1209,10 @@ mod tests {
             .unwrap();
         assert_eq!(forced.value["ok"], json!(true));
         assert_eq!(fs::read_to_string(&fm_path).unwrap(), "GUI local edit");
+        assert_eq!(
+            fs::read_to_string(ws.join("description.md")).unwrap(),
+            "GUI safe description"
+        );
 
         let lore_path = ws.join("lorebook").join("Castle.md");
         let existing_lore = fs::read_to_string(&lore_path).unwrap();

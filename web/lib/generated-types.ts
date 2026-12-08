@@ -259,6 +259,7 @@ export interface ReloadPathsParams {
   workspaceDir: string;
   changedPaths: Array<string>;
   acceptDiskPaths?: Array<string>;
+  skipBaselinePaths?: Array<string>;
 }
 
 export interface RenameVarParams {
@@ -302,6 +303,7 @@ export type RpcRequest =
   | { cmd: 'open_archive_unpack'; params: UnpackParams }
   | { cmd: 'init_new_workspace'; params: InitParams }
   | { cmd: 'load_workspace'; params: WorkspaceDirParams }
+  | { cmd: 'close_workspace'; params: WorkspaceDirParams }
   | { cmd: 'reload_workspace_paths'; params: ReloadPathsParams }
   | { cmd: 'patch_workspace'; params: PatchWorkspaceParams }
   | { cmd: 'save_workspace'; params: SaveParams }

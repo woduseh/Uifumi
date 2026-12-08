@@ -1241,10 +1241,11 @@ pub fn rename_lua_var(code: &str, old_name: &str, new_name: &str) -> (String, us
 
     let esc = regex::escape(old_name);
     let mut count = 0usize;
-    let lua_re = Regex::new(&format!(
+    let Ok(lua_re) = Regex::new(&format!(
         r#"(\b(?:getChatVar|setChatVar|setChatVarChanged|getGlobalVar)\s*\([^,)]*,\s*['"]){esc}(['"])"#
-    ))
-    .unwrap();
+    )) else {
+        return (code.to_string(), 0);
+    };
     let mut out = lua_re
         .replace_all(code, |caps: &Captures| {
             count += 1;
@@ -1252,31 +1253,31 @@ pub fn rename_lua_var(code: &str, old_name: &str, new_name: &str) -> (String, us
         })
         .into_owned();
 
-    let toggle_re = Regex::new(&format!(
+    if let Ok(toggle_re) = Regex::new(&format!(
         r#"(\bgetGlobalVar\s*\([^,)]*,\s*['"]){}(['"])"#,
         regex::escape(&old_toggle)
-    ))
-    .unwrap();
-    out = toggle_re
-        .replace_all(&out, |caps: &Captures| {
-            count += 1;
-            format!("{}{new_toggle}{}", &caps[1], &caps[2])
-        })
-        .into_owned();
+    )) {
+        out = toggle_re
+            .replace_all(&out, |caps: &Captures| {
+                count += 1;
+                format!("{}{new_toggle}{}", &caps[1], &caps[2])
+            })
+            .into_owned();
+    }
 
     if let Some(state_old) = old_name.strip_prefix("__") {
         let state_new = new_name.strip_prefix("__").unwrap_or(new_name);
-        let st_re = Regex::new(&format!(
+        if let Ok(st_re) = Regex::new(&format!(
             r#"(\b(?:getState|setState|setStateChanged)\s*\([^,)]*,\s*['"]){}(['"])"#,
             regex::escape(state_old)
-        ))
-        .unwrap();
-        out = st_re
-            .replace_all(&out, |caps: &Captures| {
-                count += 1;
-                format!("{}{state_new}{}", &caps[1], &caps[2])
-            })
-            .into_owned();
+        )) {
+            out = st_re
+                .replace_all(&out, |caps: &Captures| {
+                    count += 1;
+                    format!("{}{state_new}{}", &caps[1], &caps[2])
+                })
+                .into_owned();
+        }
     }
     (out, count)
 }

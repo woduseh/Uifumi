@@ -530,9 +530,9 @@ pub(crate) fn unpack_risum_file_streaming(
         let ext = match tuple
             .and_then(|t| t.get(2))
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+            .and_then(crate::codec_charx::sanitize_ext)
         {
-            Some(e) => e.trim_start_matches('.').to_ascii_lowercase(),
+            Some(e) => e,
             None => {
                 let head = peek_risum_asset_magic(source_file, offset, len)?;
                 detect_magic_ext(&head[..(len as usize).min(head.len())]).to_string()
@@ -548,7 +548,12 @@ pub(crate) fn unpack_risum_file_streaming(
             &mut used_asset_paths,
             false,
         );
-        let rel = format!("assets/{fname}");
+        let rel = sanitize_rel_path(&format!("assets/{fname}"))?;
+        if !rel.starts_with("assets/") {
+            return Err(UifumiError::Format(format!(
+                "허용되지 않은 에셋 경로입니다: {rel}"
+            )));
+        }
         jobs.push((idx, offset, len, rel.clone()));
         risum_asset_map.push(RisumAssetRecord {
             file_path: rel,
@@ -737,8 +742,7 @@ pub(crate) fn unpack_risum_archive(
         let ext = tuple
             .and_then(|t| t.get(2))
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
+            .and_then(crate::codec_charx::sanitize_ext)
             .unwrap_or_else(|| detect_magic_ext(bytes).to_string());
         let slug = sanitize_slug(&asset_name, &format!("asset_{idx:04}"));
         let fname = assign_stable_filename(
@@ -750,8 +754,13 @@ pub(crate) fn unpack_risum_archive(
             &mut used_asset_paths,
             false,
         );
-        let rel = format!("assets/{fname}");
-        write_atomic(&target_dir.join(&rel), bytes)?;
+        let rel = sanitize_rel_path(&format!("assets/{fname}"))?;
+        if !rel.starts_with("assets/") {
+            return Err(UifumiError::Format(format!(
+                "허용되지 않은 에셋 경로입니다: {rel}"
+            )));
+        }
+        write_atomic(&target_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)), bytes)?;
         risum_asset_map.push(RisumAssetRecord {
             file_path: rel,
             name: asset_name,

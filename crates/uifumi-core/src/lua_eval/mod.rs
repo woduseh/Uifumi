@@ -5,20 +5,25 @@ use crate::{
     simulate::cbs_eval::format_number,
     workspace::{rebuild_triggers, LuaTriggerItem, WorkspaceDocument},
 };
-use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value as LuaValue, VmState};
+use mlua::{
+    chunk::ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value as LuaValue,
+    VmState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const LUA_INSTRUCTION_STEP: u32 = 10_000;
 const LUA_MAX_INSTRUCTIONS: usize = 2_000_000;
+const LUA_WALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -42,6 +47,7 @@ pub(super) struct LuaHostState {
     pub toggles: BTreeMap<String, String>,
     pub messages: Vec<(String, String)>,
     pub logs: Vec<String>,
+    pub aborted: Arc<AtomicBool>,
 }
 
 pub struct LuaRunOutput {
@@ -65,7 +71,10 @@ pub(super) fn lua_val_to_string(v: &LuaValue) -> String {
         LuaValue::Boolean(b) => b.to_string(),
         LuaValue::Integer(n) => n.to_string(),
         LuaValue::Number(f) => {
-            if f.fract().abs() < 1e-9 && f.is_finite() {
+            if f.fract().abs() < 1e-9
+                && f.is_finite()
+                && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(f)
+            {
                 format!("{}", f.round() as i64)
             } else {
                 f.to_string()
@@ -453,6 +462,7 @@ pub fn run_sandboxed_lua_with_history(
         toggles: toggles.clone(),
         messages,
         logs: Vec::new(),
+        aborted: Arc::new(AtomicBool::new(false)),
     };
 
     let (final_state, run_res) =
@@ -519,29 +529,110 @@ fn execute_vm_inner(
         Ok(vm) => vm,
         Err(e) => return (state, Err(e.to_string())),
     };
-    let _ = lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES);
+    if let Err(e) = lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES) {
+        return (state, Err(format!("Lua 메모리 제한 설정 실패: {e}")));
+    }
 
     let step_counter = Arc::new(AtomicUsize::new(0));
+    let aborted = Arc::clone(&state.aborted);
+    let started = Instant::now();
     let step_clone = Arc::clone(&step_counter);
-    let _ = lua.set_hook(
+    let abort_clone = Arc::clone(&aborted);
+    if let Err(e) = lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(LUA_INSTRUCTION_STEP),
         move |_lua, _debug| {
+            if abort_clone.load(Ordering::Relaxed) {
+                return Err(mlua::Error::RuntimeError(
+                    "Lua 실행 제한을 초과하여 중단되었습니다.".into(),
+                ));
+            }
             let count = step_clone.fetch_add(LUA_INSTRUCTION_STEP as usize, Ordering::Relaxed)
                 + LUA_INSTRUCTION_STEP as usize;
             if count > LUA_MAX_INSTRUCTIONS {
+                abort_clone.store(true, Ordering::Relaxed);
                 return Err(mlua::Error::RuntimeError(
                     "Lua 실행 제한(2,000,000 명령어)을 초과했습니다 (무한 루프 의심)".into(),
                 ));
             }
+            if started.elapsed() > LUA_WALL_TIMEOUT {
+                abort_clone.store(true, Ordering::Relaxed);
+                return Err(mlua::Error::RuntimeError(
+                    "Lua 실행 시간 제한(3초)을 초과했습니다.".into(),
+                ));
+            }
             Ok(VmState::Continue)
         },
-    );
+    ) {
+        return (state, Err(format!("Lua 실행 훅 설정 실패: {e}")));
+    }
 
     lua.set_app_data(state);
 
     let run_res = run_vm_body(&lua, chunks, event, user_message, input_text);
     let final_state = lua.remove_app_data::<LuaHostState>().unwrap_or_default();
+    if aborted.load(Ordering::Relaxed) && run_res.is_ok() {
+        return (
+            final_state,
+            Err("Lua 실행 제한을 초과하여 중단되었습니다.".into()),
+        );
+    }
     (final_state, run_res)
+}
+
+fn harden_lua_globals(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    for dangerous in ["dofile", "loadfile", "collectgarbage", "warn"] {
+        globals.set(dangerous, LuaValue::Nil)?;
+    }
+
+    // Text-only sandboxed `load(chunk, chunkname?, mode?, env?)` rejecting binary bytecode.
+    globals.set(
+        "load",
+        lua.create_function(
+            |lua,
+             (chunk, chunkname, mode, env): (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<Table>,
+            )| {
+                if let Some(ref m) = mode {
+                    if m.contains('b') || !m.contains('t') {
+                        return Ok((
+                            LuaValue::Nil,
+                            Some("바이너리 Lua 청크 로드는 허용되지 않습니다.".to_string()),
+                        ));
+                    }
+                }
+                if chunk.as_bytes().first() == Some(&0x1b) {
+                    return Ok((
+                        LuaValue::Nil,
+                        Some("바이너리 Lua 청크 로드는 허용되지 않습니다.".to_string()),
+                    ));
+                }
+                let mut builder = lua.load(chunk.as_str()).set_mode(ChunkMode::Text);
+                if let Some(name) = chunkname {
+                    builder = builder.set_name(name);
+                }
+                if let Some(env_tbl) = env {
+                    builder = builder.set_environment(env_tbl);
+                }
+                match builder.into_function() {
+                    Ok(func) => Ok((LuaValue::Function(func), None)),
+                    Err(e) => Ok((LuaValue::Nil, Some(e.to_string()))),
+                }
+            },
+        )?,
+    )?;
+
+    // Route coroutine.create through mlua::Lua::create_thread so set_global_hook attaches to every coroutine.
+    if let Ok(coro) = globals.get::<Table>("coroutine") {
+        coro.set(
+            "create",
+            lua.create_function(|lua, func: Function| lua.create_thread(func))?,
+        )?;
+    }
+    Ok(())
 }
 
 fn run_vm_body(
@@ -551,10 +642,23 @@ fn run_vm_body(
     user_message: &str,
     input_text: &str,
 ) -> Result<String, String> {
+    harden_lua_globals(lua).map_err(|e| e.to_string())?;
     host_api::register_risu_host_api(lua).map_err(|e| e.to_string())?;
 
     let prelude = r#"
 __callbacks = { editRequest = {}, editDisplay = {}, editInput = {}, editOutput = {} }
+if coroutine and coroutine.create and coroutine.resume then
+  local _create = coroutine.create
+  local _resume = coroutine.resume
+  coroutine.wrap = function(fn)
+    local co = _create(fn)
+    return function(...)
+      local results = { _resume(co, ...) }
+      if not results[1] then error(results[2]) end
+      return table.unpack(results, 2)
+    end
+  end
+end
 function require(name)
   if name == 'json' then return json end
   error('지원하지 않는 Lua 모듈입니다: ' .. tostring(name))
@@ -583,12 +687,14 @@ function listenEdit(ev, fn)
 end
 "#;
     lua.load(prelude)
+        .set_mode(ChunkMode::Text)
         .set_name("uifumi:prelude")
         .exec()
         .map_err(|e| e.to_string())?;
 
     for (label, code) in chunks {
         lua.load(code.as_str())
+            .set_mode(ChunkMode::Text)
             .set_name(format!("uifumi:{label}"))
             .exec()
             .map_err(|e| format!("[{label}] {e}"))?;

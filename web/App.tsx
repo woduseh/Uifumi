@@ -13,6 +13,7 @@ import {
 import { CommandPalette, type PaletteEntry } from './components/CommandPalette';
 import { ConflictModal } from './components/ConflictModal';
 import { EmptyWelcome } from './components/EmptyWelcome';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { PackModal } from './components/PackModal';
 import { SectionRail } from './components/SectionRail';
 import { StudioHeader } from './components/StudioHeader';
@@ -120,7 +121,7 @@ export function App() {
   } | null>(null);
   const [prefillPull, setPrefillPull] = useState<UimoriDeepLink | null>(null);
 
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; onUndo?: () => void } | null>(null);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -146,12 +147,21 @@ export function App() {
   }, []);
 
   const showToast = useCallback((text: string) => {
-    setToast(text);
+    setToast({ text });
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
     }, 3600);
+  }, []);
+
+  const showUndoToast = useCallback((text: string, onUndo: () => void) => {
+    setToast({ text, onUndo });
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 6000);
   }, []);
 
   const showNotice = useCallback(
@@ -265,7 +275,7 @@ export function App() {
       } catch {
         // fall back to pull form prefill
       }
-      await closeWorkspace();
+      if (!(await closeWorkspace())) return;
       setPrefillPull(link);
       showToast(`Uimori 항목 '${link.title || link.target_id}'을(를) 가져올 준비가 되었습니다.`);
     },
@@ -291,13 +301,21 @@ export function App() {
   }, [handleDeepLink]);
 
   useEffect(() => {
-    let cleanup = () => {};
+    let cancelled = false;
+    let cleanup: (() => void) | null = null;
     void subscribeDeepLink((link) => {
-      void handleDeepLink(link);
+      if (!cancelled) void handleDeepLink(link);
     }).then((fn) => {
-      cleanup = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
     });
-    return () => cleanup();
+    return () => {
+      cancelled = true;
+      cleanup?.();
+    };
   }, [handleDeepLink]);
 
   useEffect(() => {
@@ -312,22 +330,33 @@ export function App() {
   }, [openWorkspaceDir]);
 
   useEffect(() => {
-    let cleanup = () => {};
-    subscribeDragDrop(
+    let cancelled = false;
+    let cleanup: (() => void) | null = null;
+    void subscribeDragDrop(
       (paths) => {
-        if (!paths.length) return;
+        if (cancelled || !paths.length) return;
         const currentDoc = docRef.current;
         void Promise.all(paths.map((p) => inspectDroppedPath(p)))
           .then(async (infos) => {
+            if (cancelled) return;
             const first = infos[0];
             if (!first) return;
 
-            const allImages = infos.every((i) => i.kind === 'image' || i.also_image);
-            if (currentDoc && (sectionRef.current === 'assets' || allImages)) {
+            const inAssets = sectionRef.current === 'assets';
+            const allPureImages = infos.every((i) => i.kind === 'image');
+            if (currentDoc && (inAssets || allPureImages)) {
               const imagePaths = infos
-                .filter((i) => i.kind === 'image' || i.also_image)
+                .filter((i) => i.kind === 'image' || (inAssets && i.also_image))
                 .map((i) => i.path);
               if (imagePaths.length > 0) {
+                const saved = await flushSave(false);
+                if (!saved) {
+                  showNotice(
+                    '미저장 변경 또는 외부 편집 충돌을 먼저 해결한 뒤 에셋을 입고해 주세요.',
+                    true,
+                  );
+                  return;
+                }
                 const report = await importAssetFiles(
                   currentDoc.workspace_dir,
                   imagePaths,
@@ -344,7 +373,7 @@ export function App() {
             if (first.kind === 'workspace') {
               void openWorkspaceDir(first.path);
             } else if (first.kind === 'archive' && first.suggested_target_dir) {
-              await closeWorkspace();
+              if (!(await closeWorkspace())) return;
               setPrefillUnpack({
                 sourcePath: first.path,
                 targetDir: first.suggested_target_dir,
@@ -355,15 +384,34 @@ export function App() {
             }
           })
           .catch((err) => {
-            showNotice(err instanceof Error ? err.message : String(err), true);
+            if (!cancelled) {
+              showNotice(err instanceof Error ? err.message : String(err), true);
+            }
           });
       },
-      (hovering) => setDragging(hovering),
+      (hovering) => {
+        if (!cancelled) setDragging(hovering);
+      },
     ).then((fn) => {
-      cleanup = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
     });
-    return () => cleanup();
-  }, [closeWorkspace, docRef, openWorkspaceDir, showNotice, showToast, syncBackendDocument]);
+    return () => {
+      cancelled = true;
+      cleanup?.();
+    };
+  }, [
+    closeWorkspace,
+    docRef,
+    flushSave,
+    openWorkspaceDir,
+    showNotice,
+    showToast,
+    syncBackendDocument,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -627,232 +675,245 @@ export function App() {
         </div>
       )}
 
-      <Suspense fallback={<div className="empty-state">화면을 불러오는 중...</div>}>
-        {onboardingOpen ? (
-          <OnboardingView
-            cliPath={appInfo.cli_path}
-            homeDir={appInfo.home_dir}
-            onClose={dismissOnboarding}
-            onNotify={showToast}
-          />
-        ) : !doc ? (
-          <EmptyWelcome
-            recent={recent}
-            homeDir={appInfo.home_dir}
-            uimoriConfig={uimori.uimoriConfig}
-            showFirstRunBanner={showFirstRunBanner}
-            prefillUnpack={prefillUnpack}
-            prefillPull={prefillPull}
-            busy={busy}
-            onOpenFolder={(dir) => void openWorkspaceDir(dir)}
-            onUnpackArchive={(s, t) => void handleUnpack(s, t)}
-            onCreateWorkspace={(d, k, n) => void handleCreate(d, k, n)}
-            onPullFromUimori={(cfg, item, dir) =>
-              void uimori.handlePullFromUimori(cfg, item, dir, openWorkspaceDir)
-            }
-            onRemoveRecent={removeRecent}
-            onOpenOnboarding={() => {
-              localStorage.setItem(ONBOARDED_KEY, '1');
-              setShowFirstRunBanner(false);
-              setOnboardingOpen(true);
-            }}
-            onDismissFirstRun={() => {
-              localStorage.setItem(ONBOARDED_KEY, '1');
-              setShowFirstRunBanner(false);
-            }}
-          />
-        ) : diagnosticsOpen ? (
-          <DiagnosticsWorkspace
-            doc={doc}
-            diagnosis={diagnosis}
-            onClose={() => setDiagnosticsOpen(false)}
-            onSwitchToDock={() => {
-              startTransition(() => {
-                setDiagnosticsOpen(false);
-                setInspectorTab('diagnostics');
-                setPreviewMode('dock');
-              });
-            }}
-            onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
-            onFlushSave={() => flushSave(false)}
-            onSyncDocument={syncBackendDocument}
-            onNotify={showNotice}
-            onJumpFile={handleJumpFile}
-          />
-        ) : previewMode === 'fullscreen' ? (
-          <PreviewWorkspace
-            doc={doc}
-            diagnosis={diagnosis}
-            theme={theme}
-            greetingIndex={activeGreetingIdx}
-            onChangeGreetingIndex={setActiveGreetingIdx}
-            onEditGreeting={(idx) => {
-              setActiveGreetingIdx(idx);
-              setSection('greetings');
-              setPreviewMode('closed');
-            }}
-            onSwitchToDock={() => {
-              startTransition(() => {
-                setInspectorTab('preview');
-                setPreviewMode('dock');
-              });
-            }}
-            onClose={() => setPreviewMode('closed')}
-          />
-        ) : (
-          <div className="studio-body">
-            <SectionRail
-              kind={doc.kind}
-              greetingsCount={doc.greetings.length}
-              lorebookCount={lorebookEntryCount}
-              scriptsCount={doc.lua_triggers.length + doc.regex_scripts.length}
-              regexCount={doc.regex_scripts.length}
-              assetsCount={doc.assets.length}
-              promptsCount={doc.prompts.length}
-              active={section}
-              onSelect={handleSelectSection}
+      <ErrorBoundary
+        resetKey={`${doc?.workspace_dir ?? 'welcome'}:${onboardingOpen}:${diagnosticsOpen}:${previewMode}`}
+      >
+        <Suspense fallback={<div className="empty-state">화면을 불러오는 중...</div>}>
+          {onboardingOpen ? (
+            <OnboardingView
+              cliPath={appInfo.cli_path}
+              homeDir={appInfo.home_dir}
+              onClose={dismissOnboarding}
+              onNotify={showToast}
             />
+          ) : !doc ? (
+            <EmptyWelcome
+              recent={recent}
+              homeDir={appInfo.home_dir}
+              uimoriConfig={uimori.uimoriConfig}
+              showFirstRunBanner={showFirstRunBanner}
+              prefillUnpack={prefillUnpack}
+              prefillPull={prefillPull}
+              busy={busy}
+              onOpenFolder={(dir) => void openWorkspaceDir(dir)}
+              onUnpackArchive={(s, t) => void handleUnpack(s, t)}
+              onCreateWorkspace={(d, k, n) => void handleCreate(d, k, n)}
+              onPullFromUimori={(cfg, item, dir) =>
+                void uimori.handlePullFromUimori(cfg, item, dir, openWorkspaceDir)
+              }
+              onRemoveRecent={removeRecent}
+              onOpenOnboarding={() => {
+                localStorage.setItem(ONBOARDED_KEY, '1');
+                setShowFirstRunBanner(false);
+                setOnboardingOpen(true);
+              }}
+              onDismissFirstRun={() => {
+                localStorage.setItem(ONBOARDED_KEY, '1');
+                setShowFirstRunBanner(false);
+              }}
+            />
+          ) : diagnosticsOpen ? (
+            <DiagnosticsWorkspace
+              doc={doc}
+              diagnosis={diagnosis}
+              onClose={() => setDiagnosticsOpen(false)}
+              onSwitchToDock={() => {
+                startTransition(() => {
+                  setDiagnosticsOpen(false);
+                  setInspectorTab('diagnostics');
+                  setPreviewMode('dock');
+                });
+              }}
+              onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
+              onFlushSave={() => flushSave(false)}
+              onSyncDocument={syncBackendDocument}
+              onNotify={showNotice}
+              onJumpFile={handleJumpFile}
+            />
+          ) : previewMode === 'fullscreen' ? (
+            <PreviewWorkspace
+              doc={doc}
+              diagnosis={diagnosis}
+              theme={theme}
+              greetingIndex={activeGreetingIdx}
+              onChangeGreetingIndex={setActiveGreetingIdx}
+              onEditGreeting={(idx) => {
+                setActiveGreetingIdx(idx);
+                setSection('greetings');
+                setPreviewMode('closed');
+              }}
+              onSwitchToDock={() => {
+                startTransition(() => {
+                  setInspectorTab('preview');
+                  setPreviewMode('dock');
+                });
+              }}
+              onClose={() => setPreviewMode('closed')}
+            />
+          ) : (
+            <div className="studio-body">
+              <SectionRail
+                kind={doc.kind}
+                greetingsCount={doc.greetings.length}
+                lorebookCount={lorebookEntryCount}
+                scriptsCount={doc.lua_triggers.length + doc.regex_scripts.length}
+                regexCount={doc.regex_scripts.length}
+                assetsCount={doc.assets.length}
+                promptsCount={doc.prompts.length}
+                active={section}
+                onSelect={handleSelectSection}
+              />
 
-            <main className="studio-canvas">
-              <Suspense fallback={<div className="empty-state">편집 화면을 불러오는 중...</div>}>
-                {section === 'overview' && (
-                  <OverviewEditor
-                    doc={doc}
-                    focusRequest={focusRequest}
-                    findings={diagnosis?.findings}
-                    onChange={mutateDoc}
-                    varReferences={diagnosis?.var_references}
-                    onJumpFile={handleJumpFile}
-                  />
-                )}
-                {section === 'greetings' && (
-                  <GreetingsStudio
-                    doc={doc}
-                    selectedIdx={activeGreetingIdx}
-                    focusRequest={focusRequest}
-                    findings={diagnosis?.findings}
-                    onSelectIdx={setActiveGreetingIdx}
-                    onOpenFullscreenPreview={(idx) => {
-                      setActiveGreetingIdx(idx);
-                      setDiagnosticsOpen(false);
-                      setPreviewMode('fullscreen');
-                    }}
-                    onChange={mutateDoc}
-                    varReferences={diagnosis?.var_references}
-                    onJumpFile={handleJumpFile}
-                  />
-                )}
-                {section === 'lorebook' && (
-                  <LorebookStudio
-                    doc={doc}
-                    focusRequest={focusRequest}
-                    findings={diagnosis?.findings}
-                    onChange={mutateDoc}
-                    varReferences={diagnosis?.var_references}
-                    onJumpFile={handleJumpFile}
-                  />
-                )}
-                {section === 'scripts' && (
-                  <ScriptsStudio
-                    doc={doc}
-                    focusRequest={focusRequest}
-                    findings={diagnosis?.findings}
-                    onChange={mutateDoc}
-                    varReferences={diagnosis?.var_references}
-                    onJumpFile={handleJumpFile}
-                  />
-                )}
-                {section === 'styles' && (
-                  <div className="detail-pane">
-                    <div className="detail-header">
-                      <div className="detail-header-title">
-                        <h2>배경 HTML 및 CSS</h2>
-                        <span className="field-filename">styles/background.html</span>
+              <main className="studio-canvas">
+                <ErrorBoundary resetKey={`${doc.workspace_dir}:${section}`}>
+                  <Suspense
+                    fallback={<div className="empty-state">편집 화면을 불러오는 중...</div>}
+                  >
+                    {section === 'overview' && (
+                      <OverviewEditor
+                        doc={doc}
+                        focusRequest={focusRequest}
+                        findings={diagnosis?.findings}
+                        onChange={mutateDoc}
+                        varReferences={diagnosis?.var_references}
+                        onJumpFile={handleJumpFile}
+                      />
+                    )}
+                    {section === 'greetings' && (
+                      <GreetingsStudio
+                        doc={doc}
+                        selectedIdx={activeGreetingIdx}
+                        focusRequest={focusRequest}
+                        findings={diagnosis?.findings}
+                        onSelectIdx={setActiveGreetingIdx}
+                        onOpenFullscreenPreview={(idx) => {
+                          setActiveGreetingIdx(idx);
+                          setDiagnosticsOpen(false);
+                          setPreviewMode('fullscreen');
+                        }}
+                        onChange={mutateDoc}
+                        varReferences={diagnosis?.var_references}
+                        onJumpFile={handleJumpFile}
+                        onNotifyUndo={showUndoToast}
+                      />
+                    )}
+                    {section === 'lorebook' && (
+                      <LorebookStudio
+                        doc={doc}
+                        focusRequest={focusRequest}
+                        findings={diagnosis?.findings}
+                        onChange={mutateDoc}
+                        varReferences={diagnosis?.var_references}
+                        onJumpFile={handleJumpFile}
+                        onNotifyUndo={showUndoToast}
+                      />
+                    )}
+                    {section === 'scripts' && (
+                      <ScriptsStudio
+                        doc={doc}
+                        focusRequest={focusRequest}
+                        findings={diagnosis?.findings}
+                        onChange={mutateDoc}
+                        varReferences={diagnosis?.var_references}
+                        onJumpFile={handleJumpFile}
+                        onNotifyUndo={showUndoToast}
+                      />
+                    )}
+                    {section === 'styles' && (
+                      <div className="detail-pane">
+                        <div className="detail-header">
+                          <div className="detail-header-title">
+                            <h2>배경 HTML 및 CSS</h2>
+                            <span className="field-filename">styles/background.html</span>
+                          </div>
+                        </div>
+                        <CodeEditor
+                          docKey={`${doc.workspace_dir}:styles`}
+                          value={doc.background_html}
+                          onChange={(val) => mutateDoc((p) => ({ ...p, background_html: val }))}
+                          language="html"
+                          varReferences={diagnosis?.var_references}
+                          diagnostics={filterFindingsForFile(
+                            diagnosis?.findings,
+                            'styles/background.html',
+                          )}
+                          focusLine={
+                            focusRequest?.file === 'styles/background.html' && focusRequest.line
+                              ? { line: focusRequest.line, nonce: focusRequest.nonce }
+                              : null
+                          }
+                          onJumpFile={handleJumpFile}
+                        />
                       </div>
-                    </div>
-                    <CodeEditor
-                      docKey={`${doc.workspace_dir}:styles`}
-                      value={doc.background_html}
-                      onChange={(val) => mutateDoc((p) => ({ ...p, background_html: val }))}
-                      language="html"
-                      varReferences={diagnosis?.var_references}
-                      diagnostics={filterFindingsForFile(
-                        diagnosis?.findings,
-                        'styles/background.html',
-                      )}
-                      focusLine={
-                        focusRequest?.file === 'styles/background.html' && focusRequest.line
-                          ? { line: focusRequest.line, nonce: focusRequest.nonce }
-                          : null
-                      }
-                      onJumpFile={handleJumpFile}
-                    />
-                  </div>
-                )}
-                {section === 'assets' && (
-                  <AssetsStudio
+                    )}
+                    {section === 'assets' && (
+                      <AssetsStudio
+                        doc={doc}
+                        convertWebpOnImport={convertWebpOnImport}
+                        webpLossless={webpLossless}
+                        onChangeConvertWebp={setConvertWebpOnImport}
+                        onChangeWebpLossless={setWebpLossless}
+                        onFlushSave={() => flushSave(false)}
+                        onSyncDocument={syncBackendDocument}
+                        onNotify={showNotice}
+                      />
+                    )}
+                    {(section === 'prompts' || section === 'toggles') && (
+                      <RisupStudio
+                        key={section}
+                        doc={doc}
+                        mode={section}
+                        focusRequest={focusRequest}
+                        findings={diagnosis?.findings}
+                        onChange={mutateDoc}
+                        varReferences={diagnosis?.var_references}
+                        onJumpFile={handleJumpFile}
+                        onNotifyUndo={showUndoToast}
+                      />
+                    )}
+                  </Suspense>
+                </ErrorBoundary>
+              </main>
+
+              {previewMode === 'dock' && (
+                <Suspense fallback={null}>
+                  <InspectorDock
                     doc={doc}
-                    convertWebpOnImport={convertWebpOnImport}
-                    webpLossless={webpLossless}
-                    onChangeConvertWebp={setConvertWebpOnImport}
-                    onChangeWebpLossless={setWebpLossless}
-                    onFlushSave={() => flushSave(false)}
-                    onSyncDocument={syncBackendDocument}
-                    onNotify={showNotice}
-                  />
-                )}
-                {(section === 'prompts' || section === 'toggles') && (
-                  <RisupStudio
-                    doc={doc}
-                    mode={section}
-                    focusRequest={focusRequest}
-                    findings={diagnosis?.findings}
-                    onChange={mutateDoc}
-                    varReferences={diagnosis?.var_references}
+                    diagnosis={diagnosis}
+                    theme={theme}
+                    activeTab={inspectorTab}
+                    greetingIndex={activeGreetingIdx}
+                    onChangeTab={setInspectorTab}
+                    onChangeGreetingIndex={setActiveGreetingIdx}
+                    onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
                     onJumpFile={handleJumpFile}
+                    onExpandPreview={() => {
+                      startTransition(() => {
+                        setDiagnosticsOpen(false);
+                        setPreviewMode('fullscreen');
+                      });
+                    }}
+                    onExpandDiagnostics={() => {
+                      startTransition(() => {
+                        setPreviewMode('closed');
+                        setDiagnosticsOpen(true);
+                      });
+                    }}
+                    onClose={() => setPreviewMode('closed')}
                   />
-                )}
-              </Suspense>
-            </main>
+                </Suspense>
+              )}
+            </div>
+          )}
 
-            {previewMode === 'dock' && (
-              <Suspense fallback={null}>
-                <InspectorDock
-                  doc={doc}
-                  diagnosis={diagnosis}
-                  theme={theme}
-                  activeTab={inspectorTab}
-                  greetingIndex={activeGreetingIdx}
-                  onChangeTab={setInspectorTab}
-                  onChangeGreetingIndex={setActiveGreetingIdx}
-                  onRefreshDiagnosis={() => void refreshDiagnosis(doc.workspace_dir, doc)}
-                  onJumpFile={handleJumpFile}
-                  onExpandPreview={() => {
-                    startTransition(() => {
-                      setDiagnosticsOpen(false);
-                      setPreviewMode('fullscreen');
-                    });
-                  }}
-                  onExpandDiagnostics={() => {
-                    startTransition(() => {
-                      setPreviewMode('closed');
-                      setDiagnosticsOpen(true);
-                    });
-                  }}
-                  onClose={() => setPreviewMode('closed')}
-                />
-              </Suspense>
-            )}
-          </div>
-        )}
-
-        {diffModalOpen && (
-          <DiffModal
-            defaultLeftPath={doc?.workspace_dir ?? ''}
-            onClose={() => setDiffModalOpen(false)}
-          />
-        )}
-      </Suspense>
+          {diffModalOpen && (
+            <DiffModal
+              defaultLeftPath={doc?.workspace_dir ?? ''}
+              onClose={() => setDiffModalOpen(false)}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
 
       {paletteOpen && doc && (
         <CommandPalette
@@ -906,7 +967,20 @@ export function App() {
 
       {toast && (
         <output className="toast-floating">
-          <span>{toast}</span>
+          <span>{toast.text}</span>
+          {toast.onUndo && (
+            <button
+              type="button"
+              className="btn-subtle btn-compact"
+              onClick={() => {
+                const undo = toast.onUndo;
+                setToast(null);
+                undo?.();
+              }}
+            >
+              되돌리기
+            </button>
+          )}
           <button
             type="button"
             className="icon-mini"

@@ -848,24 +848,43 @@ fn load_prompts_dir(workspace_dir: &Path) -> Result<Vec<PromptBlockItem>> {
     Ok(out)
 }
 
+const MAX_ASSET_WALK_DEPTH: usize = 32;
+
 pub fn scan_assets(workspace_dir: &Path) -> Result<Vec<AssetEntry>> {
     let assets_dir = workspace_dir.join("assets");
     if !assets_dir.exists() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    collect_assets_recursive(workspace_dir, &assets_dir, &mut out)?;
+    collect_assets_recursive(workspace_dir, &assets_dir, 0, &mut out)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
-fn collect_assets_recursive(root: &Path, dir: &Path, out: &mut Vec<AssetEntry>) -> Result<()> {
+fn collect_assets_recursive(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<AssetEntry>,
+) -> Result<()> {
+    if depth > MAX_ASSET_WALK_DEPTH {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            collect_assets_recursive(root, &path, out)?;
-        } else if path.is_file() {
-            let rel = normalize_zip_path(&path.strip_prefix(root).unwrap().to_string_lossy());
+        if ft.is_dir() {
+            collect_assets_recursive(root, &path, depth + 1, out)?;
+        } else if ft.is_file() {
+            let Ok(stripped) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = normalize_zip_path(&stripped.to_string_lossy());
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())

@@ -139,7 +139,24 @@ fn parse_unbounded_quantifier(chars: &[char], mut pos: usize) -> (bool, usize) {
     (unbounded, pos)
 }
 
-fn parse_rx_group(chars: &[char], mut pos: usize, top_level: bool) -> (RxGroup, usize) {
+const MAX_RX_GROUP_DEPTH: usize = 64;
+const MAX_WORKSPACE_WALK_DEPTH: usize = 32;
+
+fn parse_rx_group(
+    chars: &[char],
+    mut pos: usize,
+    top_level: bool,
+    depth: usize,
+) -> (RxGroup, usize) {
+    if depth >= MAX_RX_GROUP_DEPTH {
+        return (
+            RxGroup {
+                atomic_or_lookaround: false,
+                branches: Vec::new(),
+            },
+            chars.len(),
+        );
+    }
     let mut atomic_or_lookaround = false;
     if !top_level && pos + 1 < chars.len() && chars[pos] == '?' {
         match chars[pos + 1] {
@@ -182,7 +199,7 @@ fn parse_rx_group(chars: &[char], mut pos: usize, top_level: bool) -> (RxGroup, 
             continue;
         }
         if ch == '(' {
-            let (sub, next_pos) = parse_rx_group(chars, pos + 1, false);
+            let (sub, next_pos) = parse_rx_group(chars, pos + 1, false, depth + 1);
             let (unb, after_q) = parse_unbounded_quantifier(chars, next_pos);
             branches.last_mut().unwrap().push(RxAtom {
                 kind: RxAtomKind::Group(sub),
@@ -302,7 +319,7 @@ fn check_rx_group_redos(g: &RxGroup) -> Option<&'static str> {
 
 fn detect_redos_pattern(pattern: &str) -> Option<&'static str> {
     let chars: Vec<char> = pattern.chars().collect();
-    let (root, _) = parse_rx_group(&chars, 0, true);
+    let (root, _) = parse_rx_group(&chars, 0, true, 0);
     check_rx_group_redos(&root)
 }
 
@@ -794,17 +811,19 @@ pub fn discover_workspaces(root_dir: &Path) -> Result<Vec<PathBuf>> {
         return Ok(vec![root_dir.to_path_buf()]);
     }
     let mut out = Vec::new();
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+        if depth > MAX_WORKSPACE_WALK_DEPTH {
+            return Ok(());
+        }
         if dir.join("uifumi.yaml").is_file() {
             out.push(dir.to_path_buf());
             return Ok(());
         }
         let mut children: Vec<PathBuf> = fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|ent| ent.path()))
+            .filter_map(|e| e.ok())
+            .filter(|ent| ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+            .map(|ent| ent.path())
             .filter(|p| {
-                if !p.is_dir() {
-                    return false;
-                }
                 let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                     return false;
                 };
@@ -814,12 +833,12 @@ pub fn discover_workspaces(root_dir: &Path) -> Result<Vec<PathBuf>> {
             .collect();
         children.sort();
         for child in children {
-            walk(&child, out)?;
+            walk(&child, depth + 1, out)?;
         }
         Ok(())
     }
     if root_dir.is_dir() {
-        walk(root_dir, &mut out)?;
+        walk(root_dir, 0, &mut out)?;
     }
     Ok(out)
 }

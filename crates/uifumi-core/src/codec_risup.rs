@@ -23,6 +23,7 @@ use std::{
 const RISUP_KEY_PASSPHRASE: &[u8] = b"risupreset";
 const RISUP_IV: [u8; 12] = [0u8; 12];
 const BINARY_MARKER_KEY: &str = "__uifumi_bin_b64__";
+const MAX_RISUP_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const SENSITIVE_PRESET_KEYS: [&str; 6] = [
     "openAIKey",
     "proxyKey",
@@ -57,22 +58,32 @@ fn derive_key() -> &'static [u8; 32] {
     })
 }
 
+fn read_bounded_decompress<R: Read>(reader: R) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let limit = (MAX_RISUP_DECOMPRESSED_BYTES as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut out)?;
+    if out.len() > MAX_RISUP_DECOMPRESSED_BYTES {
+        return Err(UifumiError::Format(format!(
+            ".risup 압축 해제 크기가 허용 한도({} MiB)를 초과합니다.",
+            MAX_RISUP_DECOMPRESSED_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(out)
+}
+
 fn decompress_auto(data: &[u8]) -> Result<(Vec<u8>, RisupCompressionMode)> {
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        let mut out = Vec::new();
-        GzDecoder::new(data).read_to_end(&mut out)?;
+        let out = read_bounded_decompress(GzDecoder::new(data))?;
         return Ok((out, RisupCompressionMode::Gzip));
     }
     if data.len() >= 2
         && data[0] == 0x78
         && ((data[0] as u16) * 256 + (data[1] as u16)).is_multiple_of(31)
     {
-        let mut out = Vec::new();
-        ZlibDecoder::new(data).read_to_end(&mut out)?;
+        let out = read_bounded_decompress(ZlibDecoder::new(data))?;
         return Ok((out, RisupCompressionMode::Zlib));
     }
-    let mut out = Vec::new();
-    DeflateDecoder::new(data).read_to_end(&mut out)?;
+    let out = read_bounded_decompress(DeflateDecoder::new(data))?;
     Ok((out, RisupCompressionMode::Raw))
 }
 

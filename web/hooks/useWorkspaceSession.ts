@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  closeWorkspaceSession,
   diagnoseWorkspace,
   getConfirmedServerDoc,
   initWorkspace,
@@ -12,8 +13,8 @@ import {
   subscribeExternalChanges,
   unpackArchive,
 } from '../lib/api';
-import { applyResolvedPaths, computeWorkspacePatches } from '../lib/doc-diff';
-import { mergeExternalWorkspace } from '../lib/merge-doc';
+import { applyResolvedPaths, computeDirtyPaths, computeWorkspacePatches } from '../lib/doc-diff';
+import { mergeAcceptedDiskPaths, mergeExternalWorkspace } from '../lib/merge-doc';
 import type {
   ArtifactKind,
   DiagnosisReport,
@@ -24,6 +25,15 @@ import type {
 } from '../lib/types';
 
 const RECENT_KEY = 'uifumi.recent.v1';
+
+function normalizeWorkspacePath(dir: string): string {
+  const norm = dir.replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:\//.test(norm) ? norm.toLowerCase() : norm;
+}
+
+function sameWorkspaceDir(a: string, b: string): boolean {
+  return normalizeWorkspacePath(a) === normalizeWorkspacePath(b);
+}
 
 function readRecent(): RecentWorkspace[] {
   try {
@@ -236,13 +246,27 @@ export function useWorkspaceSession({
               event.preventDefault();
               return;
             }
+            if (docRef.current && conflictsRef.current.length > 0) {
+              event.preventDefault();
+              showNotice('미해결 편집 충돌이 있습니다. 충돌을 해결한 뒤 창을 닫아 주세요.', true);
+              return;
+            }
             if (docRef.current && docRevRef.current !== savedRevRef.current) {
               event.preventDefault();
               closing = true;
               try {
-                await flushSave(false);
-              } finally {
+                const saved = await flushSave(false);
+                if (!saved) {
+                  closing = false;
+                  showNotice(
+                    '변경사항을 저장하지 못해 창 닫기를 중단했습니다. 충돌 또는 오류를 확인해 주세요.',
+                    true,
+                  );
+                  return;
+                }
                 await win.destroy();
+              } catch {
+                closing = false;
               }
             }
           });
@@ -261,7 +285,7 @@ export function useWorkspaceSession({
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [flushSave]);
+  }, [flushSave, showNotice]);
 
   const pushRecent = useCallback((loaded: WorkspaceDocument) => {
     setRecent((prev) => {
@@ -288,21 +312,33 @@ export function useWorkspaceSession({
   }, []);
 
   const openWorkspaceDir = useCallback(
-    async (dir: string) => {
+    async (dir: string): Promise<boolean> => {
+      if (docRef.current && conflictsRef.current.length > 0) {
+        showNotice('미해결 편집 충돌이 있습니다. 충돌을 해결한 뒤 다른 공방을 열어 주세요.', true);
+        return false;
+      }
       if (docRef.current && docRevRef.current !== savedRevRef.current) {
-        await flushSave(false);
+        const saved = await flushSave(false);
+        if (!saved) {
+          showNotice('미저장 변경을 저장하지 못해 공방 전환을 중단했습니다.', true);
+          return false;
+        }
       }
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      const prevDir = docRef.current?.workspace_dir;
       const gen = sessionGenRef.current + 1;
       sessionGenRef.current = gen;
       setBusy(true);
       clearError();
       try {
+        if (prevDir && !sameWorkspaceDir(prevDir, dir)) {
+          await closeWorkspaceSession(prevDir).catch(() => {});
+        }
         const loaded = await loadWorkspace(dir);
-        if (sessionGenRef.current !== gen) return;
+        if (sessionGenRef.current !== gen) return false;
         baseDocRef.current = loaded;
         docRef.current = loaded;
         docRevRef.current += 1;
@@ -319,10 +355,12 @@ export function useWorkspaceSession({
         pushRecent(loaded);
         onWorkspaceOpenedRef.current?.(loaded);
         void refreshDiagnosis(loaded.workspace_dir, loaded, gen);
+        return true;
       } catch (err) {
         if (sessionGenRef.current === gen) {
           showNotice(err instanceof Error ? err.message : String(err), true);
         }
+        return false;
       } finally {
         if (sessionGenRef.current === gen) {
           setBusy(false);
@@ -332,9 +370,17 @@ export function useWorkspaceSession({
     [clearError, flushSave, pushRecent, refreshDiagnosis, showNotice],
   );
 
-  const closeWorkspace = useCallback(async () => {
+  const closeWorkspace = useCallback(async (): Promise<boolean> => {
+    if (docRef.current && conflictsRef.current.length > 0) {
+      showNotice('미해결 편집 충돌이 있습니다. 충돌을 해결한 뒤 공방을 닫아 주세요.', true);
+      return false;
+    }
     if (docRef.current && docRevRef.current !== savedRevRef.current) {
-      await flushSave(false);
+      const saved = await flushSave(false);
+      if (!saved) {
+        showNotice('미저장 변경을 저장하지 못해 공방 닫기를 중단했습니다.', true);
+        return false;
+      }
     }
     sessionGenRef.current += 1;
     if (saveTimerRef.current !== null) {
@@ -342,7 +388,11 @@ export function useWorkspaceSession({
       saveTimerRef.current = null;
     }
     const prevDir = docRef.current?.workspace_dir;
-    recordConfirmedServerDoc(null, prevDir);
+    if (prevDir) {
+      void closeWorkspaceSession(prevDir).catch(() => {});
+    } else {
+      recordConfirmedServerDoc(null, prevDir);
+    }
     docRef.current = null;
     baseDocRef.current = null;
     savedRevRef.current = docRevRef.current;
@@ -351,39 +401,49 @@ export function useWorkspaceSession({
     setDiagnosis(null);
     setSaveState('saved');
     onWorkspaceClosedRef.current?.();
-  }, [flushSave]);
+    return true;
+  }, [flushSave, showNotice]);
 
   const applyBackendDocument = useCallback(
-    (diskDoc: WorkspaceDocument, toastOnExternal = false) => {
+    (diskDoc: WorkspaceDocument, toastOnExternal = false): boolean => {
       const gen = sessionGenRef.current;
       const current = docRef.current;
       recordConfirmedServerDoc(diskDoc);
-      if (!current || current.workspace_dir !== diskDoc.workspace_dir) {
+      if (!current || !sameWorkspaceDir(current.workspace_dir, diskDoc.workspace_dir)) {
         baseDocRef.current = diskDoc;
         docRef.current = diskDoc;
         docRevRef.current += 1;
         savedRevRef.current = docRevRef.current;
         setDoc(diskDoc);
         void refreshDiagnosis(diskDoc.workspace_dir, diskDoc, gen);
-        return;
+        return false;
       }
       const res = mergeExternalWorkspace(baseDocRef.current, current, diskDoc);
-      baseDocRef.current = diskDoc;
+      if (res.conflicts.length === 0) {
+        baseDocRef.current = diskDoc;
+      }
       docRef.current = res.merged;
       if (docRevRef.current !== savedRevRef.current && res.updatedLabels.length > 0) {
         docRevRef.current += 1;
       }
       setDoc(res.merged);
       void refreshDiagnosis(diskDoc.workspace_dir, res.merged, gen);
-      if (toastOnExternal && (res.updatedLabels.length > 0 || res.conflicts.length > 0)) {
-        if (res.conflicts.length > 0) {
-          showToast(
-            `외부 변경 병합 완료 (편집 중 충돌 유지: ${res.conflicts.slice(0, 2).join(', ')})`,
-          );
-        } else {
-          showToast(`외부 변경사항을 실시간 반영했습니다 (${res.updatedLabels.join(', ')})`);
+      if (res.conflicts.length > 0) {
+        if (saveTimerRef.current !== null) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
         }
+        if (toastOnExternal) {
+          showToast(
+            `외부 편집 충돌 감지 (${res.conflicts.slice(0, 2).join(', ')}) — 디스크 보호를 위해 자동 덮어쓰기를 중단합니다.`,
+          );
+        }
+        return true;
       }
+      if (toastOnExternal && res.updatedLabels.length > 0) {
+        showToast(`외부 변경사항을 실시간 반영했습니다 (${res.updatedLabels.join(', ')})`);
+      }
+      return false;
     },
     [refreshDiagnosis, showToast],
   );
@@ -393,14 +453,20 @@ export function useWorkspaceSession({
       const gen = sessionGenRef.current;
       const current = docRef.current;
       if (!current) return;
-      const fresh =
-        changedPaths && changedPaths.length > 0
-          ? await reloadWorkspacePaths(current.workspace_dir, changedPaths)
-          : await loadWorkspace(current.workspace_dir);
+      const dirtyPaths = computeDirtyPaths(baseDocRef.current, current);
+      const fresh = await reloadWorkspacePaths(
+        current.workspace_dir,
+        changedPaths ?? [],
+        undefined,
+        dirtyPaths,
+      );
       if (sessionGenRef.current !== gen) return;
-      applyBackendDocument(fresh, false);
+      const hasConflicts = applyBackendDocument(fresh, false);
+      if (hasConflicts) {
+        void flushSave(false);
+      }
     },
-    [applyBackendDocument],
+    [applyBackendDocument, flushSave],
   );
 
   const syncBackendDocument = useCallback(
@@ -437,56 +503,95 @@ export function useWorkspaceSession({
       const gen = sessionGenRef.current;
       setBusy(true);
       try {
-        const fresh = await reloadWorkspacePaths(current.workspace_dir, paths, paths);
+        const accepted = new Set(paths.map((p) => p.replace(/\\/g, '/').replace(/^\/+/, '')));
+        const remainingDirty = computeDirtyPaths(baseDocRef.current, current).filter(
+          (p) => !accepted.has(p),
+        );
+        const fresh = await reloadWorkspacePaths(
+          current.workspace_dir,
+          paths,
+          paths,
+          remainingDirty,
+        );
         if (sessionGenRef.current !== gen) return;
-        const accepted = new Set(paths);
         const remaining = conflictsRef.current.filter((c) => !accepted.has(c.path));
-        baseDocRef.current = fresh;
-        docRef.current = fresh;
+        const merged = mergeAcceptedDiskPaths(current, fresh, paths);
+        const nextBase = baseDocRef.current
+          ? mergeAcceptedDiskPaths(baseDocRef.current, fresh, paths)
+          : fresh;
+        baseDocRef.current = nextBase;
+        docRef.current = merged;
         recordConfirmedServerDoc(fresh);
-        if (remaining.length === 0) {
+        const stillDirty = computeDirtyPaths(nextBase, merged).length > 0;
+        if (remaining.length > 0) {
+          setSaveState('conflict');
+        } else if (stillDirty) {
+          docRevRef.current += 1;
+          setSaveState('dirty');
+        } else {
           docRevRef.current += 1;
           savedRevRef.current = docRevRef.current;
           setSaveState('saved');
         }
         setConflicts(remaining);
-        setDoc(fresh);
-        void refreshDiagnosis(fresh.workspace_dir, fresh, gen);
+        setDoc(merged);
+        void refreshDiagnosis(merged.workspace_dir, merged, gen);
         showToast(`선택한 충돌 ${paths.length}건에 디스크 버전을 채택했습니다.`);
+        if (remaining.length === 0 && stillDirty) {
+          void flushSave(false);
+        }
       } catch (err) {
         showNotice(err instanceof Error ? err.message : String(err), true);
       } finally {
         setBusy(false);
       }
     },
-    [refreshDiagnosis, showNotice, showToast],
+    [flushSave, refreshDiagnosis, showNotice, showToast],
   );
 
   useEffect(() => {
     let active = true;
-    let cleanup = () => {};
-    subscribeExternalChanges((changedDir, changedPaths) => {
+    let cleanup: (() => void) | null = null;
+    void subscribeExternalChanges((changedDir, changedPaths) => {
       if (!active || !docRef.current) return;
-      if (docRef.current.workspace_dir !== changedDir) return;
+      if (!sameWorkspaceDir(docRef.current.workspace_dir, changedDir)) return;
       const gen = sessionGenRef.current;
-      const req =
-        changedPaths && changedPaths.length > 0
-          ? reloadWorkspacePaths(changedDir, changedPaths)
-          : loadWorkspace(changedDir);
-      void req
-        .then((diskDoc) => {
-          if (!active || sessionGenRef.current !== gen || !docRef.current) return;
-          applyBackendDocument(diskDoc, true);
-        })
-        .catch(() => {});
+      const runReload = async (): Promise<boolean> => {
+        if (!active || sessionGenRef.current !== gen || !docRef.current) return true;
+        const current = docRef.current;
+        if (!sameWorkspaceDir(current.workspace_dir, changedDir)) return true;
+        const dirtyPaths = computeDirtyPaths(baseDocRef.current, current);
+        try {
+          const diskDoc = await reloadWorkspacePaths(
+            current.workspace_dir,
+            changedPaths ?? [],
+            undefined,
+            dirtyPaths,
+          );
+          if (!active || sessionGenRef.current !== gen || !docRef.current) return true;
+          const hasConflicts = applyBackendDocument(diskDoc, true);
+          if (hasConflicts) {
+            void flushSave(false);
+          }
+        } catch {
+          // ignore transient reload errors from external writes
+        }
+        return true;
+      };
+      const nextPromise = saveChainRef.current.then(runReload, runReload);
+      saveChainRef.current = nextPromise;
     }).then((fn) => {
-      cleanup = fn;
+      if (!active) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
     });
     return () => {
       active = false;
-      cleanup();
+      cleanup?.();
     };
-  }, [applyBackendDocument]);
+  }, [applyBackendDocument, flushSave]);
 
   const mutateDoc = useCallback(
     (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => {

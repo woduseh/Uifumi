@@ -184,7 +184,7 @@ export function useUimoriSync({
       cfg: UimoriConfig,
       item: UimoriLibraryItem,
       targetDir: string,
-      openWorkspaceDir: (dir: string) => Promise<void>,
+      openWorkspaceDir: (dir: string) => Promise<unknown>,
     ) => {
       setBusy(true);
       clearError();

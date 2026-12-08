@@ -604,12 +604,21 @@ fn expand_js_replacement<'t, C: CapturesAccess<'t>>(
     out
 }
 
+const MAX_REGEX_REPLACE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn max_replace_budget(input_len: usize) -> usize {
+    input_len
+        .saturating_mul(16)
+        .clamp(MAX_REGEX_REPLACE_OUTPUT_BYTES, 16 * 1024 * 1024)
+}
+
 fn replace_js_style_fast(
     re: &regex::Regex,
     text: &str,
     replacement: &str,
     global: bool,
 ) -> String {
+    let budget = max_replace_budget(text.len());
     if !global {
         let Some(caps) = re.captures(text) else {
             return text.to_string();
@@ -635,7 +644,12 @@ fn replace_js_style_fast(
             continue;
         };
         out.push_str(&text[last_end..m.start()]);
-        out.push_str(&expand_js_replacement(replacement, text, &caps));
+        let piece = expand_js_replacement(replacement, text, &caps);
+        if out.len().saturating_add(piece.len()) > budget {
+            out.push_str(&text[m.start()..]);
+            return out;
+        }
+        out.push_str(&piece);
         last_end = m.end();
     }
     out.push_str(&text[last_end..]);
@@ -648,6 +662,7 @@ pub fn replace_js_style(
     replacement: &str,
     global: bool,
 ) -> String {
+    let budget = max_replace_budget(text.len());
     if !global {
         let Ok(Some(caps)) = re.captures(text) else {
             return text.to_string();
@@ -672,7 +687,12 @@ pub fn replace_js_style(
             continue;
         };
         out.push_str(&text[last_end..m.start()]);
-        out.push_str(&expand_js_replacement(replacement, text, &caps));
+        let piece = expand_js_replacement(replacement, text, &caps);
+        if out.len().saturating_add(piece.len()) > budget {
+            out.push_str(&text[m.start()..]);
+            return out;
+        }
+        out.push_str(&piece);
         last_end = m.end();
     }
     out.push_str(&text[last_end..]);

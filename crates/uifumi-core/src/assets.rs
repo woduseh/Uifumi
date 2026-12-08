@@ -1,5 +1,5 @@
 use crate::{
-    codec_charx::{detect_magic_ext, sanitize_rel_path},
+    codec_charx::{detect_magic_ext, sanitize_ext, sanitize_rel_path},
     refactor::{rewrite_asset_refs_in_workspace, AssetRefReplacement, AssetRenameReport},
     workspace::{
         load_workspace, read_raw_sidecar, sanitize_slug, save_workspace, scan_assets, write_atomic,
@@ -245,7 +245,12 @@ fn optimize_assets_webp_disk_only(
             continue;
         }
         write_atomic(&new_path, &new_bytes)?;
-        let _ = fs::remove_file(&full_path);
+        if let Err(err) = fs::remove_file(&full_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                let _ = fs::remove_file(&new_path);
+                return Err(err.into());
+            }
+        }
         let new_rel = asset
             .path
             .rsplit_once('.')
@@ -616,8 +621,7 @@ fn write_imported_asset(
     let orig_ext = p
         .extension()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
+        .and_then(sanitize_ext)
         .unwrap_or_else(|| detect_magic_ext(raw_bytes).to_string());
 
     let (final_bytes, final_ext, saved) =
@@ -704,8 +708,7 @@ pub fn import_asset_files_with_options(
             let orig_ext = Path::new(fname)
                 .extension()
                 .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase())
+                .and_then(sanitize_ext)
                 .unwrap_or_else(|| detect_magic_ext(&bytes).to_string());
             let (final_bytes, final_ext, saved) =
                 maybe_convert_to_webp(&bytes, &orig_ext, convert_webp, lossless);
