@@ -285,7 +285,7 @@ fn main() {
     let sim_req = SimulateRequest {
         message: "keyword_42 alias_15 city_3".into(),
         mode: "editdisplay".into(),
-        user_name: "Jaeyeon".into(),
+        user_name: "Alex".into(),
         ..Default::default()
     };
     let t = Instant::now();
