@@ -2,7 +2,7 @@ mod host_api;
 
 use crate::{
     lua_analysis::registers_lua_callbacks,
-    simulate::cbs_eval::format_number,
+    simulate::{cbs_eval::format_number, SimChatMessage, SimulationState},
     workspace::{rebuild_triggers, LuaTriggerItem, WorkspaceDocument},
 };
 use mlua::{
@@ -36,9 +36,12 @@ pub struct TriggerTrace {
 
 #[derive(Default)]
 pub(super) struct LuaHostState {
+    pub simulation: SimulationState,
     pub char_name: String,
     pub user_name: String,
     pub description: String,
+    pub personality: String,
+    pub scenario: String,
     pub first_message: String,
     pub background_html: String,
     pub global_note: String,
@@ -368,10 +371,47 @@ pub fn run_sandboxed_lua_with_history(
     user_message: &str,
     input_text: &str,
     user_name: &str,
+    vars: BTreeMap<String, String>,
+    toggles: &BTreeMap<String, String>,
+    chat_history: &[SimChatMessage],
+) -> LuaRunOutput {
+    run_lua_turn(
+        doc,
+        LuaTurn {
+            event,
+            user_message,
+            input_text,
+            user_name,
+            chat_history,
+        },
+        vars,
+        toggles,
+        &mut SimulationState::new(None),
+    )
+}
+
+pub(crate) struct LuaTurn<'a> {
+    pub event: &'a str,
+    pub user_message: &'a str,
+    pub input_text: &'a str,
+    pub user_name: &'a str,
+    pub chat_history: &'a [SimChatMessage],
+}
+
+pub(crate) fn run_lua_turn(
+    doc: &WorkspaceDocument,
+    turn: LuaTurn<'_>,
     mut vars: BTreeMap<String, String>,
     toggles: &BTreeMap<String, String>,
-    chat_history: &[crate::simulate::SimChatMessage],
+    simulation: &mut SimulationState,
 ) -> LuaRunOutput {
+    let LuaTurn {
+        event,
+        user_message,
+        input_text,
+        user_name,
+        chat_history,
+    } = turn;
     let mut messages = Vec::new();
     if !chat_history.is_empty() {
         for msg in chat_history {
@@ -451,9 +491,12 @@ pub fn run_sandboxed_lua_with_history(
     }
 
     let state = LuaHostState {
+        simulation: *simulation,
         char_name: doc.manifest.name.clone(),
         user_name: user_name.to_string(),
         description: doc.description.clone(),
+        personality: doc.personality.clone(),
+        scenario: doc.scenario.clone(),
         first_message: doc.first_message.clone(),
         background_html: doc.background_html.clone(),
         global_note: doc.global_note.clone(),
@@ -467,6 +510,9 @@ pub fn run_sandboxed_lua_with_history(
 
     let (final_state, run_res) =
         execute_vm(&runnable_chunks, event, user_message, input_text, state);
+    if run_res.is_ok() {
+        *simulation = final_state.simulation;
+    }
     match run_res {
         Ok(next_text) => LuaRunOutput {
             text: next_text,
@@ -644,6 +690,17 @@ fn run_vm_body(
 ) -> Result<String, String> {
     harden_lua_globals(lua).map_err(|e| e.to_string())?;
     host_api::register_risu_host_api(lua).map_err(|e| e.to_string())?;
+    let simulation = host_api::state_ref(lua).map_err(|e| e.to_string())?.simulation;
+    let random_state: Function = lua
+        .load(include_str!("runtime.lua"))
+        .set_mode(ChunkMode::Text)
+        .set_name("uifumi:runtime")
+        .call((
+            simulation.seed as i64,
+            simulation.lua_rng as i64,
+            simulation.unix_time,
+        ))
+        .map_err(|e| e.to_string())?;
 
     let prelude = r#"
 __callbacks = { editRequest = {}, editDisplay = {}, editInput = {}, editOutput = {} }
@@ -751,6 +808,8 @@ end
         }
     }
 
+    let next_rng: i64 = random_state.call(()).map_err(|e| e.to_string())?;
+    host_api::state_mut(lua).map_err(|e| e.to_string())?.simulation.lua_rng = next_rng as u64;
     Ok(current_text)
 }
 

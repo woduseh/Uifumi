@@ -1,0 +1,15 @@
+# 우이후미 코드 지도
+
+Rust 경로는 `crates/uifumi-core/src/` 기준입니다. 수정할 동작이 어느 진입점에서 시작되는지 먼저 확인하세요.
+
+| 작업 | 책임과 확인할 테스트 |
+|---|---|
+| CLI · MCP · Studio | CLI는 `crates/uifumi-cli/src/main.rs`, MCP는 같은 폴더의 `mcp.rs`에서 `ops.rs`로 연결합니다. Studio는 Tauri와 개발용 HTTP 브리지가 `session.rs`를 공유합니다. 외부 동작은 CLI의 `tests/workspace_safety.rs`, `tests/mcp_stdio.rs`에서 확인합니다. |
+| 평문 편집 | `workspace/load.rs`로 읽고 `store.rs`가 편집 전 문서와 디스크 기준을 보관합니다. `workspace/materialize.rs`는 문서 간 차이로 쓰기 대상을 결정하고 실제 파일을 기준으로 충돌을 검사합니다. 수동 YAML과 미인식 파일 보존은 `tests/targeted_save.rs`에서 검증합니다. |
+| 에셋 변경 | `assets.rs`에서 작업을 검증하고 `refactor.rs`가 본문 참조를 변경합니다. 에셋·원문·메타데이터가 함께 저장돼야 합니다. 실패 복구는 `tests/asset_changes.rs`에서 확인합니다. |
+| 아카이브 | `codec_*.rs`는 바이너리 형식, `workspace/{unpack,pack,residual}.rs`는 원본 필드의 평문 노출과 잔여 정보 보존을 담당합니다. `doctor.rs`는 왕복, `diff.rs`는 두 대상 비교입니다. `tests/charx_metadata.rs`는 독립적으로 만든 ZIP을 사용합니다. |
+| 시뮬레이션 | `simulate/mod.rs`, `simulate/cbs_eval.rs`, `lua_eval/`에서 실행합니다. `test_runner.rs`는 턴 사이 상태를 이어갑니다. `tests/simulation_parity.rs`는 로컬 Uimori 런타임과 비교한 사례를 담습니다. 정적 진단은 `diagnose.rs`, `diagnose_rules.rs`, `lua_analysis.rs`에서 별도로 확인하세요. |
+| 서재 | `uimori/mod.rs`에서 연결 유무와 등록 방식을 결정합니다. `sync_content.rs`, `sync_preset.rs`는 연결 리비전을 검증한 뒤 같은 리비전으로 저장합니다. 모의 서버 테스트가 같은 모듈에 있습니다. |
+| Studio | `web/hooks/useWorkspaceSession.ts`는 편집과 저장, `useUimoriSync.ts`는 원격 반영을 관리합니다. `web/components/__tests__/hardening-ui.test.tsx`에서 지연 응답과 종료를 검증합니다. Rust DTO 변경 시 `ts_contract.rs`로 `web/lib/generated-types.ts`를 갱신하세요. |
+
+코어의 통합 테스트는 `crates/uifumi-core/tests/`에 있습니다. 실제 작품을 검증할 때 변경 작업은 임시 복사본에서 수행하세요. 실행 중 I/O 실패 복구의 범위에는 정전이나 프로세스 강제 종료가 포함되지 않습니다.

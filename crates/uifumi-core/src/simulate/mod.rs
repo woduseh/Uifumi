@@ -7,18 +7,47 @@ pub(crate) use lore_decorators::{parse_lore_decorators, LoreDecorators, ParsedLo
 use crate::{
     cbs::{normalize_fn, parse_cbs_cst, CbsNode},
     codec_charx::normalize_regex_type,
-    lua_eval::{run_sandboxed_lua_with_history, TriggerTrace},
+    lua_eval::{run_lua_turn, LuaTurn, TriggerTrace},
     workspace::{load_workspace, ArtifactKind, LorebookItem, RegexItem, WorkspaceDocument},
     Result,
 };
-use cbs_eval::{eval_cbs_text_with_env, eval_cbs_text_with_temp, splitmix64, CbsEnv};
+use cbs_eval::{eval_cbs_text_with_env, splitmix64, CbsEnv};
 use fancy_regex::RegexBuilder as FancyRegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{Arc, OnceLock, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SimulationState {
+    pub seed: u64,
+    pub unix_time: u64,
+    pub cbs_counter: u64,
+    pub lua_rng: u64,
+}
+
+impl SimulationState {
+    pub fn new(seed: Option<u64>) -> Self {
+        const REPLAY_EPOCH: u64 = 946_684_800; // 2000-01-01 00:00:00 UTC
+        if let Some(seed) = seed {
+            return Self {
+                seed,
+                unix_time: REPLAY_EPOCH,
+                lua_rng: seed,
+                cbs_counter: 0,
+            };
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        Self {
+            unix_time: now.as_secs(),
+            lua_rng: now.as_nanos() as u64,
+            ..Self::default()
+        }
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -721,14 +750,24 @@ pub fn simulate_single_regex(
         toggles.insert(k.clone(), v.clone());
     }
 
-    let first_pass = eval_cbs_text_with_temp(
-        sample_text,
-        &doc.manifest.name,
-        user_name,
-        &mut vars,
-        &mut temp_vars,
-        &toggles,
-    );
+    let mut state = SimulationState::new(None);
+    let mut expand = |text: &str| {
+        eval_cbs_text_with_env(
+            text,
+            CbsEnv {
+                char_desc: &doc.description,
+                first_message: &doc.first_message,
+                global_note: &doc.global_note,
+                personality: &doc.personality,
+                scenario: &doc.scenario,
+                ..CbsEnv::new(&doc.manifest.name, user_name, &mut state)
+            },
+            &mut vars,
+            &mut temp_vars,
+            &toggles,
+        )
+    };
+    let first_pass = expand(sample_text);
     if rule.in_pattern.is_empty() {
         return Ok(first_pass);
     }
@@ -740,14 +779,7 @@ pub fn simulate_single_regex(
     let re = compile_cached_regex(&rule.in_pattern, effective_flag)
         .map_err(|e| format!("정규식 오류: {e}"))?;
     let replaced = re.replace_js_style(&first_pass, &rule.out_pattern, is_global);
-    Ok(eval_cbs_text_with_temp(
-        &replaced,
-        &doc.manifest.name,
-        user_name,
-        &mut vars,
-        &mut temp_vars,
-        &toggles,
-    ))
+    Ok(expand(&replaced))
 }
 
 pub fn simulate_workspace(workspace_dir: &Path, req: &SimulateRequest) -> Result<SimulateResult> {
@@ -1295,6 +1327,14 @@ fn collect_unexpanded_cbs(
 }
 
 pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> SimulateResult {
+    simulate_turn(doc, req, &mut SimulationState::new(req.seed))
+}
+
+pub(crate) fn simulate_turn(
+    doc: &WorkspaceDocument,
+    req: &SimulateRequest,
+    state: &mut SimulationState,
+) -> SimulateResult {
     let mut vars = parse_default_vars(&doc.variables);
     for (k, v) in &req.variables {
         vars.insert(k.clone(), v.clone());
@@ -1325,17 +1365,16 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
     };
     let ai_model = doc.manifest.ai_model.as_deref().unwrap_or("");
     let max_context = doc.manifest.max_context.unwrap_or(0);
-    let seed = req.seed.unwrap_or(0);
-    let mut call_counter = 0u64;
+    let seed = state.seed;
 
     macro_rules! eval_cbs {
         ($src:expr, $vars_ref:expr, $temp_ref:expr, $slot:expr) => {
             eval_cbs_text_with_env(
                 $src,
                 CbsEnv {
-                    char_name: &doc.manifest.name,
-                    user_name: &req.user_name,
                     char_desc: &doc.description,
+                    personality: &doc.personality,
+                    scenario: &doc.scenario,
                     persona,
                     first_message: first_msg_str,
                     example_message: &doc.example_message,
@@ -1349,8 +1388,7 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
                     chat_history: &req.chat_history,
                     current_message: &req.message,
                     default_slot: $slot,
-                    seed,
-                    call_counter: &mut call_counter,
+                    ..CbsEnv::new(&doc.manifest.name, &req.user_name, state)
                 },
                 $vars_ref,
                 $temp_ref,
@@ -1402,16 +1440,18 @@ pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> Simu
 
     let (after_lua, lua_logs, trigger_traces, lua_error) =
         if req.run_lua && (!doc.lua_triggers.is_empty() || !doc.trigger_scripts.is_empty()) {
-            let ev = req.lua_event.as_deref().unwrap_or(&req.mode);
-            let lua_out = run_sandboxed_lua_with_history(
+            let lua_out = run_lua_turn(
                 doc,
-                ev,
-                &req.message,
-                &before_text,
-                &req.user_name,
+                LuaTurn {
+                    event: req.lua_event.as_deref().unwrap_or(&req.mode),
+                    user_message: &req.message,
+                    input_text: &before_text,
+                    user_name: &req.user_name,
+                    chat_history: &req.chat_history,
+                },
                 vars,
                 &toggles,
-                &req.chat_history,
+                state,
             );
             vars = lua_out.vars;
             (lua_out.text, lua_out.logs, lua_out.traces, lua_out.error)
