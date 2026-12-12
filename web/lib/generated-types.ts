@@ -17,6 +17,7 @@ export interface AssetDimension {
 }
 
 export interface AssetEntry {
+  aliases?: string[];
   path: string;
   name: string;
   ext: string;
@@ -576,6 +577,8 @@ export interface WorkspaceDirParams {
 }
 
 export interface WorkspaceDocument {
+  scenario?: string;
+  personality?: string;
   workspace_dir: string;
   kind: ArtifactKind;
   manifest: WorkspaceManifest;

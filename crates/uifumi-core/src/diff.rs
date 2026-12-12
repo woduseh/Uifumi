@@ -1,13 +1,12 @@
 use crate::{
-    sha256_hex,
-    workspace::{load_workspace, materialize_workspace_files, unpack_to_dir, ArtifactKind},
+    sha256_file_hex, sha256_hex,
+    workspace::{load_raw_sidecar, load_workspace, materialize_workspace_files, unpack_to_dir, ArtifactKind},
     Result, UifumiError,
 };
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -70,13 +69,30 @@ fn load_normalized(target: &Path) -> Result<NormalizedTarget> {
     let workspace_dir = _stage.as_ref().map(|g| g.path()).unwrap_or(target);
 
     let doc = load_workspace(workspace_dir)?;
-    let text_files = materialize_workspace_files(&doc)?;
+    let raw = load_raw_sidecar(workspace_dir)?;
+    let mut text_files = materialize_workspace_files(&doc)?;
+    text_files.insert(
+        ".uifumi/raw.json".to_string(),
+        serde_json::to_vec_pretty(&raw.diff_metadata(&doc))?,
+    );
     let mut asset_hashes = BTreeMap::new();
     for a in &doc.assets {
         let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if let Ok(bytes) = fs::read(&full) {
-            asset_hashes.insert(a.path.clone(), (sha256_hex(&bytes), bytes.len() as u64));
-        }
+        asset_hashes.insert(a.path.clone(), (sha256_file_hex(&full)?, a.size_bytes));
+    }
+    for extra in raw.charx_extras() {
+        let file = extra?;
+        asset_hashes.insert(
+            format!("extra:{}", file.path),
+            (sha256_hex(&file.data), file.data.len() as u64),
+        );
+    }
+    for (i, embedded) in raw.embedded_assets().enumerate() {
+        let bytes = embedded?;
+        asset_hashes.insert(
+            format!("module.risum[{i}]"),
+            (sha256_hex(&bytes), bytes.len() as u64),
+        );
     }
     Ok(NormalizedTarget {
         kind: doc.kind,
@@ -273,6 +289,7 @@ pub fn format_diff_report_text(report: &DiffReport) -> String {
 mod tests {
     use super::*;
     use crate::workspace::{init_workspace, pack_from_dir, save_workspace, LorebookItem};
+    use std::fs;
 
     #[test]
     fn diffs_two_charx_archives_detecting_lore_edit_and_added_asset() {

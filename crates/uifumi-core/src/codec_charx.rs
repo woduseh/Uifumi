@@ -556,6 +556,17 @@ fn find_zip_start(buf: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
+fn unique_asset_path(name: &str, seen: &mut HashSet<String>) -> Result<String> {
+    let safe = sanitize_rel_path(name)?;
+    if !safe.starts_with("assets/") {
+        return Err(UifumiError::Format(format!("허용되지 않은 에셋 경로입니다: {safe}")));
+    }
+    if !seen.insert(safe.to_lowercase()) {
+        return Err(UifumiError::Format(format!("대소문자를 구분하지 않는 에셋 경로 충돌: {safe}")));
+    }
+    Ok(safe)
+}
+
 pub fn parse_charx_bytes(buf: &[u8]) -> Result<CharxArchive> {
     let start = find_zip_start(buf);
     let cursor = Cursor::new(&buf[start..]);
@@ -575,6 +586,7 @@ pub fn parse_charx_bytes(buf: &[u8]) -> Result<CharxArchive> {
         )));
     }
 
+    let mut seen_assets = HashSet::new();
     let mut total_bytes: u64 = 0;
     for idx in 0..zip.len() {
         let entry = zip.by_index(idx)?;
@@ -605,8 +617,8 @@ pub fn parse_charx_bytes(buf: &[u8]) -> Result<CharxArchive> {
             module_json = Some(parsed.module_json);
             risum_assets = parsed.assets;
         } else if name.starts_with("assets/") {
-            let safe = sanitize_rel_path(&name)?;
-            assets.push(CharxAsset { path: safe, data });
+            let path = unique_asset_path(&name, &mut seen_assets)?;
+            assets.push(CharxAsset { path, data });
         } else if name.starts_with("x_meta/") && name.ends_with(".json") {
             let safe = sanitize_rel_path(&name)?;
             let meta_key = safe
@@ -735,23 +747,36 @@ pub fn parse_png_card(buf: &[u8]) -> Result<CharxArchive> {
     let json_bytes = B64
         .decode(raw_b64.trim())
         .map_err(|e| UifumiError::Format(format!("PNG 카드 Base64 디코드 실패: {e}")))?;
-    let card = normalize_imported_card(serde_json::from_slice(&json_bytes)?)?;
+    let mut card = normalize_imported_card(serde_json::from_slice(&json_bytes)?)?;
 
     let mut assets = vec![CharxAsset {
         path: "assets/icon/main.png".to_string(),
         data: buf.to_vec(),
     }];
+    // RisuAI characterCards.ts stores PNG image references as ccdefault: and __asset:<index>.
+    let mut references = HashMap::from([("ccdefault:".to_owned(), 0)]);
     for (k, v) in chunks {
-        if let Some(idx_str) = k.strip_prefix("chara-ext-asset_:") {
-            if let Ok(bytes) = B64.decode(v.trim()) {
-                let ext = detect_magic_ext(&bytes);
-                assets.push(CharxAsset {
-                    path: format!("assets/other/png_asset_{idx_str}.{ext}"),
-                    data: bytes,
-                });
+        if let Some(index) = k.strip_prefix("chara-ext-asset_") {
+            let index = index.strip_prefix(':').unwrap_or(index);
+            let bytes = B64.decode(v.trim()).map_err(|e| {
+                UifumiError::Format(format!("PNG 에셋 {index} Base64 디코드 실패: {e}"))
+            })?;
+            let ext = detect_magic_ext(&bytes);
+            references.insert(format!("__asset:{index}"), assets.len());
+            assets.push(CharxAsset {
+                path: sanitize_rel_path(&format!("assets/other/png_asset_{index}.{ext}"))?,
+                data: bytes,
+            });
+        }
+    }
+    if let Some(entries) = card.pointer_mut("/data/assets").and_then(Value::as_array_mut) {
+        for entry in entries {
+            if let Some(&index) = entry["uri"].as_str().and_then(|uri| references.get(uri)) {
+                entry["uri"] = Value::String(format!("embeded://{}", assets[index].path));
             }
         }
     }
+    reconcile_card_assets(&mut card, &assets);
 
     Ok(CharxArchive {
         card,
@@ -1009,7 +1034,7 @@ pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Resul
     let mut x_meta: BTreeMap<String, Value> = BTreeMap::new();
     let mut extra_entries: Vec<CharxAsset> = Vec::new();
     let mut asset_jobs: Vec<(usize, String)> = Vec::new();
-    let mut seen_asset_slot: HashMap<String, usize> = HashMap::new();
+    let mut seen_assets = HashSet::new();
     let total_extracted = AtomicU64::new(0);
 
     for idx in 0..zip.len() {
@@ -1019,19 +1044,8 @@ pub fn extract_charx_file_streaming(src_path: &Path, target_dir: &Path) -> Resul
         }
         let name = normalize_zip_path(entry.name());
         if name.starts_with("assets/") {
-            let safe = sanitize_rel_path(&name)?;
-            if !safe.starts_with("assets/") {
-                return Err(UifumiError::Format(format!(
-                    "허용되지 않은 에셋 경로입니다: {safe}"
-                )));
-            }
-            let dedup_key = safe.to_ascii_lowercase();
-            if let Some(&slot) = seen_asset_slot.get(&dedup_key) {
-                asset_jobs[slot] = (idx, safe);
-            } else {
-                seen_asset_slot.insert(dedup_key, asset_jobs.len());
-                asset_jobs.push((idx, safe));
-            }
+            let safe = unique_asset_path(&name, &mut seen_assets)?;
+            asset_jobs.push((idx, safe));
             continue;
         }
 
@@ -1202,14 +1216,7 @@ pub fn build_charx_streaming_to_writer<W: Write + Seek>(
     }
 
     let mut card_copy = card.clone();
-    let stubs: Vec<CharxAsset> = asset_files
-        .iter()
-        .map(|(rel, _)| CharxAsset {
-            path: rel.clone(),
-            data: Vec::new(),
-        })
-        .collect();
-    reconcile_card_assets(&mut card_copy, &stubs);
+    reconcile_card_asset_paths(&mut card_copy, asset_files.iter().map(|(rel, _)| rel.as_str()));
     let card_bytes = serde_json::to_vec_pretty(&card_copy)?;
     zip.start_file("card.json", deflated)?;
     zip.write_all(&card_bytes)?;
@@ -1266,41 +1273,85 @@ pub fn build_charx_streaming_to_writer<W: Write + Seek>(
 }
 
 pub(crate) fn resolve_local_asset_path(uri: &str) -> Option<String> {
-    if let Some(rest) = uri
-        .strip_prefix("embeded://")
-        .or_else(|| uri.strip_prefix("embedded://"))
-    {
-        return Some(normalize_zip_path(rest));
+    let local = match uri.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("embeded") || scheme.eq_ignore_ascii_case("embedded") =>
+        {
+            rest
+        }
+        None if uri.starts_with("assets/") => uri,
+        _ => return None,
+    };
+    Some(normalize_zip_path(local))
+}
+
+pub(crate) fn update_asset_bindings(card: &mut Value, old_path: &str, new_path: Option<&str>) -> bool {
+    let Some(entries) = card.pointer_mut("/data/assets").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if new_path == Some(old_path) {
+        return false;
     }
-    if uri.starts_with("assets/") {
-        return Some(normalize_zip_path(uri));
-    }
-    None
+    let old = Path::new(old_path);
+    let mut updated = false;
+    entries.retain_mut(|entry| {
+        let Some(uri) = entry.get("uri").and_then(Value::as_str) else {
+            return true;
+        };
+        if resolve_local_asset_path(uri).as_deref() != Some(old_path) {
+            return true;
+        }
+        updated = true;
+        let Some(new_path) = new_path else {
+            return false;
+        };
+        let new = Path::new(new_path);
+        entry["uri"] = Value::String(match uri.split_once("://") {
+            Some((scheme, _)) => format!("{scheme}://{new_path}"),
+            None => new_path.to_string(),
+        });
+        if old.extension() != new.extension() {
+            entry["ext"] = json!(new.extension().and_then(|ext| ext.to_str()).unwrap_or(""));
+        }
+        let main_icon = entry["type"] == "icon" && entry["name"] == "main";
+        if let Some(name) = entry.get("name").and_then(Value::as_str).filter(|_| !main_icon) {
+            // Only aliases derived from the old filename follow the file on rename.
+            if Some(name) == old.file_stem().and_then(|s| s.to_str()) {
+                entry["name"] = json!(new.file_stem().and_then(|s| s.to_str()));
+            } else if Some(name) == old.file_name().and_then(|s| s.to_str()) {
+                entry["name"] = json!(new.file_name().and_then(|s| s.to_str()));
+            }
+        }
+        true
+    });
+    updated
 }
 
 pub(crate) fn reconcile_card_assets(card: &mut Value, assets: &[CharxAsset]) {
-    let actual_paths: HashSet<String> = assets.iter().map(|a| normalize_zip_path(&a.path)).collect();
+    reconcile_card_asset_paths(card, assets.iter().map(|a| a.path.as_str()));
+}
+
+pub(crate) fn reconcile_card_asset_paths<'a>(
+    card: &mut Value,
+    paths: impl Iterator<Item = &'a str> + Clone,
+) {
+    let actual_paths: HashSet<String> = paths.clone().map(normalize_zip_path).collect();
 
     let Some(data) = card.get_mut("data").and_then(|v| v.as_object_mut()) else {
         return;
     };
 
-    let existing_list = data
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut filtered: Vec<Value> = existing_list
-        .into_iter()
-        .filter(|entry| {
-            let uri = entry.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-            match resolve_local_asset_path(uri) {
-                Some(local) => actual_paths.contains(&local),
-                None => true,
-            }
-        })
-        .collect();
+    let mut filtered = match data.remove("assets") {
+        Some(Value::Array(rows)) => rows,
+        _ => Vec::new(),
+    };
+    filtered.retain(|entry| {
+        let uri = entry.get("uri").and_then(Value::as_str).unwrap_or("");
+        match resolve_local_asset_path(uri) {
+            Some(local) if local.starts_with("assets/") => actual_paths.contains(&local),
+            _ => true,
+        }
+    });
 
     let covered_paths: HashSet<String> = filtered
         .iter()
@@ -1313,8 +1364,8 @@ pub(crate) fn reconcile_card_assets(card: &mut Value, assets: &[CharxAsset]) {
             && e.get("name").and_then(|v| v.as_str()) == Some("main")
     });
 
-    for asset in assets {
-        let norm = normalize_zip_path(&asset.path);
+    for path in paths {
+        let norm = normalize_zip_path(path);
         if covered_paths.contains(&norm) {
             continue;
         }
@@ -1361,6 +1412,56 @@ mod tests {
         chunk.extend_from_slice(&payload);
         chunk.extend_from_slice(&[0u8; 4]);
         chunk
+    }
+
+    #[test]
+    fn png_embedded_references_become_charx_paths_without_renaming_aliases() {
+        let card = json!({
+            "spec": "chara_card_v3", "spec_version": "3.0",
+            "data": {
+                "name": "Test", "description": "", "first_mes": "{{img::smile}}",
+                "assets": [
+                    {"type":"icon", "name":"main", "ext":"png", "uri":"ccdefault:"},
+                    {"type":"emotion", "name":"smile", "ext":"gif", "uri":"__asset:9"}
+                ]
+            }
+        });
+        let mut png = PNG_MAGIC.to_vec();
+        png.extend(make_png_text_chunk("ccv3", &B64.encode(card.to_string())));
+        png.extend(make_png_text_chunk("chara-ext-asset_:9", &B64.encode(b"GIF89a")));
+        let archive = parse_png_card(&png).unwrap();
+        let packed = parse_charx_bytes(&build_charx_bytes(&archive).unwrap()).unwrap();
+        let entries = packed.card["data"]["assets"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["uri"], "embeded://assets/icon/main.png");
+        assert_eq!(entries[1]["uri"], "embeded://assets/other/png_asset_9.gif");
+        assert_eq!(entries[1]["name"], "smile");
+        assert_eq!(entries[1]["type"], "emotion");
+    }
+
+    #[test]
+    fn updates_bindings_for_local_aliases_without_changing_main_icon_or_remote_entries() {
+        let mut card = json!({"data":{"assets":[
+            {"type":"icon", "name":"main", "uri":"embeded://assets/icon/main.png"},
+            {"type":"emotion", "name":"main.png", "uri":"embedded://assets/icon/main.png"},
+            {"type":"emotion", "name":"main", "uri":"assets/icon/main.png"},
+            {"type":"emotion", "name":"smile", "uri":"assets/icon/main.png", "ext":"png"},
+            {"type":"emotion", "name":"smile", "uri":"https://example.com/main.png"}
+        ]}});
+        assert!(update_asset_bindings(
+            &mut card, "assets/icon/main.png", Some("assets/icon/portrait.webp"),
+        ));
+        let entries = &card["data"]["assets"];
+        assert_eq!(entries[0]["name"], "main");
+        assert_eq!(entries[1]["name"], "portrait.webp");
+        assert_eq!(entries[1]["uri"], "embedded://assets/icon/portrait.webp");
+        assert_eq!(entries[2]["name"], "portrait");
+        assert_eq!(entries[3]["name"], "smile");
+        assert_eq!(entries[3]["ext"], "webp");
+        assert!(!update_asset_bindings(&mut card, "assets/icon/main.png", None));
+        assert!(update_asset_bindings(&mut card, "assets/icon/portrait.webp", None));
+        assert_eq!(card["data"]["assets"].as_array().unwrap().len(), 1);
+        assert_eq!(card["data"]["assets"][0]["uri"], "https://example.com/main.png");
     }
 
     #[test]

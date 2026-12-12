@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     codec_charx::{
-        normalize_zip_path, reconcile_card_assets, resolve_local_asset_path, CharxAsset,
+        normalize_zip_path, reconcile_card_asset_paths, resolve_local_asset_path,
     },
     diagnose::parallel_map,
     sha256_file_hex, sha256_hex,
@@ -113,14 +113,22 @@ fn system_now_ns() -> u128 {
         .unwrap_or(0)
 }
 
+type AssetHashes = (BTreeMap<String, String>, BTreeMap<String, AssetStatEntry>);
+
 pub fn compute_workspace_asset_hashes_with_cache(
     workspace_dir: &Path,
     prev_stats: Option<&BTreeMap<String, AssetStatEntry>>,
     force_rehash: bool,
-) -> (BTreeMap<String, String>, BTreeMap<String, AssetStatEntry>) {
-    let Ok(assets) = scan_assets(workspace_dir) else {
-        return (BTreeMap::new(), BTreeMap::new());
-    };
+) -> AssetHashes {
+    checked_asset_hashes(workspace_dir, prev_stats, force_rehash).unwrap_or_default()
+}
+
+pub(super) fn checked_asset_hashes(
+    workspace_dir: &Path,
+    prev_stats: Option<&BTreeMap<String, AssetStatEntry>>,
+    force_rehash: bool,
+) -> Result<AssetHashes> {
+    let assets = scan_assets(workspace_dir)?;
     let now_ns = system_now_ns();
     let mut hashes = BTreeMap::new();
     let mut next_stats = BTreeMap::new();
@@ -128,9 +136,7 @@ pub fn compute_workspace_asset_hashes_with_cache(
 
     for a in assets {
         let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let Ok(meta) = fs::metadata(&full) else {
-            continue;
-        };
+        let meta = fs::metadata(&full)?;
         let size = meta.len();
         let (mtime_sec, mtime_nsec) = file_mtime_parts(&meta).unwrap_or((0, 0));
         let mtime_ns = (mtime_sec as u128) * 1_000_000_000 + (mtime_nsec as u128);
@@ -152,10 +158,10 @@ pub fn compute_workspace_asset_hashes_with_cache(
         to_hash.push((a.path, full, size, mtime_sec, mtime_nsec));
     }
 
-    let computed: Vec<Option<(String, AssetStatEntry)>> =
+    let computed: Vec<Result<(String, AssetStatEntry)>> =
         parallel_map(&to_hash, |(rel, full, size, mtime_sec, mtime_nsec)| {
-            let sha = sha256_file_hex(full).ok()?;
-            Some((
+            let sha = sha256_file_hex(full)?;
+            Ok((
                 rel.clone(),
                 AssetStatEntry {
                     size: *size,
@@ -166,12 +172,13 @@ pub fn compute_workspace_asset_hashes_with_cache(
             ))
         });
 
-    for item in computed.into_iter().flatten() {
+    for item in computed {
+        let item = item?;
         hashes.insert(item.0.clone(), item.1.sha256.clone());
         next_stats.insert(item.0, item.1);
     }
 
-    (hashes, next_stats)
+    Ok((hashes, next_stats))
 }
 
 pub fn compute_workspace_asset_hashes(workspace_dir: &Path) -> BTreeMap<String, String> {
@@ -584,15 +591,32 @@ fn sync_content_assets_in_place(
 
     if doc.kind == ArtifactKind::Charx {
         if let Some(card) = card_full {
-            let stubs: Vec<CharxAsset> = doc
-                .assets
-                .iter()
-                .map(|a| CharxAsset {
-                    path: a.path.clone(),
-                    data: Vec::new(),
-                })
-                .collect();
-            reconcile_card_assets(card, &stubs);
+            reconcile_card_asset_paths(card, doc.assets.iter().map(|asset| asset.path.as_str()));
+            let mut names_by_path = HashMap::<String, Vec<(&str, &str)>>::new();
+            if let Some(rows) = card.pointer("/data/assets").and_then(Value::as_array) {
+                for row in rows {
+                    if let (Some(uri), Some(name)) = (row["uri"].as_str(), row["name"].as_str()) {
+                        if let Some(path) = resolve_local_asset_path(uri) {
+                            names_by_path.entry(path).or_default().push((uri, name));
+                        }
+                    }
+                }
+            }
+            let mut bindings = Vec::new();
+            for asset in next_native_assets {
+                let names = asset["uri"].as_str()
+                    .filter(|uri| !is_embedded_module_uri(uri))
+                    .and_then(resolve_local_asset_path)
+                    .and_then(|path| names_by_path.get(&path));
+                if let Some(names) = names {
+                    for (uri, name) in names {
+                        bindings.push(json!({"name": name, "uri": uri, "imageId": asset["imageId"]}));
+                    }
+                } else {
+                    bindings.push(asset);
+                }
+            }
+            next_native_assets = bindings;
         }
     } else if let Some(obj) = next_mod_inner.as_object_mut() {
         obj.insert("assets".into(), Value::Array(risum_tuples));
@@ -813,221 +837,224 @@ pub(super) fn sync_content_in_place(
     current_hashes: &BTreeMap<String, String>,
     current_stats: &BTreeMap<String, AssetStatEntry>,
 ) -> Result<Option<UimoriPushResult>> {
-            if link.resource_kind != "content" {
-                return Ok(None);
-            }
-            let get_resp = client.get_bytes(&format!("/api/resources/content/{}", link.target_id))?;
-            if get_resp.status == 404 {
-                return Ok(None);
-            }
-            let existing = parse_json_or_err(&get_resp, "콘텐츠 조회")?;
-            let revision = existing.get("revision").and_then(|v| v.as_i64()).unwrap_or(1);
-            let content_kind = existing
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or(if doc.kind == ArtifactKind::Risum {
-                    "module"
-                } else {
-                    "bot"
-                })
-                .to_string();
-            let loading = existing
-                .get("loading")
-                .and_then(|v| v.as_str())
-                .unwrap_or("discoverable")
-                .to_string();
-            let related_ids = existing
-                .get("relatedIds")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            let mut pkg = existing.get("package").cloned().unwrap_or_else(|| json!({}));
+    if link.resource_kind != "content" {
+        return Ok(None);
+    }
+    let get_resp = client.get_bytes(&format!("/api/resources/content/{}", link.target_id))?;
+    let existing = parse_json_or_err(&get_resp, "콘텐츠 조회")?;
+    let revision = super::checked_revision(link, &existing)?;
+    let content_kind = existing
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| UifumiError::Format("서재 콘텐츠 종류를 확인할 수 없습니다.".into()))?
+        .to_string();
+    if !matches!((doc.kind, content_kind.as_str()),
+        (ArtifactKind::Risum, "module") | (ArtifactKind::Charx, "bot" | "persona"))
+        || doc.manifest.uimori_kind.as_ref().is_some_and(|k| k != &content_kind)
+    {
+        return Err(UifumiError::Format("공방 종류와 연결된 서재 콘텐츠 종류가 다릅니다.".into()));
+    }
+    let loading = existing
+        .get("loading")
+        .and_then(|v| v.as_str())
+        .unwrap_or("discoverable")
+        .to_string();
+    let related_ids = existing
+        .get("relatedIds")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let mut pkg = existing.get("package").cloned().unwrap_or_else(|| json!({}));
 
-            if !pkg.get("nativeRisu").is_some_and(Value::is_object) {
-                return Ok(None);
-            }
+    if !pkg.get("nativeRisu").is_some_and(Value::is_object) {
+        return Ok(None);
+    }
 
-            let assets_changed = current_hashes != &link.asset_hashes;
+    let assets_changed = current_hashes != &link.asset_hashes;
 
-            if doc.kind == ArtifactKind::Charx {
-                let (mut card_full, mod_full) = build_charx_doc_values(doc, raw);
-                let existing_card_assets = pkg
-                    .pointer("/nativeRisu/card/assets")
-                    .cloned();
-                let existing_mod_assets = pkg
-                    .pointer("/nativeRisu/module/assets")
-                    .cloned();
+    if doc.kind == ArtifactKind::Charx {
+        let (mut card_full, mod_full) = build_charx_doc_values(doc, raw);
+        let existing_card_assets = pkg
+            .pointer("/nativeRisu/card/assets")
+            .cloned();
+        let existing_mod_assets = pkg
+            .pointer("/nativeRisu/module/assets")
+            .cloned();
 
-                let mut next_mod_inner = mod_full
-                    .get("module")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                if let (Some(obj), Some(assets_val)) =
-                    (next_mod_inner.as_object_mut(), existing_mod_assets)
-                {
-                    obj.insert("assets".into(), assets_val);
+        let mut next_mod_inner = mod_full
+            .get("module")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let (Some(obj), Some(assets_val)) =
+            (next_mod_inner.as_object_mut(), existing_mod_assets)
+        {
+            obj.insert("assets".into(), assets_val);
+        }
+
+        if assets_changed {
+            if let Some(existing) = existing_card_assets.and_then(|v| v.as_array().cloned()) {
+                let mut bindings = existing;
+                let known: HashSet<_> = bindings.iter()
+                    .filter_map(|v| v["uri"].as_str().and_then(resolve_local_asset_path))
+                    .collect();
+                if let Some(rows) = card_full.pointer("/data/assets").and_then(Value::as_array) {
+                    bindings.extend(rows.iter().filter(|row| {
+                        row["uri"].as_str().and_then(resolve_local_asset_path)
+                            .is_some_and(|path| !known.contains(&path))
+                    }).cloned());
                 }
-
-                if assets_changed {
-                    if let (Some(data_obj), Some(assets_val)) = (
-                        card_full.get_mut("data").and_then(|v| v.as_object_mut()),
-                        existing_card_assets,
-                    ) {
-                        data_obj.insert("assets".into(), assets_val);
-                    }
-                    if sync_content_assets_in_place(
-                        client,
-                        workspace_dir,
-                        doc,
-                        raw,
-                        link,
-                        current_hashes,
-                        &mut pkg,
-                        Some(&mut card_full),
-                        &mut next_mod_inner,
-                    )?
-                    .is_none()
-                    {
-                        return Ok(None);
-                    }
-                } else if let (Some(data_obj), Some(assets_val)) = (
-                    card_full.get_mut("data").and_then(|v| v.as_object_mut()),
-                    existing_card_assets,
-                ) {
-                    data_obj.insert("assets".into(), assets_val);
-                }
-
-                let mut next_card_data = card_full
-                    .get("data")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                preserve_unmanaged_uimori_extensions(
-                    pkg.pointer("/nativeRisu/card"),
-                    &mut next_card_data,
-                    "card",
-                    doc,
-                    raw,
-                );
-                reconcile_illustration_profiles(
-                    pkg.pointer("/nativeRisu/card"),
-                    &mut next_card_data,
-                );
-                let keep_module = pkg
-                    .pointer("/nativeRisu/module")
-                    .is_some_and(Value::is_object)
-                    || raw.module_json.is_some()
-                    || !doc.lua_triggers.is_empty()
-                    || !doc.regex_scripts.is_empty()
-                    || !doc.trigger_scripts.is_empty()
-                    || !doc.toggles.is_empty();
-                if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
-                    native.insert("card".into(), next_card_data);
-                    if keep_module {
-                        native.insert("module".into(), next_mod_inner);
-                    }
-                }
-            } else {
-                let mod_full = build_risum_doc_value(doc, raw);
-                let existing_mod_assets = pkg
-                    .pointer("/nativeRisu/module/assets")
-                    .cloned();
-                let mut next_mod_inner = mod_full
-                    .get("module")
-                    .cloned()
-                    .unwrap_or(mod_full);
-                if assets_changed {
-                    if sync_content_assets_in_place(
-                        client,
-                        workspace_dir,
-                        doc,
-                        raw,
-                        link,
-                        current_hashes,
-                        &mut pkg,
-                        None,
-                        &mut next_mod_inner,
-                    )?
-                    .is_none()
-                    {
-                        return Ok(None);
-                    }
-                } else if let (Some(obj), Some(assets_val)) =
-                    (next_mod_inner.as_object_mut(), existing_mod_assets)
-                {
-                    obj.insert("assets".into(), assets_val);
-                }
-                preserve_unmanaged_uimori_extensions(
-                    pkg.pointer("/nativeRisu/module"),
-                    &mut next_mod_inner,
-                    "risum",
-                    doc,
-                    raw,
-                );
-                reconcile_illustration_profiles(
-                    pkg.pointer("/nativeRisu/module"),
-                    &mut next_mod_inner,
-                );
-                if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
-                    native.insert("module".into(), next_mod_inner);
-                }
+                card_full["data"]["assets"] = Value::Array(bindings);
             }
-
-            if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
-                let source_bytes = serde_json::to_vec(native)?;
-                native.insert("sourceHash".into(), Value::String(sha256_hex(&source_bytes)));
-            }
-
-            let description_summary = if doc.kind == ArtifactKind::Charx {
-                doc.creator_notes.clone()
-            } else {
-                doc.description.clone()
-            };
-
-            let save_payload = json!({
-                "kind": "content",
-                "id": link.target_id,
-                "expectedRevision": revision,
-                "model": {
-                    "kind": content_kind,
-                    "title": doc.manifest.name,
-                    "description": description_summary,
-                    "text": doc.description,
-                    "loading": loading,
-                    "relatedIds": related_ids,
-                    "package": pkg
-                }
-            });
-            let payload_bytes = serde_json::to_vec(&save_payload)?;
-            let save_resp = client.post_bytes("/api/resources/save", "application/json", &payload_bytes)?;
-            if save_resp.status == 404 {
-                return Ok(None);
-            }
-            let saved = parse_json_or_err(&save_resp, "콘텐츠 인플레이스 반영")?;
-            let next_rev = saved
-                .pointer("/saved/revision")
-                .and_then(|v| v.as_i64())
-                .or(Some(revision + 1));
-
-            save_uimori_link(
+            if sync_content_assets_in_place(
+                client,
                 workspace_dir,
-                &UimoriLinkState {
-                    base_url: client.base.clone(),
-                    resource_kind: "content".into(),
-                    target_id: link.target_id.clone(),
-                    title: doc.manifest.name.clone(),
-                    last_revision: next_rev,
-                    asset_hashes: current_hashes.clone(),
-                    asset_stats: current_stats.clone(),
-                },
-            )?;
+                doc,
+                raw,
+                link,
+                current_hashes,
+                &mut pkg,
+                Some(&mut card_full),
+                &mut next_mod_inner,
+            )?
+            .is_none()
+            {
+                return Ok(None);
+            }
+        } else if let (Some(data_obj), Some(assets_val)) = (
+            card_full.get_mut("data").and_then(|v| v.as_object_mut()),
+            existing_card_assets,
+        ) {
+            data_obj.insert("assets".into(), assets_val);
+        }
 
-            Ok(Some(UimoriPushResult {
-                artifact_kind: doc.kind,
-                title: doc.manifest.name.clone(),
-                target_id: link.target_id.clone(),
-                created: false,
-                synced_in_place: true,
-                revision: next_rev,
-                chat_id: None,
-                byte_size: payload_bytes.len() as u64,
-            }))
+        let mut next_card_data = card_full
+            .get("data")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        preserve_unmanaged_uimori_extensions(
+            pkg.pointer("/nativeRisu/card"),
+            &mut next_card_data,
+            "card",
+            doc,
+            raw,
+        );
+        reconcile_illustration_profiles(
+            pkg.pointer("/nativeRisu/card"),
+            &mut next_card_data,
+        );
+        let keep_module = pkg
+            .pointer("/nativeRisu/module")
+            .is_some_and(Value::is_object)
+            || raw.module_json.is_some()
+            || !doc.lua_triggers.is_empty()
+            || !doc.regex_scripts.is_empty()
+            || !doc.trigger_scripts.is_empty()
+            || !doc.toggles.is_empty();
+        if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
+            native.insert("card".into(), next_card_data);
+            if keep_module {
+                native.insert("module".into(), next_mod_inner);
+            }
+        }
+    } else {
+        let mod_full = build_risum_doc_value(doc, raw);
+        let existing_mod_assets = pkg
+            .pointer("/nativeRisu/module/assets")
+            .cloned();
+        let mut next_mod_inner = mod_full
+            .get("module")
+            .cloned()
+            .unwrap_or(mod_full);
+        if assets_changed {
+            if sync_content_assets_in_place(
+                client,
+                workspace_dir,
+                doc,
+                raw,
+                link,
+                current_hashes,
+                &mut pkg,
+                None,
+                &mut next_mod_inner,
+            )?
+            .is_none()
+            {
+                return Ok(None);
+            }
+        } else if let (Some(obj), Some(assets_val)) =
+            (next_mod_inner.as_object_mut(), existing_mod_assets)
+        {
+            obj.insert("assets".into(), assets_val);
+        }
+        preserve_unmanaged_uimori_extensions(
+            pkg.pointer("/nativeRisu/module"),
+            &mut next_mod_inner,
+            "risum",
+            doc,
+            raw,
+        );
+        reconcile_illustration_profiles(
+            pkg.pointer("/nativeRisu/module"),
+            &mut next_mod_inner,
+        );
+        if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
+            native.insert("module".into(), next_mod_inner);
+        }
+    }
+
+    if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
+        let source_bytes = serde_json::to_vec(native)?;
+        native.insert("sourceHash".into(), Value::String(sha256_hex(&source_bytes)));
+    }
+
+    let description_summary = if doc.kind == ArtifactKind::Charx {
+        doc.creator_notes.clone()
+    } else {
+        doc.description.clone()
+    };
+
+    let save_payload = json!({
+        "kind": "content",
+        "id": link.target_id,
+        "expectedRevision": revision,
+        "model": {
+            "kind": content_kind,
+            "title": doc.manifest.name,
+            "description": description_summary,
+            "text": doc.description,
+            "loading": loading,
+            "relatedIds": related_ids,
+            "package": pkg
+        }
+    });
+    let payload_bytes = serde_json::to_vec(&save_payload)?;
+    let save_resp = client.post_bytes("/api/resources/save", "application/json", &payload_bytes)?;
+    let saved = parse_json_or_err(&save_resp, "콘텐츠 인플레이스 반영")?;
+    let next_rev = saved
+        .pointer("/saved/revision")
+        .and_then(|v| v.as_i64())
+        .or(Some(revision + 1));
+
+    save_uimori_link(
+        workspace_dir,
+        &UimoriLinkState {
+            base_url: client.base.clone(),
+            resource_kind: "content".into(),
+            target_id: link.target_id.clone(),
+            title: doc.manifest.name.clone(),
+            last_revision: next_rev,
+            asset_hashes: current_hashes.clone(),
+            asset_stats: current_stats.clone(),
+        },
+    )?;
+
+    Ok(Some(UimoriPushResult {
+        artifact_kind: doc.kind,
+        title: doc.manifest.name.clone(),
+        target_id: link.target_id.clone(),
+        created: false,
+        synced_in_place: true,
+        revision: next_rev,
+        chat_id: None,
+        byte_size: payload_bytes.len() as u64,
+    }))
 }

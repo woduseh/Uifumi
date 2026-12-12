@@ -7,11 +7,11 @@ use crate::{
     uimori::UimoriDeepLink,
     watcher::canonical_or_raw,
     workspace::{
-        check_workspace_baselines_clean, collect_normalized_managed_disk_files,
-        collect_normalized_managed_disk_files_under, load_workspace, materialize_workspace_files,
-        read_normalized_disk_file, reload_workspace_paths, save_delta_files_with_cas,
-        save_workspace_incremental_with_options, try_render_fast_patch_files, SaveConflict,
-        WorkspaceDocument, WorkspacePatch,
+        check_save_conflicts, check_workspace_baselines_clean,
+        collect_normalized_managed_disk_files, collect_normalized_managed_disk_files_under,
+        load_workspace, materialize_workspace_files, read_normalized_disk_file,
+        reload_workspace_paths, save_delta_files_with_cas, save_workspace_incremental_with_options,
+        workspace_changes, FileDelta, SaveConflict, WorkspaceDocument, WorkspacePatch,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ pub struct WorkspaceEntry {
     pub document: WorkspaceDocument,
     pub disk_baselines: BTreeMap<String, Vec<u8>>,
     pub diag_cache: Mutex<IncrementalDiagnosisCache>,
-    pub has_pending_unsaved: bool,
+    pending: FileDelta,
 }
 
 pub struct StoreSaveResult {
@@ -37,6 +37,76 @@ pub struct StoreSaveResult {
     pub written: Vec<String>,
     pub deleted: Vec<String>,
     pub conflicts: Vec<SaveConflict>,
+}
+
+pub(crate) struct WorkspaceEdit {
+    pub document: WorkspaceDocument,
+    original: WorkspaceDocument,
+    disk_baselines: BTreeMap<String, Vec<u8>>,
+}
+
+impl WorkspaceEdit {
+    pub fn load(path: &Path) -> crate::Result<Self> {
+        let disk_baselines = collect_normalized_managed_disk_files(path);
+        let original = load_workspace(path)?;
+        Ok(Self {
+            document: original.clone(),
+            original,
+            disk_baselines,
+        })
+    }
+
+    pub fn save(mut self, path: &Path) -> crate::Result<()> {
+        let delta = workspace_changes(&self.original, &mut self.document)?;
+        let (_, _, conflicts) = save_delta_files_with_cas(
+            path,
+            &mut self.disk_baselines,
+            &delta,
+            &HashSet::new(),
+            &self.document,
+        )?;
+        check_save_conflicts(&conflicts)
+    }
+}
+
+enum SaveMode {
+    Buffer,
+    ResolveConflicts,
+    AbortOnConflict,
+}
+
+impl WorkspaceEntry {
+    fn persist(
+        &mut self,
+        path: &Path,
+        mut next: WorkspaceDocument,
+        force: &HashSet<String>,
+        mode: SaveMode,
+    ) -> Result<StoreSaveResult, String> {
+        let mut pending = self.pending.clone();
+        pending.extend(workspace_changes(&self.document, &mut next).map_err(|e| e.to_string())?);
+        let (written, deleted, conflicts) = if matches!(mode, SaveMode::Buffer) {
+            Default::default()
+        } else {
+            let (written, deleted, conflicts) =
+                save_delta_files_with_cas(path, &mut self.disk_baselines, &pending, force, &next)
+                    .map_err(|e| e.to_string())?;
+            if matches!(mode, SaveMode::AbortOnConflict) {
+                check_save_conflicts(&conflicts).map_err(|e| e.to_string())?;
+            }
+            pending.retain(|p, _| !conflicts.is_empty() && !force.contains(p));
+            (written, deleted, conflicts)
+        };
+
+        self.pending = pending;
+        self.document = next.clone();
+        Ok(StoreSaveResult {
+            document: next,
+            written,
+            deleted,
+            conflicts,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -121,13 +191,13 @@ impl WorkspaceStore {
         if let Some(existing) = guard.as_mut() {
             existing.document = doc.clone();
             existing.disk_baselines = baselines;
-            existing.has_pending_unsaved = false;
+            existing.pending.clear();
         } else {
             *guard = Some(WorkspaceEntry {
                 document: doc.clone(),
                 disk_baselines: baselines,
                 diag_cache: Mutex::new(IncrementalDiagnosisCache::default()),
-                has_pending_unsaved: false,
+                pending: FileDelta::new(),
             });
         }
     }
@@ -187,19 +257,19 @@ impl WorkspaceStore {
         let lock = self.slot(workspace_dir);
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         let ws_path = Path::new(workspace_dir);
+        let baselines = collect_normalized_managed_disk_files(ws_path);
         let doc = load_workspace(ws_path).map_err(|e| e.to_string())?;
-        let baselines = initial_baselines_for_workspace(ws_path, &doc)?;
         self.mark_opened_root(workspace_dir);
         if let Some(existing) = guard.as_mut() {
             existing.document = doc.clone();
             existing.disk_baselines = baselines;
-            existing.has_pending_unsaved = false;
+            existing.pending.clear();
         } else {
             *guard = Some(WorkspaceEntry {
                 document: doc.clone(),
                 disk_baselines: baselines,
                 diag_cache: Mutex::new(IncrementalDiagnosisCache::default()),
-                has_pending_unsaved: false,
+                pending: FileDelta::new(),
             });
         }
         Ok(doc)
@@ -216,47 +286,42 @@ impl WorkspaceStore {
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         let ws_path = Path::new(workspace_dir);
 
+        let mut protected: HashSet<String> = skip_baseline_paths
+            .iter()
+            .map(|p| normalize_zip_path(p))
+            .collect();
         let mut combined_paths = changed_paths;
-        for ap in &accept_disk_paths {
-            if !combined_paths.contains(ap) {
-                combined_paths.push(ap.clone());
+        for ap in accept_disk_paths {
+            protected.remove(&normalize_zip_path(&ap));
+            if !combined_paths.contains(&ap) {
+                combined_paths.push(ap);
             }
         }
 
         if combined_paths.is_empty() || guard.is_none() {
+            let mut baselines = collect_normalized_managed_disk_files(ws_path);
             let doc = load_workspace(ws_path).map_err(|e| e.to_string())?;
-            let baselines = initial_baselines_for_workspace(ws_path, &doc)?;
             self.mark_opened_root(workspace_dir);
             if let Some(existing) = guard.as_mut() {
                 existing.document = doc.clone();
-                if skip_baseline_paths.is_empty() {
-                    existing.disk_baselines = baselines;
-                    existing.has_pending_unsaved = false;
-                } else {
-                    let skip_set: HashSet<String> = skip_baseline_paths
-                        .iter()
-                        .map(|p| normalize_zip_path(p))
-                        .collect();
-                    let accept_set: HashSet<String> = accept_disk_paths
-                        .iter()
-                        .map(|p| normalize_zip_path(p))
-                        .collect();
-                    existing.disk_baselines.retain(|k, _| {
-                        baselines.contains_key(k)
-                            || (skip_set.contains(k) && !accept_set.contains(k))
-                    });
-                    for (k, v) in baselines {
-                        if !skip_set.contains(&k) || accept_set.contains(&k) {
-                            existing.disk_baselines.insert(k, v);
+                existing.pending.retain(|k, _| protected.contains(k));
+                for path in protected {
+                    match existing.disk_baselines.remove(&path) {
+                        Some(old) => {
+                            baselines.insert(path, old);
+                        }
+                        None => {
+                            baselines.remove(&path);
                         }
                     }
                 }
+                existing.disk_baselines = baselines;
             } else {
                 *guard = Some(WorkspaceEntry {
                     document: doc.clone(),
                     disk_baselines: baselines,
                     diag_cache: Mutex::new(IncrementalDiagnosisCache::default()),
-                    has_pending_unsaved: false,
+                    pending: FileDelta::new(),
                 });
             }
             return Ok(doc);
@@ -265,29 +330,7 @@ impl WorkspaceStore {
         let entry = guard.as_mut().expect("checked is_some");
         let next_doc = reload_workspace_paths(ws_path, &entry.document, &combined_paths)
             .map_err(|e| e.to_string())?;
-        let skip_set: HashSet<String> = skip_baseline_paths
-            .iter()
-            .map(|p| normalize_zip_path(p))
-            .collect();
-        let accept_set: HashSet<String> = accept_disk_paths
-            .iter()
-            .map(|p| normalize_zip_path(p))
-            .collect();
-        let baseline_paths: Vec<String> = combined_paths
-            .iter()
-            .filter(|p| {
-                let norm = normalize_zip_path(p);
-                !skip_set.contains(&norm) || accept_set.contains(&norm)
-            })
-            .cloned()
-            .collect();
-        if !baseline_paths.is_empty() {
-            update_baselines_for_reloaded_paths(
-                ws_path,
-                &mut entry.disk_baselines,
-                &baseline_paths,
-            );
-        }
+        update_baselines_for_reloaded_paths(ws_path, entry, &combined_paths, &protected);
         entry.document = next_doc.clone();
         self.mark_opened_root(workspace_dir);
         Ok(next_doc)
@@ -306,72 +349,22 @@ impl WorkspaceStore {
         ensure_entry_loaded(ws_path, &mut guard)?;
         let entry = guard.as_mut().expect("loaded");
 
-        let before_doc = entry.document.clone();
-        let mut next_doc = before_doc.clone();
-        for patch in &patches {
-            patch.clone().apply(&mut next_doc);
+        let mut next_doc = entry.document.clone();
+        for patch in patches {
+            patch.apply(&mut next_doc);
         }
-
-        if !save {
-            if !patches.is_empty() {
-                entry.has_pending_unsaved = true;
-            }
-            entry.document = next_doc.clone();
-            return Ok(StoreSaveResult {
-                document: next_doc,
-                written: Vec::new(),
-                deleted: Vec::new(),
-                conflicts: Vec::new(),
-            });
-        }
-
-        let force_set: HashSet<String> = force_paths.into_iter().collect();
-        if !entry.has_pending_unsaved {
-            if let Some(delta) = try_render_fast_patch_files(&before_doc, &next_doc, &patches)
-                .map_err(|e| e.to_string())?
-            {
-                if force_set.iter().all(|p| delta.contains_key(p)) {
-                    let (written, deleted, conflicts) = save_delta_files_with_cas(
-                        ws_path,
-                        &mut entry.disk_baselines,
-                        &delta,
-                        &force_set,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    if !conflicts.is_empty() {
-                        entry.has_pending_unsaved = true;
-                    }
-                    entry.document = next_doc.clone();
-                    self.mark_opened_root(workspace_dir);
-                    return Ok(StoreSaveResult {
-                        document: next_doc,
-                        written,
-                        deleted,
-                        conflicts,
-                    });
-                }
-            }
-        }
-
-        let report = save_workspace_incremental_with_options(
+        let saved = entry.persist(
             ws_path,
-            Some(&entry.disk_baselines),
-            &next_doc,
-            &force_set,
-        )
-        .map_err(|e| e.to_string())?;
-
-        entry.document = report.document.clone();
-        entry.disk_baselines = report.snapshot;
-        entry.has_pending_unsaved = !report.conflicts.is_empty();
+            next_doc,
+            &force_paths.into_iter().collect(),
+            if save {
+                SaveMode::ResolveConflicts
+            } else {
+                SaveMode::Buffer
+            },
+        )?;
         self.mark_opened_root(workspace_dir);
-
-        Ok(StoreSaveResult {
-            document: report.document,
-            written: report.written,
-            deleted: report.deleted,
-            conflicts: report.conflicts,
-        })
+        Ok(saved)
     }
 
     pub fn save_document(
@@ -383,43 +376,32 @@ impl WorkspaceStore {
         let lock = self.slot(workspace_dir);
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         let ws_path = Path::new(workspace_dir);
-
-        let (baseline, target_doc) = match (guard.as_ref(), document) {
-            (Some(entry), Some(d)) => (Some(entry.disk_baselines.clone()), d),
-            (Some(entry), None) => (Some(entry.disk_baselines.clone()), entry.document.clone()),
-            (None, Some(d)) => (None, d),
-            (None, None) => return Err("열린 워크스페이스 세션이 없습니다.".to_string()),
-        };
-
-        let force_set: HashSet<String> = force_paths.into_iter().collect();
-        let report = save_workspace_incremental_with_options(
-            ws_path,
-            baseline.as_ref(),
-            &target_doc,
-            &force_set,
-        )
-        .map_err(|e| e.to_string())?;
-
-        self.mark_opened_root(workspace_dir);
-        if let Some(existing) = guard.as_mut() {
-            existing.document = report.document.clone();
-            existing.disk_baselines = report.snapshot;
-            existing.has_pending_unsaved = !report.conflicts.is_empty();
+        let force_set = force_paths.into_iter().collect();
+        let saved = if let Some(entry) = guard.as_mut() {
+            let next = document.unwrap_or_else(|| entry.document.clone());
+            entry.persist(ws_path, next, &force_set, SaveMode::ResolveConflicts)?
         } else {
+            let target =
+                document.ok_or_else(|| "열린 워크스페이스 세션이 없습니다.".to_string())?;
+            let report =
+                save_workspace_incremental_with_options(ws_path, None, &target, &force_set)
+                    .map_err(|e| e.to_string())?;
+            check_save_conflicts(&report.conflicts).map_err(|e| e.to_string())?;
             *guard = Some(WorkspaceEntry {
                 document: report.document.clone(),
                 disk_baselines: report.snapshot,
                 diag_cache: Mutex::new(IncrementalDiagnosisCache::default()),
-                has_pending_unsaved: !report.conflicts.is_empty(),
+                pending: FileDelta::new(),
             });
-        }
-
-        Ok(StoreSaveResult {
-            document: report.document,
-            written: report.written,
-            deleted: report.deleted,
-            conflicts: report.conflicts,
-        })
+            StoreSaveResult {
+                document: report.document,
+                written: report.written,
+                deleted: report.deleted,
+                conflicts: report.conflicts,
+            }
+        };
+        self.mark_opened_root(workspace_dir);
+        Ok(saved)
     }
 
     pub fn read_document_with_patches(
@@ -540,31 +522,13 @@ impl WorkspaceStore {
             return Ok((output, candidate, Vec::new()));
         }
 
-        let report = save_workspace_incremental_with_options(
+        let report = entry.persist(
             ws_path,
-            Some(&entry.disk_baselines),
-            &candidate,
+            candidate,
             &HashSet::new(),
-        )
-        .map_err(|e| e.to_string())?;
-
-        if !report.conflicts.is_empty() {
-            let paths: Vec<String> = report.conflicts.iter().map(|c| c.path.clone()).collect();
-            return Err(format!(
-                "외부 편집 충돌이 있어 작업을 중단했습니다 ({}). 충돌을 먼저 해결한 뒤 다시 실행해 주세요.",
-                paths.join(", ")
-            ));
-        }
-
-        let self_written: Vec<String> = report
-            .written
-            .iter()
-            .chain(report.deleted.iter())
-            .cloned()
-            .collect();
-        entry.document = report.document.clone();
-        entry.disk_baselines = report.snapshot;
-        entry.has_pending_unsaved = false;
+            SaveMode::AbortOnConflict,
+        )?;
+        let self_written = report.written.into_iter().chain(report.deleted).collect();
         self.mark_opened_root(workspace_dir);
 
         Ok((output, report.document, self_written))
@@ -615,28 +579,31 @@ fn ensure_entry_loaded(ws_path: &Path, slot: &mut Option<WorkspaceEntry>) -> Res
     if slot.is_some() {
         return Ok(());
     }
+    let baselines = collect_normalized_managed_disk_files(ws_path);
     let doc = load_workspace(ws_path).map_err(|e| e.to_string())?;
-    let baselines = initial_baselines_for_workspace(ws_path, &doc)?;
     *slot = Some(WorkspaceEntry {
         document: doc,
         disk_baselines: baselines,
         diag_cache: Mutex::new(IncrementalDiagnosisCache::default()),
-        has_pending_unsaved: false,
+        pending: FileDelta::new(),
     });
     Ok(())
 }
 
 fn update_baselines_for_reloaded_paths(
     ws_path: &Path,
-    baselines: &mut BTreeMap<String, Vec<u8>>,
+    entry: &mut WorkspaceEntry,
     reloaded_paths: &[String],
+    protected: &HashSet<String>,
 ) {
+    let baselines = &mut entry.disk_baselines;
     let mut refreshed_dirs: HashSet<&'static str> = HashSet::new();
 
     for raw in reloaded_paths {
         let rel = normalize_zip_path(raw);
         let rel = rel.trim_start_matches("./");
         if rel.is_empty()
+            || protected.contains(rel)
             || rel.starts_with(".uifumi/")
             || rel == ".uifumi"
             || rel.starts_with("assets/")
@@ -681,13 +648,16 @@ fn update_baselines_for_reloaded_paths(
         if let Some(dir_prefix) = dir_refresh {
             if refreshed_dirs.insert(dir_prefix) {
                 let prefix_slash = format!("{dir_prefix}/");
-                baselines.retain(|k, _| !k.starts_with(&prefix_slash));
+                let keep = |k: &str| !k.starts_with(&prefix_slash) || protected.contains(k);
+                baselines.retain(|k, _| keep(k));
+                entry.pending.retain(|k, _| keep(k));
                 let fresh = collect_normalized_managed_disk_files_under(ws_path, dir_prefix);
-                baselines.extend(fresh);
+                baselines.extend(fresh.into_iter().filter(|(k, _)| !protected.contains(k)));
             }
             continue;
         }
 
+        entry.pending.remove(rel);
         match read_normalized_disk_file(ws_path, rel) {
             Some(bytes) => {
                 baselines.insert(rel.to_string(), bytes);

@@ -4,7 +4,8 @@ use crate::{
         trimmed_subspan, CbsNode, CbsRefKind, Span,
     },
     lua_analysis::rename_lua_var,
-    workspace::{load_workspace, save_workspace, ArtifactKind, WorkspaceDocument},
+    store::WorkspaceEdit,
+    workspace::{ArtifactKind, WorkspaceDocument},
     Result, UifumiError,
 };
 use regex::Regex;
@@ -47,9 +48,9 @@ fn img_src_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"(<img\b[^>]*?\bsrc\s*=\s*["'])([^"']+)(["'])"#).unwrap())
 }
 
-fn embeded_ref_re() -> &'static Regex {
+fn embedded_ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"embeded://[^\s"'<>)}\]]+"#).unwrap())
+    RE.get_or_init(|| Regex::new(r#"embedd?ed://[^\s"'<>)}\]]+"#).unwrap())
 }
 
 fn root_doc_labels(kind: ArtifactKind) -> (&'static str, &'static str) {
@@ -137,10 +138,12 @@ pub fn replace_asset_refs_in_text(text: &str, reps: &[AssetRefReplacement]) -> (
         }
         if rep.old_rel != rep.new_rel && !rep.old_rel.is_empty() {
             target_map.insert(rep.old_rel.clone(), rep.new_rel.clone());
-            target_map.insert(
-                format!("embeded://{}", rep.old_rel),
-                format!("embeded://{}", rep.new_rel),
-            );
+            for scheme in ["embeded", "embedded"] {
+                target_map.insert(
+                    format!("{scheme}://{}", rep.old_rel),
+                    format!("{scheme}://{}", rep.new_rel),
+                );
+            }
             has_embed_changes = true;
         }
     }
@@ -189,11 +192,11 @@ pub fn replace_asset_refs_in_text(text: &str, reps: &[AssetRefReplacement]) -> (
         }
     }
 
-    if has_embed_changes && current.contains("embeded://") {
+    if has_embed_changes && current.contains("embed") {
         let mut next_emb = String::with_capacity(current.len());
         let mut last_emb = 0usize;
         let mut emb_hits = 0usize;
-        for m in embeded_ref_re().find_iter(&current) {
+        for m in embedded_ref_re().find_iter(&current) {
             next_emb.push_str(&current[last_emb..m.start()]);
             if let Some(next_uri) = target_map.get(m.as_str()) {
                 next_emb.push_str(next_uri);
@@ -220,10 +223,10 @@ pub fn rewrite_asset_refs_in_workspace(
     if reps.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    let mut doc = load_workspace(workspace_dir)?;
-    let (updated_files, total) = rewrite_asset_refs_in_doc(&mut doc, reps);
+    let mut edit = WorkspaceEdit::load(workspace_dir)?;
+    let (updated_files, total) = rewrite_asset_refs_in_doc(&mut edit.document, reps);
     if total > 0 {
-        save_workspace(workspace_dir, &doc)?;
+        edit.save(workspace_dir)?;
     }
     Ok((updated_files, total))
 }
@@ -510,10 +513,10 @@ pub fn rename_workspace_variable(
     old_name: &str,
     new_name: &str,
 ) -> Result<VarRenameReport> {
-    let mut doc = load_workspace(workspace_dir)?;
-    let report = rename_variable_in_doc(&mut doc, old_name, new_name)?;
+    let mut edit = WorkspaceEdit::load(workspace_dir)?;
+    let report = rename_variable_in_doc(&mut edit.document, old_name, new_name)?;
     if report.occurrences > 0 {
-        save_workspace(workspace_dir, &doc)?;
+        edit.save(workspace_dir)?;
     }
     Ok(report)
 }
@@ -521,7 +524,9 @@ pub fn rename_workspace_variable(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{init_workspace, ArtifactKind, LuaTriggerItem, RegexItem};
+    use crate::workspace::{
+        init_workspace, load_workspace, save_workspace, ArtifactKind, LuaTriggerItem, RegexItem,
+    };
     use serde_json::json;
 
     #[test]

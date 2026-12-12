@@ -69,7 +69,7 @@ pub enum ArtifactKind {
     Risup,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct WorkspaceManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,7 +191,7 @@ impl From<ManifestFile> for WorkspaceManifest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LorebookItem {
     #[serde(default)]
@@ -460,7 +460,7 @@ pub(crate) struct LoreFolderRecord {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct RegexItem {
     #[serde(default)]
@@ -575,7 +575,7 @@ pub(crate) struct SimpleOrderFile {
     pub order: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct GreetingItem {
     #[serde(default)]
@@ -670,7 +670,7 @@ pub(crate) struct LuaOrderFile {
     pub triggers: Vec<LuaOrderRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct PromptBlockItem {
     #[serde(default)]
@@ -833,6 +833,9 @@ impl PromptFrontmatter {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AssetEntry {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, type = "string[]"))]
+    pub aliases: Vec<String>,
     pub path: String,
     pub name: String,
     pub ext: String,
@@ -844,6 +847,12 @@ pub struct AssetEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct WorkspaceDocument {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(test, ts(optional, type = "string"))]
+    pub scenario: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(test, ts(optional, type = "string"))]
+    pub personality: String,
     pub workspace_dir: String,
     pub kind: ArtifactKind,
     pub manifest: WorkspaceManifest,

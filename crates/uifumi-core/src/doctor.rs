@@ -1,7 +1,7 @@
 use crate::{
     codec_charx::{
         ccv3_lore_to_risu, normalize_regex_entry, normalize_zip_path, parse_charx_bytes,
-        parse_json_card, parse_png_card, sanitize_rel_path, CharxArchive,
+        parse_json_card, parse_png_card, reconcile_card_asset_paths, sanitize_rel_path, CharxArchive,
     },
     codec_risum::parse_risum,
     codec_risup::{build_risup, parse_risup, RisupArchive},
@@ -10,13 +10,12 @@ use crate::{
     sha256_file_hex, sha256_hex,
     workspace::{
         build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, load_workspace,
-        pack_to_bytes, read_raw_sidecar, save_workspace, unpack_bytes_to_dir,
+        load_raw_sidecar, pack_to_bytes, save_workspace, unpack_bytes_to_dir,
         unpack_charx_archive, unpack_charx_file_streaming, unpack_risum_file_streaming,
         unpack_risup_archive, ArtifactKind, RawSidecar, WorkspaceDocument, WorkspaceSummary,
     },
     Result, UifumiError,
 };
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
@@ -298,8 +297,12 @@ fn canonicalize_charx_meta(
         .or_else(|| mod_obj.get("lowLevelAccess").and_then(|v| v.as_bool()));
 
     if let Some(d) = card.get_mut("data").and_then(|v| v.as_object_mut()) {
-        d.remove("character_book");
-        d.remove("assets");
+        if let Some(book) = d.get_mut("character_book").and_then(Value::as_object_mut) {
+            book.remove("entries");
+            if book.is_empty() {
+                d.remove("character_book");
+            }
+        }
         if let Some(ext) = d
             .get_mut("extensions")
             .and_then(|v| v.get_mut("risuai"))
@@ -334,7 +337,6 @@ fn canonicalize_charx_meta(
     clean_mod.remove("lorebook");
     clean_mod.remove("regex");
     clean_mod.remove("trigger");
-    clean_mod.remove("assets");
     clean_mod.remove("lowLevelAccess");
     if !compare_module_identity {
         clean_mod.remove("id");
@@ -352,6 +354,22 @@ fn canonicalize_charx_meta(
     })
 }
 
+fn add_hidden_hashes(
+    hashes: &mut BTreeMap<String, String>,
+    embedded: &[Vec<u8>],
+    extras: &[crate::codec_charx::CharxAsset],
+) {
+    for (i, bytes) in embedded.iter().enumerate() {
+        hashes.insert(format!("module.risum[{i}]"), sha256_hex(bytes));
+    }
+    for e in extras {
+        hashes.insert(
+            format!("extra:{}", normalize_zip_path(&e.path)),
+            sha256_hex(&e.data),
+        );
+    }
+}
+
 fn canonicalize_charx(
     archive: &CharxArchive,
     compare_module_identity: bool,
@@ -367,12 +385,7 @@ fn canonicalize_charx(
         (normalize_zip_path(&a.path), sha256_hex(&a.data))
     });
     let mut asset_hashes: BTreeMap<String, String> = hashed_assets.into_iter().collect();
-    for e in &archive.extra_entries {
-        asset_hashes.insert(
-            format!("extra:{}", normalize_zip_path(&e.path)),
-            sha256_hex(&e.data),
-        );
-    }
+    add_hidden_hashes(&mut asset_hashes, &archive.risum_assets, &archive.extra_entries);
 
     (canonical, asset_hashes)
 }
@@ -510,10 +523,12 @@ fn canonicalize_workspace_doc_in_memory(
     doc: &WorkspaceDocument,
     raw: &RawSidecar,
     compare_module_identity: bool,
+    extracted_hashes: Option<&BTreeMap<String, String>>,
 ) -> Result<(Value, BTreeMap<String, String>)> {
     match doc.kind {
         ArtifactKind::Charx => {
-            let (card, module_json) = build_charx_doc_values(doc, raw);
+            let (mut card, module_json) = build_charx_doc_values(doc, raw);
+            reconcile_card_asset_paths(&mut card, doc.assets.iter().map(|a| a.path.as_str()));
             let canonical = canonicalize_charx_meta(
                 &card,
                 Some(&module_json),
@@ -523,6 +538,9 @@ fn canonicalize_workspace_doc_in_memory(
 
             let disk_hashes: Vec<Result<(String, String)>> = parallel_map(&doc.assets, |a| {
                 let norm = normalize_zip_path(&a.path);
+                if let Some(hash) = extracted_hashes.and_then(|map| map.get(&norm)) {
+                    return Ok((norm, hash.clone()));
+                }
                 let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
                 let hash = sha256_file_hex(&full)?;
                 Ok((norm, hash))
@@ -532,10 +550,12 @@ fn canonicalize_workspace_doc_in_memory(
                 let (path, hash) = item?;
                 asset_hashes.insert(path, hash);
             }
-            for (p, b64) in &raw.extra_entries_b64 {
-                if let Ok(data) = B64.decode(b64) {
-                    asset_hashes.insert(format!("extra:{}", normalize_zip_path(p)), sha256_hex(&data));
-                }
+            for extra in raw.charx_extras() {
+                let e = extra?;
+                asset_hashes.insert(format!("extra:{}", normalize_zip_path(&e.path)), sha256_hex(&e.data));
+            }
+            for (i, embedded) in raw.embedded_assets().enumerate() {
+                asset_hashes.insert(format!("module.risum[{i}]"), sha256_hex(&embedded?));
             }
             Ok((canonical, asset_hashes))
         }
@@ -602,6 +622,7 @@ pub fn unpack_and_verify_fast(
     source_path: &Path,
     target_dir: &Path,
 ) -> Result<(WorkspaceSummary, WorkspaceDocument, RoundtripReport)> {
+    crate::workspace::require_empty_target(target_dir)?;
     let lower_ext = source_path
         .extension()
         .and_then(|s| s.to_str())
@@ -626,45 +647,13 @@ pub fn unpack_and_verify_fast(
                 compare_module_identity,
             );
             let mut expected_assets = meta.asset_hashes;
-            for e in &meta.extra_entries {
-                expected_assets.insert(
-                    format!("extra:{}", normalize_zip_path(&e.path)),
-                    sha256_hex(&e.data),
-                );
-            }
+            add_hidden_hashes(&mut expected_assets, &meta.risum_assets, &meta.extra_entries);
 
             let doc = load_workspace(target_dir)?;
-            let raw = read_raw_sidecar(target_dir);
-            let (card, module_json) = build_charx_doc_values(&doc, &raw);
-            let actual_json = canonicalize_charx_meta(
-                &card,
-                Some(&module_json),
-                &raw.x_meta,
-                compare_module_identity,
-            );
-
-            let disk_paths: HashSet<String> = doc
-                .assets
-                .iter()
-                .map(|a| normalize_zip_path(&a.path))
-                .collect();
-            let mut actual_assets = BTreeMap::new();
-            for (k, h) in &expected_assets {
-                if !k.starts_with("extra:") && disk_paths.contains(k) {
-                    actual_assets.insert(k.clone(), h.clone());
-                }
-            }
-            for path in &disk_paths {
-                if !actual_assets.contains_key(path) {
-                    let full = target_dir.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    actual_assets.insert(path.clone(), sha256_file_hex(&full)?);
-                }
-            }
-            for (p, b64) in &raw.extra_entries_b64 {
-                if let Ok(data) = B64.decode(b64) {
-                    actual_assets.insert(format!("extra:{}", normalize_zip_path(p)), sha256_hex(&data));
-                }
-            }
+            let raw = load_raw_sidecar(target_dir)?;
+            let (actual_json, actual_assets) = canonicalize_workspace_doc_in_memory(
+                target_dir, &doc, &raw, compare_module_identity, Some(&expected_assets),
+            )?;
 
             let report = compare_canonical(
                 ArtifactKind::Charx,
@@ -682,7 +671,7 @@ pub fn unpack_and_verify_fast(
             let expected_json = canonicalize_risum_meta(&module_json);
 
             let doc = load_workspace(target_dir)?;
-            let raw = read_raw_sidecar(target_dir);
+            let raw = load_raw_sidecar(target_dir)?;
             let mut rebuilt = build_risum_doc_value(&doc, &raw);
             let mut asset_tuples: Vec<Value> = Vec::new();
             let mut actual_assets = BTreeMap::new();
@@ -739,9 +728,9 @@ pub fn unpack_and_verify_fast(
             let (expected_json, expected_assets) = canonicalize_charx(&archive, false);
             let summary = unpack_charx_archive(archive, target_dir, fallback_name)?;
             let doc = load_workspace(target_dir)?;
-            let raw = read_raw_sidecar(target_dir);
+            let raw = load_raw_sidecar(target_dir)?;
             let (actual_json, actual_assets) =
-                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw, false)?;
+                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw, false, None)?;
             let report = compare_canonical(
                 ArtifactKind::Charx,
                 &source_path.display().to_string(),
@@ -758,9 +747,9 @@ pub fn unpack_and_verify_fast(
             let expected_json = canonicalize_risup(&archive);
             let summary = unpack_risup_archive(archive, target_dir, fallback_name)?;
             let doc = load_workspace(target_dir)?;
-            let raw = read_raw_sidecar(target_dir);
+            let raw = load_raw_sidecar(target_dir)?;
             let (actual_json, actual_assets) =
-                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw, true)?;
+                canonicalize_workspace_doc_in_memory(target_dir, &doc, &raw, true, None)?;
             let report = compare_canonical(
                 ArtifactKind::Risup,
                 &source_path.display().to_string(),
@@ -849,12 +838,13 @@ pub fn verify_unpacked_roundtrip(
     let (kind, expected_json, expected_assets, compare_module_identity) =
         parse_expected_archive(&lower_ext, &bytes)?;
     let doc = load_workspace(unpacked_dir)?;
-    let raw = read_raw_sidecar(unpacked_dir);
+    let raw = load_raw_sidecar(unpacked_dir)?;
     let (actual_json, actual_assets) = canonicalize_workspace_doc_in_memory(
         unpacked_dir,
         &doc,
         &raw,
         compare_module_identity,
+        None,
     )?;
     Ok(compare_canonical(
         kind,

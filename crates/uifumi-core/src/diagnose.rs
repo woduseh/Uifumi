@@ -1349,6 +1349,12 @@ fn diagnose_document_inner(
         if !a.name.is_empty() {
             asset_keys.insert(a.name.clone());
         }
+        for alias in &a.aliases {
+            asset_keys.insert(alias.clone());
+            if !a.ext.is_empty() {
+                asset_keys.insert(format!("{alias}.{}", a.ext));
+            }
+        }
         asset_keys.insert(norm_path);
     }
 
@@ -1828,6 +1834,7 @@ mod tests {
             path: "assets/other/hero.v2.png".into(),
             name: "hero.v2".into(),
             ext: "png".into(),
+            aliases: Vec::new(),
             size_bytes: 128,
             is_icon: false,
         });
@@ -1944,6 +1951,7 @@ mod tests {
                 path: "assets/other/image/Temaia_Default.webp".into(),
                 name: "Temaia_Default".into(),
                 ext: "webp".into(),
+                aliases: Vec::new(),
                 size_bytes: 512,
                 is_icon: false,
             }],
