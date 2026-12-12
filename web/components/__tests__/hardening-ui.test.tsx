@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { act, useEffect } from 'react';
+import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SaveConflict, WorkspaceDocument } from '../../lib/types';
+import type { PatchWorkspaceResponse, SaveConflict, WorkspaceDocument } from '../../lib/types';
 
 // Let React 19 know act() is enabled in this jsdom test environment.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -22,6 +22,12 @@ const apiMocks = vi.hoisted(() => ({
   closeWorkspaceSession: vi.fn().mockResolvedValue({ ok: true }),
   reloadWorkspacePaths: vi.fn(),
   patchWorkspace: vi.fn(),
+  packWorkspace: vi.fn(),
+  pushToUimori: vi.fn(),
+  getUimoriLink: vi.fn(),
+  isTauriRuntime: vi.fn(() => false),
+  onCloseRequested: vi.fn(),
+  destroy: vi.fn(),
   diagnoseWorkspace: vi.fn().mockResolvedValue({
     ok: true,
     error_count: 0,
@@ -33,6 +39,13 @@ const apiMocks = vi.hoisted(() => ({
   externalChangeHandler: null as null | ((dir: string, paths?: string[]) => void),
 }));
 
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    onCloseRequested: apiMocks.onCloseRequested,
+    destroy: apiMocks.destroy,
+  }),
+}));
+
 vi.mock('../../lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/api')>();
   return {
@@ -41,6 +54,10 @@ vi.mock('../../lib/api', async (importOriginal) => {
     closeWorkspaceSession: apiMocks.closeWorkspaceSession,
     reloadWorkspacePaths: apiMocks.reloadWorkspacePaths,
     patchWorkspace: apiMocks.patchWorkspace,
+    packWorkspace: apiMocks.packWorkspace,
+    pushToUimori: apiMocks.pushToUimori,
+    getUimoriLink: apiMocks.getUimoriLink,
+    isTauriRuntime: apiMocks.isTauriRuntime,
     diagnoseWorkspace: apiMocks.diagnoseWorkspace,
     subscribeExternalChanges: vi.fn((cb: (dir: string, paths?: string[]) => void) => {
       apiMocks.externalChangeHandler = cb;
@@ -51,7 +68,9 @@ vi.mock('../../lib/api', async (importOriginal) => {
   };
 });
 
+import { useUimoriSync } from '../../hooks/useUimoriSync';
 import { useWorkspaceSession } from '../../hooks/useWorkspaceSession';
+import { recordConfirmedServerDoc } from '../../lib/api';
 import { ConflictModal } from '../ConflictModal';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { Modal } from '../Modal';
@@ -138,7 +157,70 @@ afterEach(async () => {
     root.unmount();
   });
   container.remove();
+  vi.useRealTimers();
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+const saved: PatchWorkspaceResponse = {
+  ok: true,
+  written: ['description.md'],
+  deleted: [],
+  conflicts: [],
+  resolved_paths: [],
+};
+
+async function openStudio() {
+  const base = makeCharxDoc();
+  const notices = { showToast: vi.fn(), showNotice: vi.fn(), clearError: vi.fn() };
+  const session: {
+    current?: ReturnType<typeof useWorkspaceSession>;
+    link?: ReturnType<typeof useUimoriSync>;
+  } = {};
+  function Harness() {
+    const s = useWorkspaceSession({
+      ...notices,
+      onWorkspaceClosed: () => session.link?.resetUimoriLink(),
+      onAfterSave: (dir) => session.link?.scheduleLiveLinkSync(dir),
+    });
+    session.current = s;
+    session.link = useUimoriSync({ ...notices, setBusy: s.setBusy });
+    return <div data-save-state={s.saveState}>{s.doc?.description ?? ''}</div>;
+  }
+  apiMocks.loadWorkspace.mockReset().mockImplementation(async (dir: string) => {
+    const doc = dir === base.workspace_dir ? base : makeCharxDoc({ workspace_dir: dir });
+    recordConfirmedServerDoc(doc);
+    return doc;
+  });
+  apiMocks.patchWorkspace.mockReset().mockResolvedValue(saved);
+  apiMocks.packWorkspace.mockReset().mockResolvedValue({ byte_size: 104 });
+  apiMocks.pushToUimori.mockReset().mockResolvedValue({ title: 'Bot', synced_in_place: true });
+  apiMocks.getUimoriLink
+    .mockReset()
+    .mockResolvedValue({ base_url: 'http://127.0.0.1:4310/', target_id: 'id' });
+  await act(async () => root.render(<Harness />));
+  const getSession = () => {
+    if (!session.current) throw new Error('useWorkspaceSession not mounted');
+    return session.current;
+  };
+  const getLink = () => {
+    if (!session.link) throw new Error('useUimoriSync not mounted');
+    return session.link;
+  };
+  await act(async () => {
+    await getSession().openWorkspaceDir(base.workspace_dir);
+  });
+  const edit = async (description: string) => {
+    await act(async () => getSession().mutateDoc((p) => ({ ...p, description })));
+  };
+  return { getSession, getLink, edit, dir: base.workspace_dir, ...notices };
+}
 
 describe('Studio hardening UI components & hooks', () => {
   it('switches RisupStudio between toggles and prompts without Rules-of-Hooks crash and renders chat/cache fields', async () => {
@@ -268,9 +350,8 @@ describe('Studio hardening UI components & hooks', () => {
   });
 
   it('useWorkspaceSession passes skipBaselinePaths on external reload and preserves unrelated edits on resolveAcceptDisk', async () => {
-    const baseDoc = makeCharxDoc();
+    const { getSession } = await openStudio();
     const diskExternal = makeCharxDoc({ first_message: 'agent edited hello' });
-    apiMocks.loadWorkspace.mockResolvedValue(baseDoc);
     apiMocks.reloadWorkspacePaths.mockResolvedValue(diskExternal);
     apiMocks.patchWorkspace.mockResolvedValue({
       ok: false,
@@ -287,34 +368,6 @@ describe('Studio hardening UI components & hooks', () => {
         },
       ],
       resolved_paths: [],
-    });
-
-    const sessionRef: { current: ReturnType<typeof useWorkspaceSession> | null } = {
-      current: null,
-    };
-    const getSession = () => {
-      if (!sessionRef.current) throw new Error('useWorkspaceSession not mounted');
-      return sessionRef.current;
-    };
-    function Harness() {
-      const s = useWorkspaceSession({
-        showToast: () => {},
-        showNotice: () => {},
-        clearError: () => {},
-      });
-      useEffect(() => {
-        sessionRef.current = s;
-      });
-      sessionRef.current = s;
-      return <div data-save-state={s.saveState}>{s.doc?.description ?? ''}</div>;
-    }
-
-    await act(async () => {
-      root.render(<Harness />);
-    });
-
-    await act(async () => {
-      await getSession().openWorkspaceDir('C:/work/bot');
     });
 
     // User edits BOTH description.md and first-message.md before debounce fires
@@ -358,4 +411,215 @@ describe('Studio hardening UI components & hooks', () => {
     expect(getSession().doc?.description).toBe('gui unsaved desc');
     expect(getSession().conflicts).toHaveLength(0);
   });
+
+  it.each(['close', 'switch', 'pack', 'push'])(
+    '%s waits for the last edit made during a save',
+    async (action) => {
+      const { getSession, getLink, edit, dir } = await openStudio();
+      const first = deferred<PatchWorkspaceResponse>();
+      const last = deferred<PatchWorkspaceResponse>();
+      apiMocks.patchWorkspace.mockReturnValueOnce(first.promise).mockReturnValueOnce(last.promise);
+      await edit('first');
+      let pending: Promise<unknown>;
+      await act(async () => {
+        const s = getSession();
+        if (action === 'close') pending = s.closeWorkspace();
+        if (action === 'switch') pending = s.openWorkspaceDir('C:/work/new');
+        if (action === 'pack') pending = s.runPack();
+        if (action === 'push') pending = getLink().runPushToUimori(s.doc, s.flushSave);
+      });
+      expect(apiMocks.patchWorkspace).toHaveBeenCalledTimes(1);
+      await edit('second');
+      await act(async () => first.resolve(saved));
+      expect(apiMocks.patchWorkspace).toHaveBeenLastCalledWith(
+        dir,
+        [{ op: 'set_root_field', field: 'description', value: 'second' }],
+        true,
+        undefined,
+      );
+      expect(apiMocks.closeWorkspaceSession).not.toHaveBeenCalled();
+      expect(apiMocks.loadWorkspace).toHaveBeenCalledTimes(1);
+      expect(apiMocks.packWorkspace).not.toHaveBeenCalled();
+      expect(apiMocks.pushToUimori).not.toHaveBeenCalled();
+      await act(async () => {
+        last.resolve(saved);
+        await pending;
+      });
+      expect(apiMocks.patchWorkspace).toHaveBeenCalledTimes(2);
+      if (action === 'close') expect(getSession().doc).toBeNull();
+      if (action === 'switch') expect(getSession().doc?.workspace_dir).toBe('C:/work/new');
+      if (action === 'pack') expect(apiMocks.packWorkspace).toHaveBeenCalledTimes(1);
+      if (action === 'push') expect(apiMocks.pushToUimori).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps the document open when a save of the last edit fails', async () => {
+    const { getSession, edit } = await openStudio();
+    const first = deferred<PatchWorkspaceResponse>();
+    apiMocks.patchWorkspace
+      .mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new Error('full'));
+    await edit('first');
+    let closing: Promise<boolean>;
+    await act(async () => {
+      closing = getSession().closeWorkspace();
+    });
+    await edit('last');
+    await act(async () => {
+      first.resolve(saved);
+      expect(await closing).toBe(false);
+    });
+    expect(getSession().doc?.description).toBe('last');
+    expect(getSession().saveState).toBe('dirty');
+    expect(apiMocks.closeWorkspaceSession).not.toHaveBeenCalled();
+  });
+
+  it('prevents native window destruction until the newest edit is saved', async () => {
+    const bound = deferred<(event: { preventDefault: () => void }) => Promise<void>>();
+    apiMocks.isTauriRuntime.mockReturnValueOnce(true);
+    apiMocks.onCloseRequested.mockImplementationOnce(async (handler) => {
+      bound.resolve(handler);
+      return () => {};
+    });
+    const { edit } = await openStudio();
+    const close = await bound.promise;
+    const first = deferred<PatchWorkspaceResponse>();
+    const last = deferred<PatchWorkspaceResponse>();
+    apiMocks.patchWorkspace.mockReturnValueOnce(first.promise).mockReturnValueOnce(last.promise);
+    await edit('first');
+    let pending: Promise<void>;
+    const preventDefault = vi.fn();
+    await act(async () => {
+      pending = close({ preventDefault });
+    });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    await edit('last');
+    await act(async () => first.resolve(saved));
+    expect(apiMocks.destroy).not.toHaveBeenCalled();
+    expect(apiMocks.patchWorkspace).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      last.resolve(saved);
+      await pending;
+    });
+    expect(apiMocks.destroy).toHaveBeenCalledOnce();
+  });
+
+  it('does not forward a conflict override to an edit made during the save', async () => {
+    const { getSession, edit } = await openStudio();
+    const first = deferred<PatchWorkspaceResponse>();
+    apiMocks.patchWorkspace.mockReturnValueOnce(first.promise);
+    await edit('override');
+    let pending: Promise<boolean>;
+    await act(async () => {
+      pending = getSession().flushSave(true, ['description.md']);
+    });
+    await edit('fresh');
+    await act(async () => {
+      first.resolve(saved);
+      await pending;
+    });
+    expect(apiMocks.patchWorkspace.mock.calls.map((call) => call[3])).toEqual([
+      ['description.md'],
+      undefined,
+    ]);
+  });
+
+  it('leaves the saved workspace in recents after switching to an invalid folder', async () => {
+    const { getSession, edit, dir, showNotice } = await openStudio();
+    await edit('preserved');
+    apiMocks.loadWorkspace.mockRejectedValueOnce(new Error('invalid manifest'));
+    await act(async () => {
+      expect(await getSession().openWorkspaceDir('C:/work/broken')).toBe(false);
+    });
+    expect(apiMocks.patchWorkspace).toHaveBeenCalledWith(
+      dir,
+      [{ op: 'set_root_field', field: 'description', value: 'preserved' }],
+      true,
+      undefined,
+    );
+    expect(getSession().doc).toBeNull();
+    expect(getSession().recent[0].workspace_dir).toBe(dir);
+    expect(showNotice).toHaveBeenCalledWith('invalid manifest', true);
+    apiMocks.loadWorkspace.mockResolvedValueOnce(makeCharxDoc({ description: 'preserved' }));
+    await act(async () => {
+      expect(await getSession().openWorkspaceDir(dir)).toBe(true);
+    });
+    expect(getSession().doc?.description).toBe('preserved');
+  });
+
+  it('ignores a backend document from the previous workspace after a switch', async () => {
+    const { getSession } = await openStudio();
+    const prior = makeCharxDoc({ description: 'late result' });
+    await act(async () => {
+      await getSession().openWorkspaceDir('C:/work/new');
+      await getSession().syncBackendDocument(prior);
+    });
+    expect(getSession().doc?.workspace_dir).toBe('C:/work/new');
+  });
+
+  it('never pushes automatically to a different server', async () => {
+    vi.useFakeTimers();
+    const { getSession, getLink, edit, dir, showNotice } = await openStudio();
+    apiMocks.getUimoriLink.mockResolvedValueOnce({
+      base_url: 'https://elsewhere.example',
+      target_id: 'id',
+    });
+    await act(async () => {
+      getLink().refreshUimoriLink(dir);
+      getLink().setLiveLinkEnabled(true);
+    });
+    await edit('update');
+    await act(async () => {
+      await getSession().flushSave();
+      await vi.runAllTimersAsync();
+    });
+    expect(apiMocks.pushToUimori).not.toHaveBeenCalled();
+    expect(getLink().liveLinkEnabled).toBe(false);
+    expect(showNotice).toHaveBeenCalledWith(expect.stringContaining('서버 주소'), true);
+  });
+
+  it.each(['live', 'manual', 'manual-with-edits', 'disable', 'close'])(
+    'coalesces edits and respects the current Live Link session during %s',
+    async (action) => {
+      vi.useFakeTimers();
+      const { getSession, getLink, edit, dir } = await openStudio();
+      await act(async () => {
+        getLink().refreshUimoriLink(dir);
+        getLink().setLiveLinkEnabled(true);
+      });
+      const pushing = deferred<{ title: string; synced_in_place: boolean }>();
+      apiMocks.pushToUimori.mockReturnValueOnce(pushing.promise);
+      await edit('first');
+      await act(async () => {
+        const s = getSession();
+        if (action.startsWith('manual')) void getLink().runPushToUimori(s.doc, s.flushSave);
+        else await s.flushSave();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        if (action === 'manual') {
+          pushing.resolve({ title: 'Bot', synced_in_place: true });
+        }
+      });
+      expect(apiMocks.pushToUimori).toHaveBeenCalledTimes(1);
+      if (action === 'manual') return;
+      for (const text of ['second', 'third']) {
+        await edit(text);
+        await act(async () => {
+          await getSession().flushSave();
+          await vi.advanceTimersByTimeAsync(500);
+        });
+      }
+      expect(apiMocks.pushToUimori).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        if (action === 'disable') getLink().setLiveLinkEnabled(false);
+        if (action === 'close') await getSession().closeWorkspace();
+        pushing.resolve({ title: 'Bot', synced_in_place: true });
+        await vi.runAllTimersAsync();
+      });
+      expect(apiMocks.pushToUimori).toHaveBeenCalledTimes(
+        action === 'live' || action === 'manual-with-edits' ? 2 : 1,
+      );
+    },
+  );
 });

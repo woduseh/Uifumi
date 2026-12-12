@@ -101,15 +101,18 @@ export function useWorkspaceSession({
   onAfterSaveRef.current = onAfterSave;
   conflictsRef.current = conflicts;
 
+  const cancelScheduledSave = useCallback(() => {
+    if (saveTimerRef.current === null) return;
+    window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+  }, []);
+
   useEffect(() => {
     return () => {
       sessionGenRef.current += 1;
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
+      cancelScheduledSave();
     };
-  }, []);
+  }, [cancelScheduledSave]);
 
   const refreshDiagnosis = useCallback(
     async (dir: string, inMemoryDoc?: WorkspaceDocument, expectedGen?: number) => {
@@ -127,76 +130,56 @@ export function useWorkspaceSession({
 
   const flushSave = useCallback(
     (force = false, forcePaths?: string[]): Promise<boolean> => {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
+      cancelScheduledSave();
 
       const queuedGen = sessionGenRef.current;
       const queuedDir = docRef.current?.workspace_dir;
       if (!queuedDir) return Promise.resolve(false);
 
       const run = async (): Promise<boolean> => {
-        if (sessionGenRef.current !== queuedGen) return false;
-        const toSave = docRef.current;
-        if (!toSave || toSave.workspace_dir !== queuedDir) return false;
-        const targetRev = docRevRef.current;
-        const hasForcePaths = Boolean(forcePaths && forcePaths.length > 0);
-        if (!force && !hasForcePaths && targetRev === savedRevRef.current) return true;
-
-        setSaveState('saving');
+        let override = forcePaths;
         try {
-          const synced = getConfirmedServerDoc(toSave.workspace_dir);
-          const patches = computeWorkspacePatches(synced, toSave);
-          const res = await patchWorkspace(toSave.workspace_dir, patches, true, forcePaths);
-          if (
-            sessionGenRef.current !== queuedGen ||
-            docRef.current?.workspace_dir !== toSave.workspace_dir
-          ) {
-            return false;
-          }
-
-          let savedDoc = toSave;
-          if (res.resolved_paths.length > 0) {
-            savedDoc = applyResolvedPaths(toSave, res.resolved_paths);
-            const latest = docRef.current;
-            if (latest) {
-              const patched = applyResolvedPaths(latest, res.resolved_paths);
-              if (patched !== latest) {
-                docRef.current = patched;
-                setDoc(patched);
-              }
+          for (;;) {
+            const snapshot = docRef.current;
+            if (sessionGenRef.current !== queuedGen || snapshot?.workspace_dir !== queuedDir)
+              return false;
+            const revision = docRevRef.current;
+            if (!force && !override?.length && revision === savedRevRef.current) return true;
+            cancelScheduledSave();
+            setSaveState('saving');
+            const patches = computeWorkspacePatches(getConfirmedServerDoc(queuedDir), snapshot);
+            const res = await patchWorkspace(queuedDir, patches, true, override);
+            const latest: WorkspaceDocument | null = docRef.current;
+            if (sessionGenRef.current !== queuedGen || latest?.workspace_dir !== queuedDir) {
+              return false;
             }
-          }
-          recordConfirmedServerDoc(savedDoc);
-
-          if (res.conflicts.length > 0) {
+            const savedDoc = applyResolvedPaths(snapshot, res.resolved_paths);
+            const resolved =
+              latest === snapshot ? savedDoc : applyResolvedPaths(latest, res.resolved_paths);
+            if (resolved !== latest) {
+              docRef.current = resolved;
+              setDoc(resolved);
+            }
+            recordConfirmedServerDoc(savedDoc);
             setConflicts(res.conflicts);
-            setSaveState('conflict');
-            showToast(
-              `외부 편집 충돌 ${res.conflicts.length}건이 감지되어 덮어쓰기를 중단했습니다.`,
-            );
-            return false;
-          }
-
-          setConflicts([]);
-          baseDocRef.current = savedDoc;
-          savedRevRef.current = targetRev;
-
-          if (docRevRef.current === targetRev) {
+            if (res.conflicts.length > 0) {
+              cancelScheduledSave();
+              setSaveState('conflict');
+              showToast(
+                `외부 편집 충돌 ${res.conflicts.length}건이 감지되어 덮어쓰기를 중단했습니다.`,
+              );
+              return false;
+            }
+            baseDocRef.current = savedDoc;
+            savedRevRef.current = revision;
+            // A conflict override only covers the revision the user approved.
+            override = undefined;
+            if (docRevRef.current !== revision) continue;
             setSaveState('saved');
-            void refreshDiagnosis(toSave.workspace_dir, docRef.current ?? savedDoc, queuedGen);
-            onAfterSaveRef.current?.(toSave.workspace_dir);
+            void refreshDiagnosis(queuedDir, savedDoc, queuedGen);
+            onAfterSaveRef.current?.(queuedDir);
             return true;
           }
-
-          setSaveState('dirty');
-          if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = window.setTimeout(() => {
-            saveTimerRef.current = null;
-            void flushSave(false);
-          }, 250);
-          return true;
         } catch (err) {
           if (sessionGenRef.current === queuedGen) {
             setSaveState(conflictsRef.current.length > 0 ? 'conflict' : 'dirty');
@@ -210,7 +193,7 @@ export function useWorkspaceSession({
       saveChainRef.current = nextPromise;
       return nextPromise;
     },
-    [refreshDiagnosis, showNotice, showToast],
+    [cancelScheduledSave, refreshDiagnosis, showNotice, showToast],
   );
 
   useEffect(() => {
@@ -311,32 +294,46 @@ export function useWorkspaceSession({
     });
   }, []);
 
+  const leaveWorkspace = useCallback(async (): Promise<number | null> => {
+    if (docRef.current && conflictsRef.current.length > 0) {
+      showNotice('미해결 편집 충돌이 있습니다. 충돌을 해결한 뒤 공방을 닫아 주세요.', true);
+      return null;
+    }
+    if (docRef.current && docRevRef.current !== savedRevRef.current) {
+      if (!(await flushSave(false))) return null;
+    }
+    const gen = sessionGenRef.current + 1;
+    sessionGenRef.current = gen;
+    const prevDir = docRef.current?.workspace_dir;
+    if (!prevDir) return gen;
+
+    cancelScheduledSave();
+    docRef.current = null;
+    baseDocRef.current = null;
+    savedRevRef.current = docRevRef.current;
+    setConflicts([]);
+    setDoc(null);
+    setDiagnosis(null);
+    setSaveState('saved');
+    onWorkspaceClosedRef.current?.();
+    try {
+      await closeWorkspaceSession(prevDir);
+      return gen;
+    } catch (err) {
+      if (sessionGenRef.current === gen) {
+        showNotice(err instanceof Error ? err.message : String(err), true);
+      }
+      return null;
+    }
+  }, [cancelScheduledSave, flushSave, showNotice]);
+
   const openWorkspaceDir = useCallback(
     async (dir: string): Promise<boolean> => {
-      if (docRef.current && conflictsRef.current.length > 0) {
-        showNotice('미해결 편집 충돌이 있습니다. 충돌을 해결한 뒤 다른 공방을 열어 주세요.', true);
-        return false;
-      }
-      if (docRef.current && docRevRef.current !== savedRevRef.current) {
-        const saved = await flushSave(false);
-        if (!saved) {
-          showNotice('미저장 변경을 저장하지 못해 공방 전환을 중단했습니다.', true);
-          return false;
-        }
-      }
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      const prevDir = docRef.current?.workspace_dir;
-      const gen = sessionGenRef.current + 1;
-      sessionGenRef.current = gen;
+      const gen = await leaveWorkspace();
+      if (gen === null || sessionGenRef.current !== gen) return false;
       setBusy(true);
       clearError();
       try {
-        if (prevDir && !sameWorkspaceDir(prevDir, dir)) {
-          await closeWorkspaceSession(prevDir).catch(() => {});
-        }
         const loaded = await loadWorkspace(dir);
         if (sessionGenRef.current !== gen) return false;
         baseDocRef.current = loaded;
@@ -367,57 +364,22 @@ export function useWorkspaceSession({
         }
       }
     },
-    [clearError, flushSave, pushRecent, refreshDiagnosis, showNotice],
+    [clearError, leaveWorkspace, pushRecent, refreshDiagnosis, showNotice],
   );
 
   const closeWorkspace = useCallback(async (): Promise<boolean> => {
-    if (docRef.current && conflictsRef.current.length > 0) {
-      showNotice('미해결 편집 충돌이 있습니다. 충돌을 해결한 뒤 공방을 닫아 주세요.', true);
-      return false;
-    }
-    if (docRef.current && docRevRef.current !== savedRevRef.current) {
-      const saved = await flushSave(false);
-      if (!saved) {
-        showNotice('미저장 변경을 저장하지 못해 공방 닫기를 중단했습니다.', true);
-        return false;
-      }
-    }
-    sessionGenRef.current += 1;
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    const prevDir = docRef.current?.workspace_dir;
-    if (prevDir) {
-      void closeWorkspaceSession(prevDir).catch(() => {});
-    } else {
-      recordConfirmedServerDoc(null, prevDir);
-    }
-    docRef.current = null;
-    baseDocRef.current = null;
-    savedRevRef.current = docRevRef.current;
-    setConflicts([]);
-    setDoc(null);
-    setDiagnosis(null);
-    setSaveState('saved');
-    onWorkspaceClosedRef.current?.();
+    const gen = await leaveWorkspace();
+    if (gen === null || sessionGenRef.current !== gen) return false;
+    setBusy(false);
     return true;
-  }, [flushSave, showNotice]);
+  }, [leaveWorkspace]);
 
   const applyBackendDocument = useCallback(
     (diskDoc: WorkspaceDocument, toastOnExternal = false): boolean => {
       const gen = sessionGenRef.current;
       const current = docRef.current;
+      if (!current || !sameWorkspaceDir(current.workspace_dir, diskDoc.workspace_dir)) return false;
       recordConfirmedServerDoc(diskDoc);
-      if (!current || !sameWorkspaceDir(current.workspace_dir, diskDoc.workspace_dir)) {
-        baseDocRef.current = diskDoc;
-        docRef.current = diskDoc;
-        docRevRef.current += 1;
-        savedRevRef.current = docRevRef.current;
-        setDoc(diskDoc);
-        void refreshDiagnosis(diskDoc.workspace_dir, diskDoc, gen);
-        return false;
-      }
       const res = mergeExternalWorkspace(baseDocRef.current, current, diskDoc);
       if (res.conflicts.length === 0) {
         baseDocRef.current = diskDoc;
@@ -429,10 +391,7 @@ export function useWorkspaceSession({
       setDoc(res.merged);
       void refreshDiagnosis(diskDoc.workspace_dir, res.merged, gen);
       if (res.conflicts.length > 0) {
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
+        cancelScheduledSave();
         if (toastOnExternal) {
           showToast(
             `외부 편집 충돌 감지 (${res.conflicts.slice(0, 2).join(', ')}) — 디스크 보호를 위해 자동 덮어쓰기를 중단합니다.`,
@@ -445,7 +404,7 @@ export function useWorkspaceSession({
       }
       return false;
     },
-    [refreshDiagnosis, showToast],
+    [cancelScheduledSave, refreshDiagnosis, showToast],
   );
 
   const reloadWorkspaceFromDisk = useCallback(
@@ -515,7 +474,7 @@ export function useWorkspaceSession({
         );
         if (sessionGenRef.current !== gen) return;
         const remaining = conflictsRef.current.filter((c) => !accepted.has(c.path));
-        const merged = mergeAcceptedDiskPaths(current, fresh, paths);
+        const merged = mergeAcceptedDiskPaths(docRef.current ?? current, fresh, paths);
         const nextBase = baseDocRef.current
           ? mergeAcceptedDiskPaths(baseDocRef.current, fresh, paths)
           : fresh;
@@ -603,7 +562,7 @@ export function useWorkspaceSession({
       docRevRef.current += 1;
       setDoc(next);
       setSaveState(conflictsRef.current.length > 0 ? 'conflict' : 'dirty');
-      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      cancelScheduledSave();
       if (conflictsRef.current.length === 0) {
         saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
@@ -611,7 +570,7 @@ export function useWorkspaceSession({
         }, 650);
       }
     },
-    [flushSave],
+    [cancelScheduledSave, flushSave],
   );
 
   const handleUnpack = useCallback(
@@ -620,7 +579,7 @@ export function useWorkspaceSession({
       clearError();
       try {
         const res = await unpackArchive(sourcePath, targetDir);
-        await openWorkspaceDir(targetDir);
+        if (!(await openWorkspaceDir(targetDir))) return;
         if (res.roundtrip && !res.roundtrip.ok) {
           showNotice(
             `해체 완료 (주의: 왕복 점검에서 드리프트 ${res.roundtrip.drifts.length}건이 감지되었습니다. 진단실에서 확인하세요.)`,
@@ -644,7 +603,7 @@ export function useWorkspaceSession({
       clearError();
       try {
         await initWorkspace(workspaceDir, kind, name);
-        await openWorkspaceDir(workspaceDir);
+        if (!(await openWorkspaceDir(workspaceDir))) return;
         showToast('새 공방을 만들었습니다.');
       } catch (err) {
         showNotice(err instanceof Error ? err.message : String(err), true);
