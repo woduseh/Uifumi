@@ -13,6 +13,7 @@ const ASSETS: AssetEntry[] = [
   {
     path: 'assets/other/hero_smile.webp',
     name: 'hero_smile',
+    aliases: ['happy'],
     ext: 'webp',
     size_bytes: 1024,
     is_icon: false,
@@ -45,6 +46,11 @@ describe('preview-render', () => {
     );
     expect(html.match(/<img\b/g)?.length).toBe(4);
     expect(html).not.toContain('nonexistent_sprite');
+  });
+
+  it('resolves a card alias independently of the image filename', () => {
+    const { html } = renderPreviewHtml('{{img::happy}} {{img::happy.webp}}', '', 'C:/bot', ASSETS);
+    expect(html.match(/hero_smile\.webp/g)).toHaveLength(2);
   });
 
   it('extracts style blocks, rewrites img tags, and strips scripts via DOMPurify', () => {

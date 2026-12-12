@@ -10,7 +10,7 @@ pub use sync_content::{compute_workspace_asset_hashes, compute_workspace_asset_h
 
 use crate::{
     workspace::{
-        load_workspace, pack_to_bytes, read_raw_sidecar, unpack_bytes_to_dir, write_atomic,
+        load_workspace, pack_to_bytes, unpack_bytes_to_dir, write_atomic,
         ArtifactKind,
     },
     Result, UifumiError,
@@ -124,11 +124,38 @@ pub struct UimoriPullResult {
     pub byte_size: u64,
 }
 
+fn read_link(workspace_dir: &Path) -> Result<Option<UimoriLinkState>> {
+    let path = workspace_dir.join(".uifumi").join("uimori-link.json");
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+            UifumiError::Format(format!("서재 연결 파일을 확인하세요 ({}): {e}", path.display()))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn get_uimori_link(workspace_dir: &Path) -> Option<UimoriLinkState> {
-    let p = workspace_dir.join(".uifumi").join("uimori-link.json");
-    fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    read_link(workspace_dir).ok().flatten()
+}
+
+fn checked_revision(link: &UimoriLinkState, existing: &Value) -> Result<i64> {
+    if existing.get("id").and_then(Value::as_str) != Some(link.target_id.as_str()) {
+        return Err(UifumiError::Format("조회한 서재 항목 ID가 연결과 다릅니다.".into()));
+    }
+    let base = link.last_revision.filter(|r| *r > 0).ok_or_else(|| {
+        UifumiError::Format("마지막 동기화 리비전이 없습니다. 새 폴더로 내려받아 변경 내용을 비교하세요.".into())
+    })?;
+    let current = existing.get("revision").and_then(Value::as_i64).ok_or_else(|| {
+        UifumiError::Format("서재 리비전을 확인할 수 없습니다.".into())
+    })?;
+    if base != current {
+        return Err(UifumiError::Format(format!(
+            "서재 편집 충돌 ({}): 공방 r{base}, 서재 r{current}. 새 폴더로 내려받아 변경 내용을 비교하세요.",
+            link.target_id
+        )));
+    }
+    Ok(base)
 }
 
 pub fn save_uimori_link(workspace_dir: &Path, state: &UimoriLinkState) -> Result<()> {
@@ -249,6 +276,7 @@ fn detect_export_ext(
 }
 
 pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<UimoriPullResult> {
+    crate::workspace::require_empty_target(target_dir)?;
     validate_path_segment(&req.target_id, "Uimori 대상")?;
     let mut client = UimoriClient::new(&req.base_url)?;
     client.ensure_authenticated(req.access_token.as_deref())?;
@@ -283,7 +311,7 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
         crate::workspace::save_workspace(target_dir, &pulled_doc)?;
     }
     let (asset_hashes, asset_stats) =
-        compute_workspace_asset_hashes_with_cache(target_dir, None, true);
+        sync_content::checked_asset_hashes(target_dir, None, true)?;
 
     save_uimori_link(
         target_dir,
@@ -321,7 +349,7 @@ fn try_in_place_sync(
 ) -> Result<Option<UimoriPushResult>> {
     validate_path_segment(&link.target_id, "Uimori 링크")?;
     let doc = load_workspace(workspace_dir)?;
-    let raw = read_raw_sidecar(workspace_dir);
+    let raw = crate::workspace::load_raw_sidecar(workspace_dir)?;
 
     match doc.kind {
         ArtifactKind::Risup => sync_preset_in_place(
@@ -346,27 +374,34 @@ fn try_in_place_sync(
 }
 
 pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<UimoriPushResult> {
+    push_workspace(workspace_dir, req, false)
+}
+
+pub fn push_to_uimori_as_new(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<UimoriPushResult> {
+    push_workspace(workspace_dir, req, true)
+}
+
+fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: bool) -> Result<UimoriPushResult> {
     let mut client = UimoriClient::new(&req.base_url)?;
-    client.ensure_authenticated(req.access_token.as_deref())?;
-
-    let existing_link = get_uimori_link(workspace_dir);
-    let prev_stats = existing_link.as_ref().map(|l| &l.asset_stats);
-    let (asset_hashes, asset_stats) =
-        compute_workspace_asset_hashes_with_cache(workspace_dir, prev_stats, req.force_rehash);
-    let same_server_link = existing_link
-        .as_ref()
-        .filter(|l| l.base_url.trim_end_matches('/') == client.base);
-
-    if let Some(link) = same_server_link {
-        if let Some(in_place) = try_in_place_sync(
-            &mut client,
-            workspace_dir,
-            link,
-            &asset_hashes,
-            &asset_stats,
-        )? {
-            return Ok(in_place);
+    let link = read_link(workspace_dir)?.filter(|_| !create_new);
+    if let Some(link) = &link {
+        if link.base_url.trim_end_matches('/') != client.base {
+            return Err(UifumiError::Format(
+                "연결된 서재와 다른 서버입니다. 연결을 확인하거나 새 항목 등록 시 --create-new를 사용하세요.".into(),
+            ));
         }
+    }
+    client.ensure_authenticated(req.access_token.as_deref())?;
+    let (asset_hashes, asset_stats) = sync_content::checked_asset_hashes(
+        workspace_dir, link.as_ref().map(|l| &l.asset_stats), req.force_rehash,
+    )?;
+
+    if let Some(link) = &link {
+        return try_in_place_sync(&mut client, workspace_dir, link, &asset_hashes, &asset_stats)?
+            .ok_or_else(|| UifumiError::Format(format!(
+                "연결된 서재 항목({})을 갱신할 수 없습니다. 대상과 형식, 에셋을 확인하세요. 별도 항목 등록은 --create-new를 사용하세요.",
+                link.target_id
+            )));
     }
 
     let manifest_uimori_kind = load_workspace(workspace_dir)?.manifest.uimori_kind;
@@ -427,7 +462,7 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                 .unwrap_or(&file_name)
                 .to_string();
 
-            let create_chat = req.create_chat && uimori_kind == "bot" && same_server_link.is_none();
+            let create_chat = req.create_chat && uimori_kind == "bot";
             let mut apply_payload = json!({
                 "idempotencyKey": Uuid::new_v4().to_string(),
                 "digest": digest,
@@ -460,8 +495,10 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
 
-            if !target_id.is_empty() {
-                let _ = save_uimori_link(
+            if target_id.is_empty() {
+                return Err(UifumiError::Format("등록 응답에 대상 ID가 없습니다. 재시도 전 서재를 확인하세요.".into()));
+            }
+            save_uimori_link(
                     workspace_dir,
                     &UimoriLinkState {
                         base_url: client.base.clone(),
@@ -472,8 +509,9 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                         asset_hashes,
                         asset_stats,
                     },
-                );
-            }
+                ).map_err(|e| UifumiError::Format(format!(
+                    "서재 등록 완료({target_id}), 연결 파일 저장 실패. 재등록 전 연결을 복구하세요: {e}"
+                )))?;
 
             Ok(UimoriPushResult {
                 artifact_kind: kind,
@@ -533,8 +571,10 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                 .and_then(|v| v.as_i64())
                 .or(Some(1));
 
-            if !target_id.is_empty() {
-                let _ = save_uimori_link(
+            if target_id.is_empty() {
+                return Err(UifumiError::Format("등록 응답에 대상 ID가 없습니다. 재시도 전 서재를 확인하세요.".into()));
+            }
+            save_uimori_link(
                     workspace_dir,
                     &UimoriLinkState {
                         base_url: client.base.clone(),
@@ -545,8 +585,9 @@ pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<U
                         asset_hashes,
                         asset_stats,
                     },
-                );
-            }
+                ).map_err(|e| UifumiError::Format(format!(
+                    "서재 등록 완료({target_id}), 연결 파일 저장 실패. 재등록 전 연결을 복구하세요: {e}"
+                )))?;
 
             Ok(UimoriPushResult {
                 artifact_kind: kind,
@@ -912,6 +953,12 @@ mod tests {
         .unwrap();
 
         fs::write(&extra_path, &png_b).unwrap();
+        let mut raw = crate::workspace::load_raw_sidecar(dir).unwrap();
+        raw.card = Some(json!({"data": {"assets": [
+            {"uri": "embeded://assets/other/smile.png", "name": "happy", "ext": "png"},
+            {"uri": "embedded://assets/other/smile.png", "name": "cheer", "ext": "png"}
+        ]}}));
+        crate::workspace::write_raw_sidecar(dir, &raw).unwrap();
 
         let hash_a = "1".repeat(64);
         let hash_b = "2".repeat(64);
@@ -1010,6 +1057,18 @@ mod tests {
                         assert_eq!(parsed["id"], "bot_assets_1");
                         assert_eq!(parsed["expectedRevision"], rev);
                         stored_pkg = parsed["model"]["package"].clone();
+                        let native = &stored_pkg["nativeRisu"];
+                        let images = native["assets"].as_array().unwrap();
+                        if rev == 1 {
+                            assert_eq!(images.len(), 3);
+                            assert_eq!(images[1]["name"], "happy");
+                            assert_eq!(images[2]["name"], "cheer");
+                            assert_eq!(images[1]["imageId"], images[2]["imageId"]);
+                            assert_eq!(native["card"]["assets"][2]["name"], "cheer");
+                        } else {
+                            assert_eq!(images.len(), 1);
+                            assert_eq!(native["card"]["assets"].as_array().unwrap().len(), 1);
+                        }
                         rev += 1;
                         tiny_http::Response::from_string(
                             json!({ "saved": { "id": "bot_assets_1", "revision": rev }, "created": false })

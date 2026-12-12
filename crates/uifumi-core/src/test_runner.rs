@@ -1,5 +1,5 @@
 use crate::{
-    simulate::{simulate_document, SimChatMessage, SimulateRequest},
+    simulate::{simulate_turn, SimChatMessage, SimulateRequest, SimulationState},
     workspace::{load_workspace, WorkspaceDocument},
     Result, UifumiError,
 };
@@ -248,6 +248,7 @@ fn run_single_scenario(
     let mut running_vars = scenario.variables.clone();
     let mut running_toggles = scenario.toggles.clone();
     let mut history = scenario.chat_history.clone();
+    let mut state = SimulationState::new(scenario.seed);
 
     let base_mode = scenario
         .mode
@@ -290,7 +291,7 @@ fn run_single_scenario(
             seed: scenario.seed,
         };
 
-        let res = simulate_document(doc, &sim_req);
+        let res = simulate_turn(doc, &sim_req, &mut state);
         let mut failures = Vec::new();
         let exp = &turn.expect;
 

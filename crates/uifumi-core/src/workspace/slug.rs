@@ -1,4 +1,4 @@
-use crate::{codec_charx::normalize_zip_path, Result};
+use crate::{codec_charx::sanitize_rel_path, Result};
 use std::{collections::HashSet, fs, io::Write, path::Path};
 
 fn is_windows_reserved_name(stem: &str) -> bool {
@@ -84,10 +84,7 @@ pub(crate) fn short_id_token(id: &str) -> String {
     if is_synthetic_sequential_id(id) {
         return String::new();
     }
-    let clean: String = id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let clean: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     if clean.len() <= 8 {
         clean
     } else {
@@ -118,27 +115,16 @@ pub(crate) fn assign_stable_filename(
     used_lower: &mut HashSet<String>,
     migrate_legacy_numbered: bool,
 ) -> String {
-    let norm_existing = normalize_zip_path(existing_file_path);
-    if !norm_existing.is_empty() {
-        let maybe_name = if expected_dir_prefix.is_empty() {
-            (!norm_existing.contains('/')).then_some(norm_existing.as_str())
-        } else {
-            let prefix = format!("{expected_dir_prefix}/");
-            norm_existing
-                .strip_prefix(&prefix)
-                .filter(|rest| !rest.contains('/'))
-        };
-        if let Some(fname) = maybe_name {
-            let suffix = format!(".{ext}");
-            if let Some(stem) = fname.strip_suffix(&suffix) {
-                let matches_slug =
-                    stem == base_slug || stem.starts_with(&format!("{base_slug}_"));
-                let skip_legacy = migrate_legacy_numbered && is_legacy_numbered_stem(stem);
-                let key = norm_existing.to_lowercase();
-                if !skip_legacy && matches_slug && !used_lower.contains(&key) {
-                    used_lower.insert(key);
-                    return fname.to_string();
-                }
+    if let Ok(existing) = sanitize_rel_path(existing_file_path) {
+        let name = existing.rsplit('/').next().unwrap_or_default();
+        if let Some((stem, suffix)) = name.rsplit_once('.') {
+            let valid_ext = suffix == ext || (ext == "yaml" && suffix == "yml");
+            if valid_ext
+                && !matches!(name, "_order.yaml" | "_index.yaml")
+                && !(migrate_legacy_numbered && is_legacy_numbered_stem(stem))
+                && used_lower.insert(format!("{expected_dir_prefix}/{name}").to_lowercase())
+            {
+                return name.to_string();
             }
         }
     }
@@ -189,13 +175,11 @@ pub(crate) fn assign_stable_dirname(
     migrate_legacy_numbered: bool,
 ) -> String {
     let skip_legacy = migrate_legacy_numbered && is_legacy_numbered_stem(existing_dir_name);
-    if !existing_dir_name.is_empty()
-        && !skip_legacy
-        && (existing_dir_name == base_slug
-            || existing_dir_name.starts_with(&format!("{base_slug}_")))
-        && !used_lower.contains(&existing_dir_name.to_lowercase())
+    if !skip_legacy
+        && !existing_dir_name.contains('/')
+        && sanitize_rel_path(existing_dir_name).is_ok()
+        && used_lower.insert(existing_dir_name.to_lowercase())
     {
-        used_lower.insert(existing_dir_name.to_lowercase());
         return existing_dir_name.to_string();
     }
 

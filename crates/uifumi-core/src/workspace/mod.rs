@@ -8,15 +8,32 @@ mod slug;
 mod triggers;
 mod unpack;
 
+pub(crate) fn target_has_content(dir: &std::path::Path) -> crate::Result<bool> {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn require_empty_target(dir: &std::path::Path) -> crate::Result<()> {
+    if target_has_content(dir)? {
+        return Err(crate::UifumiError::Format(format!(
+            "대상 폴더에 기존 파일이 있습니다. 새 폴더를 선택하세요: {}", dir.display()
+        )));
+    }
+    Ok(())
+}
+
 pub use load::{load_workspace, reload_workspace_paths, scan_assets};
 pub use materialize::{
     materialize_workspace_files, materialize_workspace_with_doc, read_raw_sidecar, save_workspace,
     save_workspace_incremental, save_workspace_incremental_with_options, write_raw_sidecar,
 };
 pub(crate) use materialize::{
-    check_workspace_baselines_clean, collect_normalized_managed_disk_files,
-    collect_normalized_managed_disk_files_under, read_normalized_disk_file,
-    save_delta_files_with_cas, try_render_fast_patch_files,
+    check_save_conflicts, check_workspace_baselines_clean, collect_normalized_managed_disk_files,
+    collect_normalized_managed_disk_files_under, load_raw_sidecar, read_normalized_disk_file,
+    read_raw_bytes, save_delta_files_with_cas, workspace_changes, FileDelta,
 };
 pub use model::{
     ArtifactKind, AssetEntry, GreetingItem, IncrementalSaveReport, LorebookItem, LuaTriggerItem,

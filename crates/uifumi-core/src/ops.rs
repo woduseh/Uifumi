@@ -30,7 +30,7 @@ use crate::{
         UimoriPushRequest,
     },
     workspace::{
-        init_workspace, load_workspace, pack_from_dir, sanitize_slug, save_workspace, summarize,
+        init_workspace, load_workspace, pack_from_dir, summarize,
         unpack_to_dir, ArtifactKind, RegexItem,
     },
 };
@@ -149,32 +149,47 @@ fn parse_severity_filter(raw: Option<&str>) -> Result<Option<Severity>, String> 
     }
 }
 
-fn target_dir_has_existing_content(dir: &Path) -> Result<bool, String> {
-    if !dir.exists() {
-        return Ok(false);
-    }
-    if dir.is_file() {
-        return Err(format!(
-            "대상 경로가 폴더가 아니라 파일입니다: {}",
-            dir.display()
-        ));
-    }
-    if dir.join("uifumi.yaml").exists() {
-        return Ok(true);
-    }
-    let mut entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
-    Ok(entries.next().is_some())
-}
-
 fn ensure_unpack_overwrite_allowed(dst: &Path, overwrite: bool) -> Result<bool, String> {
-    let would_overwrite = target_dir_has_existing_content(dst)?;
-    if would_overwrite && !overwrite {
+    let occupied = crate::workspace::target_has_content(dst).map_err(|e| e.to_string())?;
+    if occupied && !overwrite {
         return Err(format!(
-            "대상 폴더가 이미 비어 있지 않거나 공방(uifumi.yaml)이 존재합니다. 덮어쓰려면 overwrite: true를 지정해 주세요: {}",
+            "대상 폴더에 기존 파일이 있습니다. 새 폴더를 선택하거나 기존 공방 교체를 명시하세요 (--overwrite 또는 overwrite: true): {}",
             dst.display()
         ));
     }
-    Ok(would_overwrite)
+    if occupied && (!dst.join("uifumi.yaml").is_file() || dst.join(".git").exists()
+        || dst.is_symlink() || dst.file_name().is_none()) {
+        return Err("기존 공방 폴더만 교체할 수 있습니다. 저장소 루트나 링크가 아닌 새 폴더를 선택하세요.".into());
+    }
+    Ok(occupied)
+}
+
+fn create_workspace_at(
+    dst: &Path,
+    replace: bool,
+    build: impl FnOnce(&Path) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let mut result = if replace {
+        let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let stage = tempfile::Builder::new().prefix(".uifumi-stage-")
+            .tempdir_in(parent).map_err(|e| e.to_string())?;
+        let mut result = build(stage.path())?;
+        let backup = parent.join(format!(".uifumi-backup-{}", uuid::Uuid::new_v4()));
+        fs::rename(dst, &backup).map_err(|e| format!("기존 공방 백업 실패: {e}"))?;
+        if let Err(e) = fs::rename(stage.path(), dst) {
+            fs::rename(&backup, dst).map_err(|restore| format!(
+                "공방 교체 실패: {e}. 복원 실패: {restore}. 기존 공방 위치: {}", backup.display()
+            ))?;
+            return Err(format!("공방 교체 실패, 기존 공방을 복원했습니다: {e}"));
+        }
+        result["backup_dir"] = json!(backup.display().to_string());
+        result
+    } else {
+        build(dst)?
+    };
+    result["workspace_dir"] = json!(dst.display().to_string());
+    notify_studio_workspace_changed(dst, &[]);
+    Ok(result)
 }
 
 pub fn expand_workspace_targets(
@@ -446,30 +461,30 @@ where
                     "verify": req.verify
                 }));
             }
-            if req.verify {
-                let (summary, _doc, rt) =
-                    unpack_and_verify_fast(src, dst).map_err(|e| e.to_string())?;
-                let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("roundtrip_ok".into(), Value::Bool(rt.ok));
-                    obj.insert(
-                        "roundtrip_drifts".into(),
-                        serde_json::to_value(&rt.drifts).map_err(|e| e.to_string())?,
-                    );
-                    if !rt.asset_mismatches.is_empty() {
+            create_workspace_at(dst, would_overwrite, |dst| {
+                if req.verify {
+                    let (summary, _doc, rt) =
+                        unpack_and_verify_fast(src, dst).map_err(|e| e.to_string())?;
+                    let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("roundtrip_ok".into(), Value::Bool(rt.ok));
                         obj.insert(
-                            "asset_mismatches".into(),
-                            serde_json::to_value(&rt.asset_mismatches).map_err(|e| e.to_string())?,
+                            "roundtrip_drifts".into(),
+                            serde_json::to_value(&rt.drifts).map_err(|e| e.to_string())?,
                         );
+                        if !rt.asset_mismatches.is_empty() {
+                            obj.insert(
+                                "asset_mismatches".into(),
+                                serde_json::to_value(&rt.asset_mismatches).map_err(|e| e.to_string())?,
+                            );
+                        }
                     }
+                    Ok(val)
+                } else {
+                    let summary = unpack_to_dir(src, dst).map_err(|e| e.to_string())?;
+                    serde_json::to_value(summary).map_err(|e| e.to_string())
                 }
-                notify_studio_workspace_changed(dst, &[]);
-                Ok(val)
-            } else {
-                let summary = unpack_to_dir(src, dst).map_err(|e| e.to_string())?;
-                notify_studio_workspace_changed(dst, &[]);
-                serde_json::to_value(summary).map_err(|e| e.to_string())
-            }
+            })
         }
         "init" => {
             let dst_str = req
@@ -496,8 +511,10 @@ where
                     "would_overwrite": would_overwrite
                 }));
             }
-            let doc = init_workspace(dst, kind, work_name).map_err(|e| e.to_string())?;
-            serde_json::to_value(summarize(&doc)).map_err(|e| e.to_string())
+            create_workspace_at(dst, would_overwrite, |dst| {
+                let doc = init_workspace(dst, kind, work_name).map_err(|e| e.to_string())?;
+                serde_json::to_value(summarize(&doc)).map_err(|e| e.to_string())
+            })
         }
         "uimori_list" => {
             let (base_url, token) = resolve_auth(
@@ -542,18 +559,19 @@ where
                     "would_overwrite": would_overwrite
                 }));
             }
-            let res = pull_from_uimori(
-                &UimoriPullRequest {
-                    base_url,
-                    access_token,
-                    resource_kind,
-                    target_id,
-                },
-                dst,
-            )
-            .map_err(|e| e.to_string())?;
-            notify_studio_workspace_changed(dst, &[]);
-            serde_json::to_value(res).map_err(|e| e.to_string())
+            create_workspace_at(dst, would_overwrite, |dst| {
+                let res = pull_from_uimori(
+                    &UimoriPullRequest {
+                        base_url,
+                        access_token,
+                        resource_kind,
+                        target_id,
+                    },
+                    dst,
+                )
+                .map_err(|e| e.to_string())?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            })
         }
         other => Err(format!("지원하지 않는 risu_unpack 액션입니다: {other}")),
     }
@@ -745,7 +763,8 @@ pub fn execute_refactor_op(req: RefactorOpRequest) -> Result<Value, String> {
     match req.action.as_str() {
         "rename_variable" => {
             let ws = Path::new(require_non_empty(req.workspace_dir.as_deref(), "workspace_dir")?);
-            let mut doc = load_workspace(ws).map_err(|e| e.to_string())?;
+            let mut edit = crate::store::WorkspaceEdit::load(ws).map_err(|e| e.to_string())?;
+            let doc = &mut edit.document;
             if let Some(arr) = req.renames {
                 if arr.is_empty() {
                     return Err("renames 배열이 비어 있습니다.".into());
@@ -770,7 +789,7 @@ pub fn execute_refactor_op(req: RefactorOpRequest) -> Result<Value, String> {
                     let mut candidate = doc.clone();
                     match rename_variable_in_doc(&mut candidate, &item.old_name, &item.new_name) {
                         Ok(rep) => {
-                            doc = candidate;
+                            *doc = candidate;
                             succeeded += 1;
                             any_occurrences += rep.occurrences;
                             for f in &rep.updated_files {
@@ -795,7 +814,7 @@ pub fn execute_refactor_op(req: RefactorOpRequest) -> Result<Value, String> {
                 }
 
                 if !req.dry_run && any_occurrences > 0 {
-                    save_workspace(ws, &doc).map_err(|e| e.to_string())?;
+                    edit.save(ws).map_err(|e| e.to_string())?;
                     let touched_vec: Vec<String> = touched.into_iter().collect();
                     notify_studio_workspace_changed(ws, &touched_vec);
                 }
@@ -813,9 +832,9 @@ pub fn execute_refactor_op(req: RefactorOpRequest) -> Result<Value, String> {
                 let old_name = require_non_empty(req.old_name.as_deref(), "old_name")?;
                 let new_name = require_non_empty(req.new_name.as_deref(), "new_name")?;
                 let report =
-                    rename_variable_in_doc(&mut doc, old_name, new_name).map_err(|e| e.to_string())?;
+                    rename_variable_in_doc(doc, old_name, new_name).map_err(|e| e.to_string())?;
                 if !req.dry_run && report.occurrences > 0 {
-                    save_workspace(ws, &doc).map_err(|e| e.to_string())?;
+                    edit.save(ws).map_err(|e| e.to_string())?;
                     notify_studio_workspace_changed(ws, &report.updated_files);
                 }
                 let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
@@ -1868,36 +1887,11 @@ fn preview_asset_renames(
     ws: &Path,
     pairs: &[(String, String)],
 ) -> Result<Value, String> {
-    let mut planned = Vec::with_capacity(pairs.len());
-    for (rel_path, new_stem_raw) in pairs {
-        let norm_rel = sanitize_rel_path(rel_path).map_err(|e| e.to_string())?;
-        if !norm_rel.starts_with("assets/") {
-            return Err(format!("잘못된 에셋 경로입니다: {rel_path}"));
-        }
-        let old_full = ws.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if !old_full.is_file() {
-            return Err(format!("에셋 파일을 찾을 수 없습니다: {norm_rel}"));
-        }
-        let stem_input = Path::new(new_stem_raw)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(new_stem_raw.as_str());
-        let clean = sanitize_slug(stem_input, "");
-        if clean.is_empty() {
-            return Err("새 에셋 이름이 비어 있습니다.".into());
-        }
-        let ext = old_full
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("png")
-            .to_ascii_lowercase();
-        let parent_rel = norm_rel
-            .rsplit_once('/')
-            .map(|(dir, _)| dir)
-            .unwrap_or("assets/other");
-        let new_rel = format!("{parent_rel}/{clean}.{ext}");
-        planned.push(json!({ "from": norm_rel, "to": new_rel }));
-    }
+    let planned: Vec<_> = crate::assets::plan_asset_renames(ws, pairs)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(from, to)| json!({ "from": from, "to": to }))
+        .collect();
     Ok(json!({
         "dry_run": true,
         "count": planned.len(),
@@ -1926,6 +1920,7 @@ pub fn execute_assets_op_with_media(req: AssetsOpRequest) -> Result<OpCallOutput
                 let needle = q.to_ascii_lowercase();
                 assets.retain(|a| {
                     a.name.to_ascii_lowercase().contains(&needle)
+                        || a.aliases.iter().any(|name| name.to_ascii_lowercase().contains(&needle))
                         || a.path.to_ascii_lowercase().contains(&needle)
                 });
             }
@@ -2149,17 +2144,8 @@ pub fn execute_assets_op_with_media(req: AssetsOpRequest) -> Result<OpCallOutput
                 .collect();
             if !rel_paths.is_empty() {
                 if req.dry_run {
-                    let mut planned = Vec::with_capacity(rel_paths.len());
-                    for rel_path in &rel_paths {
-                        let norm = sanitize_rel_path(rel_path).map_err(|e| e.to_string())?;
-                        if !norm.starts_with("assets/") {
-                            return Err(format!("잘못된 에셋 경로입니다: {rel_path}"));
-                        }
-                        if !ws.join(norm.replace('/', std::path::MAIN_SEPARATOR_STR)).is_file() {
-                            return Err(format!("삭제할 에셋 파일을 찾을 수 없습니다: {norm}"));
-                        }
-                        planned.push(norm);
-                    }
+                    let planned = crate::assets::plan_asset_deletes(ws, &rel_paths)
+                        .map_err(|e| e.to_string())?;
                     return Ok(OpCallOutput::json(json!({
                         "dry_run": true,
                         "deleted": false,
@@ -2176,17 +2162,12 @@ pub fn execute_assets_op_with_media(req: AssetsOpRequest) -> Result<OpCallOutput
             } else {
                 let rel = require_non_empty(req.rel_path.as_deref(), "rel_path")?;
                 if req.dry_run {
-                    let norm = sanitize_rel_path(rel).map_err(|e| e.to_string())?;
-                    if !norm.starts_with("assets/") {
-                        return Err(format!("잘못된 에셋 경로입니다: {rel}"));
-                    }
-                    if !ws.join(norm.replace('/', std::path::MAIN_SEPARATOR_STR)).is_file() {
-                        return Err(format!("삭제할 에셋 파일을 찾을 수 없습니다: {norm}"));
-                    }
+                    let paths = crate::assets::plan_asset_deletes(ws, &[rel.to_owned()])
+                        .map_err(|e| e.to_string())?;
                     return Ok(OpCallOutput::json(json!({
                         "dry_run": true,
                         "deleted": false,
-                        "path": norm
+                        "path": paths[0]
                     })));
                 }
                 delete_workspace_asset(ws, rel).map_err(|e| e.to_string())?;

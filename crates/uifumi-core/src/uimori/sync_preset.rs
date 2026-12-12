@@ -74,78 +74,72 @@ pub(super) fn sync_preset_in_place(
     current_hashes: &BTreeMap<String, String>,
     current_stats: &BTreeMap<String, AssetStatEntry>,
 ) -> Result<Option<UimoriPushResult>> {
-            if link.resource_kind != "prompt-preset" {
-                return Ok(None);
-            }
-            let get_resp = client.get_bytes(&format!("/api/resources/prompt-preset/{}", link.target_id))?;
-            if get_resp.status == 404 {
-                return Ok(None);
-            }
-            let existing = parse_json_or_err(&get_resp, "프리셋 조회")?;
-            let revision = existing.get("revision").and_then(|v| v.as_i64()).unwrap_or(1);
-            let role = existing
-                .get("role")
-                .and_then(|v| v.as_str())
-                .unwrap_or("main")
-                .to_string();
-            let mut program = existing.get("program").cloned().unwrap_or_else(|| json!({}));
-            let raw_values = existing.get("values").cloned().unwrap_or_else(|| json!({}));
-            let values = reconcile_risup_values(&doc.toggles, &raw_values);
+    if link.resource_kind != "prompt-preset" {
+        return Ok(None);
+    }
+    let get_resp = client.get_bytes(&format!("/api/resources/prompt-preset/{}", link.target_id))?;
+    let existing = parse_json_or_err(&get_resp, "프리셋 조회")?;
+    let revision = super::checked_revision(link, &existing)?;
+    let role = existing
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main")
+        .to_string();
+    let mut program = existing.get("program").cloned().unwrap_or_else(|| json!({}));
+    let raw_values = existing.get("values").cloned().unwrap_or_else(|| json!({}));
+    let values = reconcile_risup_values(&doc.toggles, &raw_values);
 
-            let mut updated_preset = build_risup_doc_value(doc, raw);
-            strip_sensitive_keys(&mut updated_preset);
-            if let Some(nrp) = program
-                .get_mut("nativeRisuPreset")
-                .and_then(|v| v.as_object_mut())
-            {
-                nrp.insert("preset".into(), updated_preset);
-            } else {
-                return Ok(None);
-            }
+    let mut updated_preset = build_risup_doc_value(doc, raw);
+    strip_sensitive_keys(&mut updated_preset);
+    if let Some(nrp) = program
+        .get_mut("nativeRisuPreset")
+        .and_then(|v| v.as_object_mut())
+    {
+        nrp.insert("preset".into(), updated_preset);
+    } else {
+        return Ok(None);
+    }
 
-            let save_payload = json!({
-                "kind": "prompt-preset",
-                "id": link.target_id,
-                "expectedRevision": revision,
-                "model": {
-                    "title": doc.manifest.name,
-                    "role": role,
-                    "program": program,
-                    "values": values
-                }
-            });
-            let payload_bytes = serde_json::to_vec(&save_payload)?;
-            let save_resp = client.post_bytes("/api/resources/save", "application/json", &payload_bytes)?;
-            if save_resp.status == 404 {
-                return Ok(None);
-            }
-            let saved = parse_json_or_err(&save_resp, "프리셋 인플레이스 반영")?;
-            let next_rev = saved
-                .pointer("/saved/revision")
-                .and_then(|v| v.as_i64())
-                .or(Some(revision + 1));
+    let save_payload = json!({
+        "kind": "prompt-preset",
+        "id": link.target_id,
+        "expectedRevision": revision,
+        "model": {
+            "title": doc.manifest.name,
+            "role": role,
+            "program": program,
+            "values": values
+        }
+    });
+    let payload_bytes = serde_json::to_vec(&save_payload)?;
+    let save_resp = client.post_bytes("/api/resources/save", "application/json", &payload_bytes)?;
+    let saved = parse_json_or_err(&save_resp, "프리셋 인플레이스 반영")?;
+    let next_rev = saved
+        .pointer("/saved/revision")
+        .and_then(|v| v.as_i64())
+        .or(Some(revision + 1));
 
-            save_uimori_link(
-                workspace_dir,
-                &UimoriLinkState {
-                    base_url: client.base.clone(),
-                    resource_kind: "prompt-preset".into(),
-                    target_id: link.target_id.clone(),
-                    title: doc.manifest.name.clone(),
-                    last_revision: next_rev,
-                    asset_hashes: current_hashes.clone(),
-                    asset_stats: current_stats.clone(),
-                },
-            )?;
+    save_uimori_link(
+        workspace_dir,
+        &UimoriLinkState {
+            base_url: client.base.clone(),
+            resource_kind: "prompt-preset".into(),
+            target_id: link.target_id.clone(),
+            title: doc.manifest.name.clone(),
+            last_revision: next_rev,
+            asset_hashes: current_hashes.clone(),
+            asset_stats: current_stats.clone(),
+        },
+    )?;
 
-            Ok(Some(UimoriPushResult {
-                artifact_kind: ArtifactKind::Risup,
-                title: doc.manifest.name.clone(),
-                target_id: link.target_id.clone(),
-                created: false,
-                synced_in_place: true,
-                revision: next_rev,
-                chat_id: None,
-                byte_size: payload_bytes.len() as u64,
-            }))
+    Ok(Some(UimoriPushResult {
+        artifact_kind: ArtifactKind::Risup,
+        title: doc.manifest.name.clone(),
+        target_id: link.target_id.clone(),
+        created: false,
+        synced_in_place: true,
+        revision: next_rev,
+        chat_id: None,
+        byte_size: payload_bytes.len() as u64,
+    }))
 }

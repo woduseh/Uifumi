@@ -47,7 +47,7 @@ Run `uifumi.exe --help` for full options.
 ```powershell
 # Initialize or unpack an archive (.charx / .risum / .risup / PNG / JSON)
 .\target\release\uifumi.exe init .\my-bot --kind charx --name "New Work"
-.\target\release\uifumi.exe unpack .\character.charx .\my-bot --verify
+.\target\release\uifumi.exe unpack .\character.charx .\imported-bot --verify
 
 # Diagnose, verify round-trip integrity, audit end-to-end, or diff two targets
 .\target\release\uifumi.exe diagnose .\my-bot
@@ -63,13 +63,21 @@ Run `uifumi.exe --help` for full options.
 
 # Sync with a local or HTTPS Uimori server (reads UIMORI_ACCESS_TOKEN by default; override with --token-env)
 .\target\release\uifumi.exe list-uimori --url http://127.0.0.1:4310
-.\target\release\uifumi.exe pull-uimori .\my-bot --id <target_id> --kind content --url https://your-uimori.example
+.\target\release\uifumi.exe pull-uimori .\from-library --id <target_id> --kind content --url https://your-uimori.example
 .\target\release\uifumi.exe push-uimori .\my-bot --watch
 
 # Pack back into an archive, or run the local loopback bridge for web dev
 .\target\release\uifumi.exe pack .\my-bot .\character-out.charx
 .\target\release\uifumi.exe serve --port 4320
 ```
+
+### Working with existing projects
+
+- Use a new or empty destination for `init`, `unpack`, and `pull-uimori`. To replace an existing workspace explicitly, pass `--overwrite` (MCP `overwrite: true`). The previous folder stays in a sibling directory reported as `backup_dir`. Its library link and assets do not carry over.
+- A linked `push-uimori` stops if the remote revision changed or the target disappeared. Pull to a different folder, compare with `diff`, and apply edits to the current revision. Use `--create-new` only to import separately and relink this workspace.
+- An explicit `simulate --seed` makes Lua and CBS randomness reproducible and fixes the clock at midnight UTC on 2000-01-01. `simulate .\my-bot --cases-stdin --json` reads a JSON array such as `[{"message":"library"},{"message":"garden"}]`, loads the workspace once, and returns independent results in order. Use `test` for stateful scenarios.
+
+[Code and regression test map (Korean)](REPO-MAP.md)
 
 ## MCP Server Setup (Antigravity / Claude Code / Codex)
 

@@ -24,10 +24,11 @@ use uifumi_core::{
     simulate::{simulate_workspace, SimChatMessage, SimulateRequest},
     test_runner::{format_test_report_text, run_workspace_tests},
     uimori::{
-        list_uimori_library, pull_from_uimori, push_to_uimori, UimoriPullRequest, UimoriPushRequest,
+        list_uimori_library, push_to_uimori, push_to_uimori_as_new, UimoriPushRequest,
     },
     watcher::{canonical_or_raw, normalize_rel},
-    workspace::{init_workspace, pack_from_dir, ArtifactKind},
+    ops::{execute_unpack_op, UnpackOpRequest},
+    workspace::pack_from_dir,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -37,12 +38,12 @@ enum CliArtifactKind {
     Risup,
 }
 
-impl From<CliArtifactKind> for ArtifactKind {
-    fn from(value: CliArtifactKind) -> Self {
-        match value {
-            CliArtifactKind::Charx => ArtifactKind::Charx,
-            CliArtifactKind::Risum => ArtifactKind::Risum,
-            CliArtifactKind::Risup => ArtifactKind::Risup,
+impl CliArtifactKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Charx => "charx",
+            Self::Risum => "risum",
+            Self::Risup => "risup",
         }
     }
 }
@@ -115,6 +116,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Unpack {
+        /// 기존 공방을 같은 상위 폴더에 백업하고 새 공방으로 교체
+        #[arg(long)]
+        overwrite: bool,
         /// 원본 아카이브 파일 경로
         input: PathBuf,
         /// 해체 결과를 저장할 공방 폴더 경로
@@ -136,6 +140,9 @@ enum Commands {
     },
     /// 새 평문 공방 폴더를 초기화합니다.
     Init {
+        /// 기존 공방을 같은 상위 폴더에 백업하고 새 공방으로 교체
+        #[arg(long)]
+        overwrite: bool,
         /// 생성할 공방 폴더 경로
         workspace_dir: PathBuf,
         /// 아티팩트 종류
@@ -198,6 +205,9 @@ enum Commands {
     },
     /// Lua 트리거·로어북·CBS·정규식 파이프라인을 시뮬레이션합니다.
     Simulate {
+        /// 표준 입력에서 사례 JSON 배열을 읽고 공방을 한 번만 로드 (--json 필요)
+        #[arg(long, requires = "json")]
+        cases_stdin: bool,
         /// 시뮬레이션할 공방 폴더 경로
         workspace_dir: PathBuf,
         /// 유저 입력 메시지
@@ -236,7 +246,7 @@ enum Commands {
         /// 로어북 재귀 스캔 비활성화 (기본값, 하위 호환용)
         #[arg(long)]
         no_recursion: bool,
-        /// 결정적 랜덤·주사위·로어북 확률용 시드
+        /// 결정적 난수·주사위·로어북 확률용 시드 (지정 시 시각은 2000-01-01 UTC로 고정)
         #[arg(long)]
         seed: Option<u64>,
         /// 선행 멀티턴 히스토리 (ROLE:TEXT, 반복 지정 가능, 예: user:안녕)
@@ -296,6 +306,9 @@ enum Commands {
     },
     /// 공방 변경 사항을 Uimori 서재로 푸시(신규 등록 또는 인플레이스 동기화)합니다.
     PushUimori {
+        /// 기존 연결을 갱신하지 않고 새 서재 항목으로 등록한 뒤 연결
+        #[arg(long, conflicts_with = "watch")]
+        create_new: bool,
         /// 푸시할 공방 폴더 경로
         workspace_dir: PathBuf,
         /// Uimori 서버 기본 URL (생략 시 UIMORI_URL / UIMORI_PUBLIC_ORIGIN / http://127.0.0.1:4310)
@@ -332,6 +345,9 @@ enum Commands {
     },
     /// Uimori 서재에서 항목을 내려받아 평문 공방 폴더로 해체합니다.
     PullUimori {
+        /// 기존 공방을 같은 상위 폴더에 백업하고 새 공방으로 교체
+        #[arg(long)]
+        overwrite: bool,
         /// 해체 결과를 저장할 공방 폴더 경로 (-o/--output으로도 지정 가능)
         target_dir: Option<PathBuf>,
         /// 해체 결과를 저장할 공방 폴더 경로 별칭
@@ -515,6 +531,13 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
     Ok(())
 }
 
+fn write_workspace(req: UnpackOpRequest) -> Result<(), String> {
+    let result = execute_unpack_op(req, |url, tok, env| {
+        (uimori_env::resolve_uimori_url(url), uimori_env::resolve_uimori_token(tok, env))
+    })?;
+    print_json!(&result)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res: Result<(), String> = match cli.command {
@@ -522,24 +545,16 @@ fn main() -> ExitCode {
             input,
             target_dir,
             verify,
+            overwrite,
             ..
-        } => {
-            let req = uifumi_core::ops::UnpackOpRequest {
-                action: "unpack".into(),
-                source_path: Some(input.to_string_lossy().to_string()),
-                target_dir: Some(target_dir.to_string_lossy().to_string()),
-                verify,
-                overwrite: true,
-                ..Default::default()
-            };
-            uifumi_core::ops::execute_unpack_op(req, |url, tok, env| {
-                (
-                    uimori_env::resolve_uimori_url(url),
-                    uimori_env::resolve_uimori_token(tok, env),
-                )
-            })
-            .and_then(|val| print_json!(&val))
-        }
+        } => write_workspace(UnpackOpRequest {
+            action: "unpack".into(),
+            source_path: Some(input.to_string_lossy().into_owned()),
+            target_dir: Some(target_dir.to_string_lossy().into_owned()),
+            verify,
+            overwrite,
+            ..Default::default()
+        }),
         Commands::Pack {
             workspace_dir,
             output,
@@ -551,10 +566,16 @@ fn main() -> ExitCode {
             workspace_dir,
             kind,
             name,
+            overwrite,
             ..
-        } => init_workspace(&workspace_dir, kind.into(), &name)
-            .map_err(|e| e.to_string())
-            .and_then(|doc| print_json!(&uifumi_core::workspace::summarize(&doc))),
+        } => write_workspace(UnpackOpRequest {
+            action: "init".into(),
+            target_dir: Some(workspace_dir.to_string_lossy().into_owned()),
+            kind: Some(kind.as_str().into()),
+            name: Some(name),
+            overwrite,
+            ..Default::default()
+        }),
         Commands::Diagnose { targets, json } => {
             if targets.len() == 1 && targets[0].join("uifumi.yaml").is_file() {
                 diagnose_workspace(&targets[0])
@@ -788,6 +809,7 @@ fn main() -> ExitCode {
             })
         }
         Commands::Simulate {
+            cases_stdin,
             workspace_dir,
             message,
             mode,
@@ -830,9 +852,24 @@ fn main() -> ExitCode {
                     enable_recursion: recursion && !no_recursion,
                     seed,
                 };
-                simulate_workspace(&workspace_dir, &req).map_err(|e| e.to_string())
-            })
-            .and_then(|out| {
+                if cases_stdin {
+                    let cases: Vec<uifumi_core::simulate::SimulateCaseOverride> =
+                        serde_json::from_reader(std::io::BufReader::new(std::io::stdin().lock()))
+                            .map_err(|e| format!("--cases-stdin JSON 배열 처리 오류: {e}"))?;
+                    if cases.is_empty() {
+                        return Err("--cases-stdin에 시뮬레이션 사례가 필요합니다.".into());
+                    }
+                    let batch = uifumi_core::simulate::simulate_workspace_batch(&workspace_dir, &req, &cases)
+                        .map_err(|e| e.to_string())?;
+                    let mut output = Vec::with_capacity(batch.len());
+                    for (label, result) in batch {
+                        let mut row = serde_json::to_value(result).map_err(|e| e.to_string())?;
+                        row["label"] = json!(label);
+                        output.push(row);
+                    }
+                    return serde_json::to_writer(std::io::stdout().lock(), &output).map_err(|e| e.to_string());
+                }
+                let out = simulate_workspace(&workspace_dir, &req).map_err(|e| e.to_string())?;
                 if json {
                     print_json!(&out)
                 } else {
@@ -922,6 +959,7 @@ fn main() -> ExitCode {
                 print_json!(&report)
             }),
         Commands::PushUimori {
+            create_new,
             workspace_dir,
             url,
             token_env,
@@ -940,7 +978,11 @@ fn main() -> ExitCode {
                 force_rehash,
                 content_kind: kind,
             };
-            if watch {
+            if create_new {
+                push_to_uimori_as_new(&workspace_dir, &req)
+                    .map_err(|e| e.to_string())
+                    .and_then(|out| print_json!(&out))
+            } else if watch {
                 run_watch_push_uimori(&workspace_dir, &req)
             } else {
                 push_to_uimori(&workspace_dir, &req)
@@ -956,6 +998,7 @@ fn main() -> ExitCode {
                 .and_then(|items| print_json!(&items))
         }
         Commands::PullUimori {
+            overwrite,
             target_dir,
             output,
             id,
@@ -969,21 +1012,15 @@ fn main() -> ExitCode {
                     .to_string()
             });
             resolved_dir.and_then(|dst| {
-                let base_url = uimori_env::resolve_uimori_url(url.as_deref());
-                let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
-                pull_from_uimori(
-                    &UimoriPullRequest {
-                        base_url,
-                        access_token: token,
-                        resource_kind: kind.as_str().into(),
-                        target_id: id,
-                    },
-                    &dst,
-                )
-                .map_err(|e| e.to_string())
-                .and_then(|out| {
-                    uifumi_core::store::notify_studio_workspace_changed(&dst, &[]);
-                    print_json!(&out)
+                write_workspace(UnpackOpRequest {
+                    action: "uimori_pull".into(),
+                    target_dir: Some(dst.to_string_lossy().into_owned()),
+                    resource_kind: Some(kind.as_str().into()),
+                    target_id: Some(id),
+                    base_url: url,
+                    token_env: Some(token_env),
+                    overwrite,
+                    ..Default::default()
                 })
             })
         }

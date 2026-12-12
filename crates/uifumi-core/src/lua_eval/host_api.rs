@@ -1,4 +1,5 @@
 use super::{is_display_event, lua_val_to_string, LuaHostState};
+use crate::simulate::cbs_eval::{eval_cbs_text_with_env, CbsEnv};
 use mlua::{serde::SerializeOptions, AppDataRef, AppDataRefMut, Lua, LuaSerdeExt, MultiValue, Value as LuaValue};
 use serde_json::Value as JsonValue;
 use std::sync::atomic::Ordering;
@@ -10,7 +11,7 @@ const MAX_LUA_VAR_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LUA_MESSAGES: usize = 2_000;
 const MAX_LUA_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
-fn state_ref(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaHostState>> {
+pub(super) fn state_ref(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaHostState>> {
     let r = lua
         .app_data_ref::<LuaHostState>()
         .ok_or_else(|| mlua::Error::RuntimeError("LuaHostState가 초기화되지 않았습니다.".into()))?;
@@ -22,7 +23,7 @@ fn state_ref(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaHostState>> {
     Ok(r)
 }
 
-fn state_mut(lua: &Lua) -> mlua::Result<AppDataRefMut<'_, LuaHostState>> {
+pub(super) fn state_mut(lua: &Lua) -> mlua::Result<AppDataRefMut<'_, LuaHostState>> {
     let r = lua
         .app_data_mut::<LuaHostState>()
         .ok_or_else(|| mlua::Error::RuntimeError("LuaHostState가 초기화되지 않았습니다.".into()))?;
@@ -173,11 +174,18 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, text: String| {
             let mut guard = state_mut(lua)?;
             let st = &mut *guard;
-            Ok(crate::simulate::eval_cbs_text(
+            Ok(eval_cbs_text_with_env(
                 &text,
-                &st.char_name,
-                &st.user_name,
+                CbsEnv {
+                    char_desc: &st.description,
+                    first_message: &st.first_message,
+                    global_note: &st.global_note,
+                    personality: &st.personality,
+                    scenario: &st.scenario,
+                    ..CbsEnv::new(&st.char_name, &st.user_name, &mut st.simulation)
+                },
                 &mut st.vars,
+                &mut Default::default(),
                 &st.toggles,
             ))
         })?,

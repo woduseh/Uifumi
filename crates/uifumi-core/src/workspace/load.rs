@@ -97,7 +97,8 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
     let regex_scripts = load_regex_dir(workspace_dir)?;
     let trigger_scripts = load_triggers_file(workspace_dir)?;
     let prompts = load_prompts_dir(workspace_dir)?;
-    let assets = scan_assets(workspace_dir)?;
+    let card = raw.card.as_ref().and_then(|c| c.get("data"));
+    let assets = scan_assets_with_card(workspace_dir, card)?;
     let illustration_profiles = load_illustration_profiles_file(workspace_dir)?;
     let translation_guide = load_translation_guide_file(workspace_dir)?;
 
@@ -105,6 +106,8 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
         kind,
         manifest,
+        scenario: card.and_then(|c| c.get("scenario")).and_then(Value::as_str).unwrap_or_default().into(),
+        personality: card.and_then(|c| c.get("personality")).and_then(Value::as_str).unwrap_or_default().into(),
         description,
         first_message,
         global_note,
@@ -851,6 +854,11 @@ fn load_prompts_dir(workspace_dir: &Path) -> Result<Vec<PromptBlockItem>> {
 const MAX_ASSET_WALK_DEPTH: usize = 32;
 
 pub fn scan_assets(workspace_dir: &Path) -> Result<Vec<AssetEntry>> {
+    let raw = load_raw_sidecar(workspace_dir)?;
+    scan_assets_with_card(workspace_dir, raw.card.as_ref().and_then(|c| c.get("data")))
+}
+
+fn scan_assets_with_card(workspace_dir: &Path, card: Option<&Value>) -> Result<Vec<AssetEntry>> {
     let assets_dir = workspace_dir.join("assets");
     if !assets_dir.exists() {
         return Ok(Vec::new());
@@ -858,6 +866,22 @@ pub fn scan_assets(workspace_dir: &Path) -> Result<Vec<AssetEntry>> {
     let mut out = Vec::new();
     collect_assets_recursive(workspace_dir, &assets_dir, 0, &mut out)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
+    if let Some(bindings) = card.and_then(|c| c.get("assets")).and_then(Value::as_array) {
+        for binding in bindings {
+            let Some(path) = binding["uri"].as_str().and_then(crate::codec_charx::resolve_local_asset_path) else {
+                continue;
+            };
+            let Some(name) = binding["name"].as_str().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            if let Ok(index) = out.binary_search_by(|a| a.path.cmp(&path)) {
+                let asset = &mut out[index];
+                if name != asset.name && !asset.aliases.iter().any(|alias| alias == name) {
+                    asset.aliases.push(name.to_owned());
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -870,10 +894,9 @@ fn collect_assets_recursive(
     if depth > MAX_ASSET_WALK_DEPTH {
         return Ok(());
     }
-    for entry in fs::read_dir(dir)?.filter_map(|e| e.ok()) {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
         if ft.is_symlink() {
             continue;
         }
@@ -895,8 +918,9 @@ fn collect_assets_recursive(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let size_bytes = entry.metadata()?.len();
             out.push(AssetEntry {
+                aliases: Vec::new(),
                 is_icon: rel.starts_with("assets/icon/"),
                 path: rel,
                 name,

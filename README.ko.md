@@ -44,7 +44,7 @@ my-bot/
 ```powershell
 # 새 공방 초기화 또는 아카이브(.charx / .risum / .risup / PNG / JSON) 해체
 .\target\release\uifumi.exe init .\my-bot --kind charx --name "새 작품"
-.\target\release\uifumi.exe unpack .\character.charx .\my-bot --verify
+.\target\release\uifumi.exe unpack .\character.charx .\imported-bot --verify
 
 # 정적 진단, 무손실 왕복 검증, 원샷 통합 감사, 두 대상 간 구조 비교
 .\target\release\uifumi.exe diagnose .\my-bot
@@ -60,13 +60,21 @@ my-bot/
 
 # 로컬/원격 HTTPS Uimori 연동 (기본 UIMORI_ACCESS_TOKEN 사용, --token-env로 변경 가능)
 .\target\release\uifumi.exe list-uimori --url http://127.0.0.1:4310
-.\target\release\uifumi.exe pull-uimori .\my-bot --id <target_id> --kind content --url https://your-uimori.example
+.\target\release\uifumi.exe pull-uimori .\from-library --id <target_id> --kind content --url https://your-uimori.example
 .\target\release\uifumi.exe push-uimori .\my-bot --watch
 
 # 평문 공방 제본 또는 웹 UI 개발용 루프백 HTTP 브리지 실행
 .\target\release\uifumi.exe pack .\my-bot .\character-out.charx
 .\target\release\uifumi.exe serve --port 4320
 ```
+
+### 기존 작품을 보호하는 방법
+
+- `init`, `unpack`, `pull-uimori`는 비어 있는 폴더나 새 경로를 받습니다. 기존 공방을 의도적으로 교체할 때만 `--overwrite`(MCP의 `overwrite: true`)를 사용하세요. 같은 상위 폴더의 `backup_dir`에 기존 공방 전체가 남습니다. 새 작품에 이전 서재 연결이나 에셋을 물려주지 않습니다.
+- `push-uimori`는 마지막 동기화 이후 서재가 바뀌거나 연결된 항목이 사라졌으면 중단합니다. 다른 폴더로 내려받아 `diff`로 비교한 뒤 최신 연결이 있는 쪽에 편집을 반영하세요. 별도 항목으로 등록하고 현재 공방을 그 항목에 연결할 때만 `--create-new`를 사용하세요.
+- `simulate --seed`는 Lua와 CBS에 재현 가능한 난수를 사용하고 시각을 2000-01-01 00시 UTC로 고정합니다. `simulate .\my-bot --cases-stdin --json`은 표준 입력의 JSON 배열(예: `[{"message":"도서관"},{"message":"정원"}]`)을 공방 한 번 로드로 처리합니다. 독립 사례별 결과를 입력 순서로 반환합니다. 상태가 이어지는 시나리오는 `test`를 사용하세요.
+
+[코드 구조와 회귀 테스트](REPO-MAP.md)
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
 

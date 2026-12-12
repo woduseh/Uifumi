@@ -310,7 +310,7 @@ fn risu_simulate_tool() -> Value {
                 "author_note": { "type": "string", "description": "작가 노트 프롬프트" },
                 "scan_depth": { "type": "integer", "description": "로어북 키워드 스캔 대화 깊이 (기본 10)" },
                 "enable_recursion": { "type": "boolean", "description": "로어북 재귀 스캔 활성화 여부 (기본 false)" },
-                "seed": { "type": "integer", "description": "결정적 주사위·랜덤·로어북 확률용 시드 (기본 0)" },
+                "seed": { "type": "integer", "description": "결정적 난수·주사위·로어북 확률용 시드 (명시하면 시각을 2000-01-01 UTC로 고정)" },
                 "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs)까지 모두 포함할지 여부 (기본 false)" },
                 "suite_path": { "type": "string", "description": "action=test 시 특정 스위트 YAML 파일 또는 폴더 경로 (생략 시 .uifumi/tests/*.yaml 자동 탐색)" },
                 "scenarios": scenarios_schema,
@@ -453,7 +453,7 @@ fn risu_unpack_tool() -> Value {
                 "target_dir": { "type": "string", "description": "해체·초기화·풀 결과를 저장할 공방 폴더 경로" },
                 "workspace_dir": { "type": "string", "description": "target_dir 별칭 (init/uimori_pull 호환)" },
                 "verify": { "type": "boolean", "description": "unpack 후 왕복 무결성 검증 여부 (기본 true)" },
-                "overwrite": { "type": "boolean", "description": "대상 폴더가 비어 있지 않거나 기존 공방이 있을 때 덮어쓰기 허용 여부 (기본 false)" },
+                "overwrite": { "type": "boolean", "description": "기존 공방을 같은 상위 폴더에 백업하고 교체 (기본 false, 일반 폴더 교체 불가)" },
                 "dry_run": { "type": "boolean", "description": "true이면 디스크에 쓰지 않고 대상 경로·덮어쓰기 여부만 사전 점검 (기본 false)" },
                 "kind": {
                     "type": "string",

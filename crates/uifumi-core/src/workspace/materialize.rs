@@ -5,9 +5,8 @@ use crate::{
         model::{
             ArtifactKind, GreetingItem, GreetingOrderFile, GreetingOrderRecord,
             IncrementalSaveReport, LoreFolderRecord, LoreOrderFile, LorebookItem, LuaOrderFile,
-            LuaOrderRecord, LuaTriggerItem, PromptBlockItem, RawSidecar, RegexItem, RootTextField,
-            SaveConflict, SimpleOrderFile, WorkspaceDocument, WorkspacePatch,
-            WORKSPACE_FORMAT_VERSION,
+            LuaOrderRecord, LuaTriggerItem, PromptBlockItem, RawSidecar, RegexItem, SaveConflict,
+            SimpleOrderFile, WorkspaceDocument, WORKSPACE_FORMAT_VERSION,
         },
         slug::{assign_stable_dirname, assign_stable_filename, sanitize_slug, write_atomic},
         triggers::LUA_TRIGGER_SLOT_KEY,
@@ -36,12 +35,14 @@ fn put_text_if_nonempty(
     files.insert(rel.to_string(), lf.into_bytes());
 }
 
+pub(crate) fn read_raw_bytes(workspace_dir: &Path) -> Result<Option<Vec<u8>>> {
+    read_disk_file(&workspace_dir.join(".uifumi").join("raw.json"))
+}
+
 pub(crate) fn load_raw_sidecar(workspace_dir: &Path) -> Result<RawSidecar> {
-    let p = workspace_dir.join(".uifumi").join("raw.json");
-    match fs::read_to_string(&p) {
-        Ok(raw) => Ok(serde_json::from_str(&raw)?),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(RawSidecar::default()),
-        Err(err) => Err(err.into()),
+    match read_raw_bytes(workspace_dir)? {
+        Some(raw) => Ok(serde_json::from_slice(&raw)?),
+        None => Ok(RawSidecar::default()),
     }
 }
 
@@ -55,131 +56,124 @@ pub fn write_raw_sidecar(workspace_dir: &Path, raw: &RawSidecar) -> Result<()> {
     write_atomic(&p, &bytes)
 }
 
+fn materialize_selected(
+    normalized: &mut WorkspaceDocument,
+    peer: Option<&WorkspaceDocument>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    let kind = normalized.kind;
+    let peer = peer.filter(|p| p.kind == kind);
+    let migrate_legacy_numbered = peer.is_none()
+        && normalized
+            .manifest
+            .format_version
+            .is_some_and(|v| v < WORKSPACE_FORMAT_VERSION);
+
+    if peer.is_none_or(|p| p.manifest != normalized.manifest) {
+        normalized.manifest.kind = Some(kind);
+        normalized.manifest.format_version = Some(WORKSPACE_FORMAT_VERSION);
+        let manifest_yaml = serialize_yaml_safe(&normalized.manifest)?;
+        files.insert("uifumi.yaml".into(), manifest_yaml.into_bytes());
+    }
+
+    let is_preset = kind == ArtifactKind::Risup;
+    let is_char = kind == ArtifactKind::Charx;
+    let mut text = |rel, field: fn(&WorkspaceDocument) -> &str, keep| {
+        if peer.is_none_or(|p| field(p) != field(normalized)) {
+            put_text_if_nonempty(&mut files, rel, field(normalized), keep);
+        }
+    };
+
+    if is_preset {
+        text("main-prompt.md", |d| &d.description, false);
+        text("jailbreak.md", |d| &d.first_message, false);
+    } else {
+        text("description.md", |d| &d.description, true);
+        text("styles/background.html", |d| &d.background_html, false);
+    }
+    if is_char {
+        text("first-message.md", |d| &d.first_message, true);
+        text("creator-notes.md", |d| &d.creator_notes, false);
+        text("example-message.md", |d| &d.example_message, false);
+    }
+    if is_char || is_preset {
+        text("global-note.md", |d| &d.global_note, false);
+    }
+    text("variables.txt", |d| &d.variables, is_preset);
+    text("toggles.txt", |d| &d.toggles, is_preset);
+
+    if is_char && peer.is_none_or(|p| p.greetings != normalized.greetings) {
+        materialize_greetings(
+            &mut files,
+            &mut normalized.greetings,
+            migrate_legacy_numbered,
+        )?;
+    }
+    if !is_preset {
+        if peer.is_none_or(|p| p.lorebook != normalized.lorebook) {
+            let same_folders = peer.map(|p| p.lorebook.as_slice()).filter(|items| {
+                items
+                    .iter()
+                    .filter(|l| l.mode == "folder")
+                    .eq(normalized.lorebook.iter().filter(|l| l.mode == "folder"))
+            });
+            materialize_lorebook(
+                &mut files,
+                &mut normalized.lorebook,
+                migrate_legacy_numbered,
+                same_folders.unwrap_or_default(),
+            )?;
+        }
+        if peer.is_none_or(|p| p.lua_triggers != normalized.lua_triggers) {
+            materialize_lua(
+                &mut files,
+                &mut normalized.lua_triggers,
+                migrate_legacy_numbered,
+            )?;
+        }
+        if peer.is_none_or(|p| p.trigger_scripts != normalized.trigger_scripts) {
+            materialize_triggers(&mut files, &normalized.trigger_scripts)?;
+        }
+    } else if peer.is_none_or(|p| p.prompts != normalized.prompts) {
+        materialize_prompts(
+            &mut files,
+            &mut normalized.prompts,
+            migrate_legacy_numbered,
+            peer.map(|p| p.prompts.as_slice()).unwrap_or_default(),
+        )?;
+    }
+    if peer.is_none_or(|p| p.regex_scripts != normalized.regex_scripts) {
+        materialize_regex(
+            &mut files,
+            &mut normalized.regex_scripts,
+            migrate_legacy_numbered,
+            peer.map(|p| p.regex_scripts.as_slice()).unwrap_or_default(),
+        )?;
+    }
+
+    if peer.is_none_or(|p| p.illustration_profiles != normalized.illustration_profiles) {
+        if let Some(ref profiles) = normalized.illustration_profiles {
+            let mut json_text = serde_json::to_string_pretty(profiles)?;
+            json_text.push('\n');
+            files.insert("illustration-profiles.json".into(), json_text.into_bytes());
+        }
+    }
+    if peer.is_none_or(|p| p.translation_guide != normalized.translation_guide) {
+        if let Some(ref guide) = normalized.translation_guide {
+            let mut json_text = serde_json::to_string_pretty(guide)?;
+            json_text.push('\n');
+            files.insert("translation-guide.json".into(), json_text.into_bytes());
+        }
+    }
+
+    Ok(files)
+}
+
 pub fn materialize_workspace_with_doc(
     doc: &WorkspaceDocument,
 ) -> Result<(BTreeMap<String, Vec<u8>>, WorkspaceDocument)> {
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut normalized = doc.clone();
-    let migrate_legacy_numbered = normalized
-        .manifest
-        .format_version
-        .is_some_and(|v| v < WORKSPACE_FORMAT_VERSION);
-
-    normalized.manifest.kind = Some(normalized.kind);
-    normalized.manifest.format_version = Some(WORKSPACE_FORMAT_VERSION);
-    let manifest_yaml = serialize_yaml_safe(&normalized.manifest)?;
-    files.insert("uifumi.yaml".into(), manifest_yaml.into_bytes());
-
-    match normalized.kind {
-        ArtifactKind::Charx => {
-            put_text_if_nonempty(&mut files, "description.md", &normalized.description, true);
-            put_text_if_nonempty(
-                &mut files,
-                "first-message.md",
-                &normalized.first_message,
-                true,
-            );
-            put_text_if_nonempty(&mut files, "global-note.md", &normalized.global_note, false);
-            put_text_if_nonempty(
-                &mut files,
-                "creator-notes.md",
-                &normalized.creator_notes,
-                false,
-            );
-            put_text_if_nonempty(
-                &mut files,
-                "example-message.md",
-                &normalized.example_message,
-                false,
-            );
-            put_text_if_nonempty(&mut files, "variables.txt", &normalized.variables, false);
-            put_text_if_nonempty(&mut files, "toggles.txt", &normalized.toggles, false);
-            put_text_if_nonempty(
-                &mut files,
-                "styles/background.html",
-                &normalized.background_html,
-                false,
-            );
-            materialize_greetings(
-                &mut files,
-                &mut normalized.greetings,
-                migrate_legacy_numbered,
-            )?;
-            materialize_lorebook(
-                &mut files,
-                &mut normalized.lorebook,
-                migrate_legacy_numbered,
-            )?;
-            materialize_lua(
-                &mut files,
-                &mut normalized.lua_triggers,
-                migrate_legacy_numbered,
-            )?;
-            materialize_regex(
-                &mut files,
-                &mut normalized.regex_scripts,
-                migrate_legacy_numbered,
-            )?;
-            materialize_triggers(&mut files, &normalized.trigger_scripts)?;
-        }
-        ArtifactKind::Risum => {
-            put_text_if_nonempty(&mut files, "description.md", &normalized.description, true);
-            put_text_if_nonempty(&mut files, "variables.txt", &normalized.variables, false);
-            put_text_if_nonempty(&mut files, "toggles.txt", &normalized.toggles, false);
-            put_text_if_nonempty(
-                &mut files,
-                "styles/background.html",
-                &normalized.background_html,
-                false,
-            );
-            materialize_lorebook(
-                &mut files,
-                &mut normalized.lorebook,
-                migrate_legacy_numbered,
-            )?;
-            materialize_lua(
-                &mut files,
-                &mut normalized.lua_triggers,
-                migrate_legacy_numbered,
-            )?;
-            materialize_regex(
-                &mut files,
-                &mut normalized.regex_scripts,
-                migrate_legacy_numbered,
-            )?;
-            materialize_triggers(&mut files, &normalized.trigger_scripts)?;
-        }
-        ArtifactKind::Risup => {
-            put_text_if_nonempty(&mut files, "main-prompt.md", &normalized.description, false);
-            put_text_if_nonempty(
-                &mut files,
-                "jailbreak.md",
-                &normalized.first_message,
-                false,
-            );
-            put_text_if_nonempty(&mut files, "global-note.md", &normalized.global_note, false);
-            put_text_if_nonempty(&mut files, "toggles.txt", &normalized.toggles, true);
-            put_text_if_nonempty(&mut files, "variables.txt", &normalized.variables, true);
-            materialize_prompts(&mut files, &mut normalized.prompts, migrate_legacy_numbered)?;
-            materialize_regex(
-                &mut files,
-                &mut normalized.regex_scripts,
-                migrate_legacy_numbered,
-            )?;
-        }
-    }
-
-    if let Some(ref profiles) = normalized.illustration_profiles {
-        let mut json_text = serde_json::to_string_pretty(profiles)?;
-        json_text.push('\n');
-        files.insert("illustration-profiles.json".into(), json_text.into_bytes());
-    }
-    if let Some(ref guide) = normalized.translation_guide {
-        let mut json_text = serde_json::to_string_pretty(guide)?;
-        json_text.push('\n');
-        files.insert("translation-guide.json".into(), json_text.into_bytes());
-    }
-
+    let files = materialize_selected(&mut normalized, None)?;
     Ok((files, normalized))
 }
 
@@ -270,7 +264,7 @@ fn collect_managed_recursive(
             continue;
         }
         let path = entry.path();
-        if ft.is_dir() {
+        if ft.is_dir() && rel_dir == "lorebook" {
             collect_managed_recursive(root, rel_dir, &path, depth + 1, out);
         } else if ft.is_file() && is_managed_dir_file(rel_dir, &path) {
             if let Ok(rel) = path.strip_prefix(root) {
@@ -281,31 +275,6 @@ fn collect_managed_recursive(
                     }
                 }
             }
-        }
-    }
-}
-
-fn prune_empty_dirs_under(dir: &Path, keep_dirs: &HashSet<PathBuf>, depth: usize) {
-    if depth > MAX_MANAGED_WALK_DEPTH || !dir.is_dir() {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || !ft.is_dir() {
-                continue;
-            }
-            prune_empty_dirs_under(&entry.path(), keep_dirs, depth + 1);
-        }
-    }
-    if !keep_dirs.contains(dir) {
-        let is_empty = fs::read_dir(dir)
-            .map(|mut it| it.next().is_none())
-            .unwrap_or(false);
-        if is_empty {
-            let _ = fs::remove_dir(dir);
         }
     }
 }
@@ -347,326 +316,165 @@ pub(crate) fn collect_normalized_managed_disk_files_under(
         .collect()
 }
 
-pub(crate) fn try_render_fast_patch_files(
-    doc_before: &WorkspaceDocument,
-    doc_after: &WorkspaceDocument,
-    patches: &[WorkspacePatch],
-) -> Result<Option<BTreeMap<String, Option<Vec<u8>>>>> {
-    if patches.is_empty()
-        || doc_before
-            .manifest
-            .format_version
-            .is_some_and(|v| v < WORKSPACE_FORMAT_VERSION)
-        || doc_before.kind != doc_after.kind
-    {
-        return Ok(None);
-    }
+type FileMap = BTreeMap<String, Vec<u8>>;
+pub(crate) type FileDelta = BTreeMap<String, Option<Vec<u8>>>;
 
-    let mut delta: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
-    for patch in patches {
-        match patch {
-            WorkspacePatch::SetManifest { .. } => {
-                let mut m = doc_after.manifest.clone();
-                m.kind = Some(doc_after.kind);
-                m.format_version = Some(WORKSPACE_FORMAT_VERSION);
-                let yaml = serialize_yaml_safe(&m)?;
-                delta.insert("uifumi.yaml".into(), Some(yaml.into_bytes()));
-            }
-            WorkspacePatch::SetRootField { field, .. } => {
-                let mapped: Option<(&'static str, &str, bool)> = match (doc_after.kind, field) {
-                    (ArtifactKind::Charx, RootTextField::Description) => {
-                        Some(("description.md", &doc_after.description, true))
-                    }
-                    (ArtifactKind::Charx, RootTextField::FirstMessage) => {
-                        Some(("first-message.md", &doc_after.first_message, true))
-                    }
-                    (ArtifactKind::Charx, RootTextField::GlobalNote) => {
-                        Some(("global-note.md", &doc_after.global_note, false))
-                    }
-                    (ArtifactKind::Charx, RootTextField::CreatorNotes) => {
-                        Some(("creator-notes.md", &doc_after.creator_notes, false))
-                    }
-                    (ArtifactKind::Charx, RootTextField::ExampleMessage) => {
-                        Some(("example-message.md", &doc_after.example_message, false))
-                    }
-                    (ArtifactKind::Charx, RootTextField::Variables) => {
-                        Some(("variables.txt", &doc_after.variables, false))
-                    }
-                    (ArtifactKind::Charx, RootTextField::Toggles) => {
-                        Some(("toggles.txt", &doc_after.toggles, false))
-                    }
-                    (ArtifactKind::Charx, RootTextField::BackgroundHtml) => {
-                        Some(("styles/background.html", &doc_after.background_html, false))
-                    }
-                    (ArtifactKind::Risum, RootTextField::Description) => {
-                        Some(("description.md", &doc_after.description, true))
-                    }
-                    (ArtifactKind::Risum, RootTextField::Variables) => {
-                        Some(("variables.txt", &doc_after.variables, false))
-                    }
-                    (ArtifactKind::Risum, RootTextField::Toggles) => {
-                        Some(("toggles.txt", &doc_after.toggles, false))
-                    }
-                    (ArtifactKind::Risum, RootTextField::BackgroundHtml) => {
-                        Some(("styles/background.html", &doc_after.background_html, false))
-                    }
-                    (ArtifactKind::Risup, RootTextField::Description) => {
-                        Some(("main-prompt.md", &doc_after.description, false))
-                    }
-                    (ArtifactKind::Risup, RootTextField::FirstMessage) => {
-                        Some(("jailbreak.md", &doc_after.first_message, false))
-                    }
-                    (ArtifactKind::Risup, RootTextField::GlobalNote) => {
-                        Some(("global-note.md", &doc_after.global_note, false))
-                    }
-                    (ArtifactKind::Risup, RootTextField::Toggles) => {
-                        Some(("toggles.txt", &doc_after.toggles, true))
-                    }
-                    (ArtifactKind::Risup, RootTextField::Variables) => {
-                        Some(("variables.txt", &doc_after.variables, true))
-                    }
-                    _ => None,
-                };
-                if let Some((rel, content, keep_if_empty)) = mapped {
-                    let lf = normalize_lf(content);
-                    if !keep_if_empty && lf.is_empty() {
-                        delta.insert(rel.to_string(), None);
-                    } else {
-                        delta.insert(rel.to_string(), Some(lf.into_bytes()));
-                    }
-                }
-            }
-            WorkspacePatch::SetIllustrationProfiles { .. } => {
-                if let Some(ref profiles) = doc_after.illustration_profiles {
-                    let mut json_text = serde_json::to_string_pretty(profiles)?;
-                    json_text.push('\n');
-                    delta.insert("illustration-profiles.json".into(), Some(json_text.into_bytes()));
-                } else {
-                    delta.insert("illustration-profiles.json".into(), None);
-                }
-            }
-            WorkspacePatch::SetTranslationGuide { .. } => {
-                if let Some(ref guide) = doc_after.translation_guide {
-                    let mut json_text = serde_json::to_string_pretty(guide)?;
-                    json_text.push('\n');
-                    delta.insert("translation-guide.json".into(), Some(json_text.into_bytes()));
-                } else {
-                    delta.insert("translation-guide.json".into(), None);
-                }
-            }
-            WorkspacePatch::UpsertGreeting { index, .. } => {
-                let (Some(before), Some(after)) =
-                    (doc_before.greetings.get(*index), doc_after.greetings.get(*index))
-                else {
-                    return Ok(None);
-                };
-                if before.file_path.is_empty()
-                    || before.file_path != after.file_path
-                    || before.id != after.id
-                    || before.title != after.title
-                {
-                    return Ok(None);
-                }
-                delta.insert(
-                    after.file_path.clone(),
-                    Some(normalize_lf(&after.content).into_bytes()),
-                );
-            }
-            WorkspacePatch::UpsertLorebookItem { index, .. } => {
-                let (Some(before), Some(after)) =
-                    (doc_before.lorebook.get(*index), doc_after.lorebook.get(*index))
-                else {
-                    return Ok(None);
-                };
-                if before.mode == "folder"
-                    || after.mode == "folder"
-                    || before.file_path.is_empty()
-                    || before.file_path != after.file_path
-                    || before.id != after.id
-                    || before.folder_id != after.folder_id
-                    || before.comment != after.comment
-                {
-                    return Ok(None);
-                }
-                let rendered = render_frontmatter(&after.as_frontmatter_ref(), &after.content)?;
-                delta.insert(after.file_path.clone(), Some(rendered.into_bytes()));
-            }
-            WorkspacePatch::UpsertLuaTrigger { index, .. } => {
-                let (Some(before), Some(after)) = (
-                    doc_before.lua_triggers.get(*index),
-                    doc_after.lua_triggers.get(*index),
-                ) else {
-                    return Ok(None);
-                };
-                if before.file_path.is_empty()
-                    || before.file_path != after.file_path
-                    || before.id != after.id
-                    || before.name != after.name
-                    || before.event != after.event
-                    || before.trigger_id != after.trigger_id
-                    || before.low_level_access != after.low_level_access
-                    || before.conditions != after.conditions
-                    || before.extra != after.extra
-                {
-                    return Ok(None);
-                }
-                delta.insert(
-                    after.file_path.clone(),
-                    Some(normalize_lf(&after.content).into_bytes()),
-                );
-            }
-            WorkspacePatch::UpsertRegexScript { index, .. } => {
-                let (Some(before), Some(after)) = (
-                    doc_before.regex_scripts.get(*index),
-                    doc_after.regex_scripts.get(*index),
-                ) else {
-                    return Ok(None);
-                };
-                if before.file_path.is_empty()
-                    || before.file_path != after.file_path
-                    || before.id != after.id
-                    || before.comment != after.comment
-                {
-                    return Ok(None);
-                }
-                let yaml = serialize_yaml_safe(&after.as_file_ref())?;
-                delta.insert(after.file_path.clone(), Some(yaml.into_bytes()));
-            }
-            WorkspacePatch::UpsertPromptBlock { index, .. } => {
-                let (Some(before), Some(after)) =
-                    (doc_before.prompts.get(*index), doc_after.prompts.get(*index))
-                else {
-                    return Ok(None);
-                };
-                if before.file_path.is_empty()
-                    || before.file_path != after.file_path
-                    || before.id != after.id
-                    || before.block_type != after.block_type
-                    || before.name != after.name
-                {
-                    return Ok(None);
-                }
-                let rendered = render_frontmatter(&after.as_frontmatter_ref(), &after.text)?;
-                delta.insert(after.file_path.clone(), Some(rendered.into_bytes()));
-            }
-            _ => return Ok(None),
+fn file_delta(previous: &FileMap, mut next: FileMap) -> FileDelta {
+    let mut delta = FileDelta::new();
+    for (path, bytes) in previous {
+        let value = next.remove(path);
+        if value.as_ref() != Some(bytes) {
+            delta.insert(path.clone(), value);
         }
     }
-    Ok(Some(delta))
+    delta.extend(next.into_iter().map(|(path, bytes)| (path, Some(bytes))));
+    delta
+}
+
+// Compare like-for-like renderings for intent, but compare actual disk bytes for CAS.
+pub(crate) fn workspace_changes(
+    before: &WorkspaceDocument,
+    after: &mut WorkspaceDocument,
+) -> Result<FileDelta> {
+    let previous = materialize_selected(&mut before.clone(), Some(after))?;
+    let next = materialize_selected(after, Some(before))?;
+    Ok(file_delta(&previous, next))
+}
+
+fn read_disk_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+struct FileChange<'a> {
+    rel: &'a str,
+    target: PathBuf,
+    original: Option<Vec<u8>>,
+    next: Option<&'a [u8]>,
+}
+
+impl FileChange<'_> {
+    fn apply(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
+        if read_disk_file(&self.target)?.as_deref() != from {
+            return Err(crate::UifumiError::Format(format!(
+                "저장 중 외부 편집 충돌: {}",
+                self.rel
+            )));
+        }
+        match to {
+            Some(bytes) => write_atomic(&self.target, bytes),
+            None => Ok(fs::remove_file(&self.target)?),
+        }
+    }
+}
+
+fn apply_changes(changes: &[FileChange<'_>]) -> Result<()> {
+    for (i, change) in changes.iter().enumerate() {
+        if let Err(err) = change.apply(change.original.as_deref(), change.next) {
+            let mut failures = Vec::new();
+            for done in changes[..i].iter().rev() {
+                if let Err(rollback) = done.apply(done.next, done.original.as_deref()) {
+                    failures.push(format!("{} ({rollback})", done.rel));
+                }
+            }
+            if !failures.is_empty() {
+                return Err(crate::UifumiError::Format(format!(
+                    "{err} · 복구되지 않은 파일: {}",
+                    failures.join(", ")
+                )));
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn save_delta_files_with_cas(
     workspace_dir: &Path,
-    baseline: &mut BTreeMap<String, Vec<u8>>,
-    delta: &BTreeMap<String, Option<Vec<u8>>>,
+    baseline: &mut FileMap,
+    delta: &FileDelta,
     force_paths: &HashSet<String>,
+    doc: &WorkspaceDocument,
 ) -> Result<(Vec<String>, Vec<String>, Vec<SaveConflict>)> {
-    fs::create_dir_all(workspace_dir)?;
     let mut conflicts = Vec::new();
-    let mut pending_writes: Vec<(&String, &Vec<u8>)> = Vec::new();
-    let mut pending_deletes: Vec<(&String, bool)> = Vec::new();
-    let mut synced_writes: Vec<(&String, &Vec<u8>)> = Vec::new();
-
-    for (rel, next_opt) in delta {
-        let base_opt = baseline.get(rel);
+    let mut changes = Vec::new();
+    for (rel, next) in delta {
+        let base = baseline.get(rel);
         let forced = force_paths.contains(rel);
+        if !forced && base == next.as_ref() {
+            continue;
+        }
+        let safe = crate::codec_charx::sanitize_rel_path(rel)?;
+        let target = workspace_dir.join(safe);
+        let original = read_disk_file(&target)?;
+        let disk = original.as_deref().map(normalize_disk_bytes_for_cas);
+        if disk == *next {
+            continue;
+        }
+        if !forced && disk.as_ref() != base {
+            conflicts.push(SaveConflict {
+                path: rel.clone(),
+                baseline: bytes_to_lossy_text(base.map(Vec::as_slice)),
+                ours: bytes_to_lossy_text(next.as_deref()),
+                disk: bytes_to_lossy_text(disk.as_deref()),
+                disk_deleted: disk.is_none(),
+                ours_deleted: next.is_none(),
+            });
+        } else {
+            changes.push(FileChange {
+                rel,
+                target,
+                original,
+                next: next.as_deref(),
+            });
+        }
+    }
 
-        match next_opt {
-            Some(bytes) => {
-                if base_opt == Some(bytes) {
-                    continue;
-                }
-                if !forced {
-                    let disk_norm = read_normalized_disk_file(workspace_dir, rel);
-                    if disk_norm.as_ref() == Some(bytes) {
-                        synced_writes.push((rel, bytes));
-                        continue;
-                    }
-                    let disk_matches_base = match (&disk_norm, base_opt) {
-                        (Some(d), Some(b)) => d == b,
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if !disk_matches_base {
-                        conflicts.push(SaveConflict {
-                            path: rel.clone(),
-                            baseline: bytes_to_lossy_text(base_opt.map(Vec::as_slice)),
-                            ours: bytes_to_lossy_text(Some(bytes.as_slice())),
-                            disk: bytes_to_lossy_text(disk_norm.as_deref()),
-                            disk_deleted: disk_norm.is_none(),
-                            ours_deleted: false,
-                        });
-                        continue;
-                    }
-                }
-                pending_writes.push((rel, bytes));
-            }
-            None => {
-                let Some(base_bytes) = base_opt else {
-                    continue;
-                };
-                if !forced {
-                    let disk_norm = read_normalized_disk_file(workspace_dir, rel);
-                    match disk_norm {
-                        None => {
-                            pending_deletes.push((rel, false));
-                            continue;
-                        }
-                        Some(ref d) if d != base_bytes => {
-                            conflicts.push(SaveConflict {
-                                path: rel.clone(),
-                                baseline: bytes_to_lossy_text(Some(base_bytes.as_slice())),
-                                ours: String::new(),
-                                disk: bytes_to_lossy_text(Some(d.as_slice())),
-                                disk_deleted: false,
-                                ours_deleted: true,
-                            });
-                            continue;
-                        }
-                        Some(_) => {}
-                    }
-                }
-                pending_deletes.push((rel, true));
+    if !conflicts.is_empty() {
+        changes.retain(|c| force_paths.contains(c.rel));
+    } else if delta.contains_key("lorebook/_order.yaml") {
+        for item in &doc.lorebook {
+            if item.mode == "folder" && !item.file_path.is_empty() {
+                let rel = crate::codec_charx::sanitize_rel_path(&item.file_path)?;
+                fs::create_dir_all(workspace_dir.join(rel))?;
             }
         }
     }
 
-    let only_forced = !conflicts.is_empty();
+    changes.sort_by_key(|change| change.next.is_none());
+    apply_changes(&changes)?;
+
     let mut written = Vec::new();
     let mut deleted = Vec::new();
-
-    if !only_forced {
-        for (rel, bytes) in synced_writes {
-            baseline.insert(rel.clone(), bytes.clone());
+    for change in changes {
+        if change.next.is_some() {
+            written.push(change.rel.to_owned());
+        } else {
+            deleted.push(change.rel.to_owned());
         }
     }
-
-    for (rel, bytes) in pending_writes {
-        if only_forced && !force_paths.contains(rel) {
-            continue;
+    for (rel, next) in delta {
+        if conflicts.is_empty() || force_paths.contains(rel) {
+            if let Some(bytes) = next {
+                baseline.insert(rel.clone(), bytes.clone());
+            } else {
+                baseline.remove(rel);
+            }
         }
-        let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        write_atomic(&target, bytes)?;
-        baseline.insert(rel.clone(), bytes.clone());
-        written.push(rel.clone());
     }
-
-    for (rel, remove_from_disk) in pending_deletes {
-        if only_forced && !force_paths.contains(rel) {
-            continue;
-        }
-        if remove_from_disk {
-            let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if let Err(err) = fs::remove_file(&target) {
-                if err.kind() != ErrorKind::NotFound {
-                    return Err(err.into());
+    if conflicts.is_empty() {
+        for removed in &deleted {
+            if let Some((dir, _)) = removed.rsplit_once('/') {
+                if dir.starts_with("lorebook/") && !doc.lorebook.iter().any(|l| l.file_path == dir)
+                {
+                    let _ = fs::remove_dir(workspace_dir.join(dir));
                 }
             }
         }
-        baseline.remove(rel);
-        deleted.push(rel.clone());
     }
-
     Ok((written, deleted, conflicts))
 }
 
@@ -678,7 +486,7 @@ fn bytes_to_lossy_text(bytes: Option<&[u8]>) -> String {
 
 pub fn save_workspace_incremental(
     workspace_dir: &Path,
-    baseline: Option<&BTreeMap<String, Vec<u8>>>,
+    baseline: Option<&FileMap>,
     doc: &WorkspaceDocument,
 ) -> Result<IncrementalSaveReport> {
     save_workspace_incremental_with_options(workspace_dir, baseline, doc, &HashSet::new())
@@ -686,192 +494,46 @@ pub fn save_workspace_incremental(
 
 pub fn save_workspace_incremental_with_options(
     workspace_dir: &Path,
-    baseline: Option<&BTreeMap<String, Vec<u8>>>,
+    baseline: Option<&FileMap>,
     doc: &WorkspaceDocument,
     force_paths: &HashSet<String>,
 ) -> Result<IncrementalSaveReport> {
     fs::create_dir_all(workspace_dir)?;
-    let (next_map, normalized_doc) = materialize_workspace_with_doc(doc)?;
-
-    let mut written = Vec::new();
-    let mut deleted = Vec::new();
-    let mut conflicts = Vec::new();
-    let mut result_snapshot = baseline.cloned().unwrap_or_else(|| next_map.clone());
-
-    if let Some(prev_map) = baseline {
-        let mut pending_writes: Vec<(&String, &Vec<u8>)> = Vec::new();
-        let mut pending_deletes: Vec<(&String, bool)> = Vec::new();
-        let mut synced_writes: Vec<(&String, &Vec<u8>)> = Vec::new();
-
-        for (rel, bytes) in &next_map {
-            let base_opt = prev_map.get(rel);
-            if base_opt == Some(bytes) {
-                continue;
-            }
-            let forced = force_paths.contains(rel);
-            if !forced {
-                let disk_norm = read_normalized_disk_file(workspace_dir, rel);
-                if disk_norm.as_ref() == Some(bytes) {
-                    synced_writes.push((rel, bytes));
-                    continue;
-                }
-                let disk_matches_base = match (&disk_norm, base_opt) {
-                    (Some(d), Some(b)) => d == b,
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !disk_matches_base {
-                    conflicts.push(SaveConflict {
-                        path: rel.clone(),
-                        baseline: bytes_to_lossy_text(base_opt.map(Vec::as_slice)),
-                        ours: bytes_to_lossy_text(Some(bytes.as_slice())),
-                        disk: bytes_to_lossy_text(disk_norm.as_deref()),
-                        disk_deleted: disk_norm.is_none(),
-                        ours_deleted: false,
-                    });
-                    continue;
-                }
-            }
-            pending_writes.push((rel, bytes));
-        }
-
-        for (rel, base_bytes) in prev_map {
-            if next_map.contains_key(rel) {
-                continue;
-            }
-            let forced = force_paths.contains(rel);
-            if !forced {
-                let disk_norm = read_normalized_disk_file(workspace_dir, rel);
-                match disk_norm {
-                    None => {
-                        pending_deletes.push((rel, false));
-                        continue;
-                    }
-                    Some(ref d) if d != base_bytes => {
-                        conflicts.push(SaveConflict {
-                            path: rel.clone(),
-                            baseline: bytes_to_lossy_text(Some(base_bytes.as_slice())),
-                            ours: String::new(),
-                            disk: bytes_to_lossy_text(Some(d.as_slice())),
-                            disk_deleted: false,
-                            ours_deleted: true,
-                        });
-                        continue;
-                    }
-                    Some(_) => {}
-                }
-            }
-            pending_deletes.push((rel, true));
-        }
-
-        let only_forced = !conflicts.is_empty();
-        if !only_forced {
-            for (rel, bytes) in synced_writes {
-                result_snapshot.insert(rel.clone(), bytes.clone());
-            }
-        }
-
-        let mut active_lore_dirs: HashSet<PathBuf> = HashSet::new();
-        if !only_forced {
-            for item in &normalized_doc.lorebook {
-                if item.mode == "folder" && !item.file_path.is_empty() {
-                    let dir_path = workspace_dir
-                        .join(item.file_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    fs::create_dir_all(&dir_path)?;
-                    active_lore_dirs.insert(dir_path);
-                }
-            }
-        }
-
-        for (rel, bytes) in pending_writes {
-            if only_forced && !force_paths.contains(rel) {
-                continue;
-            }
-            let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            write_atomic(&target, bytes)?;
-            result_snapshot.insert(rel.clone(), bytes.clone());
-            written.push(rel.clone());
-        }
-
-        for (rel, remove_from_disk) in pending_deletes {
-            if only_forced && !force_paths.contains(rel) {
-                continue;
-            }
-            if remove_from_disk {
-                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if let Err(err) = fs::remove_file(&target) {
-                    if err.kind() != ErrorKind::NotFound {
-                        return Err(err.into());
+    let mut snapshot = baseline
+        .cloned()
+        .unwrap_or_else(|| collect_normalized_managed_disk_files(workspace_dir));
+    let (delta, document) = if workspace_dir.join("uifumi.yaml").is_file() {
+        let disk = super::load_workspace(workspace_dir)?;
+        let mut document = doc.clone();
+        let mut changes = workspace_changes(&disk, &mut document)?;
+        if let Some(previous) = baseline {
+            // A supplied snapshot can contain both hand-written and generated bytes.
+            let desired = materialize_workspace_files(&document)?;
+            for (path, bytes) in file_delta(previous, desired) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = changes.entry(path) {
+                    let rel = crate::codec_charx::sanitize_rel_path(entry.key())?;
+                    if read_normalized_disk_file(workspace_dir, &rel) == bytes {
+                        entry.insert(bytes);
                     }
                 }
             }
-            result_snapshot.remove(rel);
-            deleted.push(rel.clone());
         }
-
-        if !deleted.is_empty() && !only_forced {
-            for rel_dir in [
-                "greetings",
-                "lorebook",
-                "scripts/lua",
-                "scripts/regex",
-                "prompts",
-            ] {
-                let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
-                prune_empty_dirs_under(&dir, &active_lore_dirs, 0);
-            }
-        }
+        (changes, document)
     } else {
-        let mut active_lore_dirs: HashSet<PathBuf> = HashSet::new();
-        for item in &normalized_doc.lorebook {
-            if item.mode == "folder" && !item.file_path.is_empty() {
-                let dir_path =
-                    workspace_dir.join(item.file_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                fs::create_dir_all(&dir_path)?;
-                active_lore_dirs.insert(dir_path);
-            }
-        }
-
-        let disk_map = collect_managed_disk_files(workspace_dir);
-        for (rel, bytes) in &next_map {
-            if disk_map.get(rel) != Some(bytes) {
-                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                write_atomic(&target, bytes)?;
-                written.push(rel.clone());
-            }
-        }
-        for rel in disk_map.keys() {
-            if !next_map.contains_key(rel) {
-                let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if let Err(err) = fs::remove_file(&target) {
-                    if err.kind() != ErrorKind::NotFound {
-                        return Err(err.into());
-                    }
-                }
-                deleted.push(rel.clone());
-            }
-        }
-
-        if !deleted.is_empty() {
-            for rel_dir in [
-                "greetings",
-                "lorebook",
-                "scripts/lua",
-                "scripts/regex",
-                "prompts",
-            ] {
-                let dir = workspace_dir.join(rel_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
-                prune_empty_dirs_under(&dir, &active_lore_dirs, 0);
-            }
-        }
-    }
-
+        let (next, document) = materialize_workspace_with_doc(doc)?;
+        (
+            file_delta(baseline.unwrap_or(&FileMap::new()), next),
+            document,
+        )
+    };
+    let (written, deleted, conflicts) =
+        save_delta_files_with_cas(workspace_dir, &mut snapshot, &delta, force_paths, &document)?;
     Ok(IncrementalSaveReport {
         written,
         deleted,
         conflicts,
-        document: normalized_doc,
-        snapshot: result_snapshot,
+        document,
+        snapshot,
     })
 }
 
@@ -890,8 +552,46 @@ pub(crate) fn check_workspace_baselines_clean(
 }
 
 pub fn save_workspace(workspace_dir: &Path, doc: &WorkspaceDocument) -> Result<()> {
-    save_workspace_incremental(workspace_dir, None, doc)?;
+    let report = save_workspace_incremental(workspace_dir, None, doc)?;
+    check_save_conflicts(&report.conflicts)
+}
+
+pub(crate) fn check_save_conflicts(conflicts: &[SaveConflict]) -> Result<()> {
+    if !conflicts.is_empty() {
+        let paths: Vec<_> = conflicts.iter().map(|c| c.path.as_str()).collect();
+        return Err(crate::UifumiError::Format(format!(
+            "외부 편집 충돌이 있어 작업을 중단했습니다 ({}). 충돌을 먼저 해결한 뒤 다시 실행해 주세요.",
+            paths.join(", ")
+        )));
+    }
     Ok(())
+}
+
+// New items may precede existing items in the desired order.
+struct ReservedNames {
+    used: HashSet<String>,
+    unclaimed: HashSet<String>,
+}
+
+impl ReservedNames {
+    fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Self {
+        let used: HashSet<_> = paths
+            .filter(|p| !p.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        Self {
+            unclaimed: used.clone(),
+            used,
+        }
+    }
+
+    fn other_names(&mut self, path: &str) -> &mut HashSet<String> {
+        let key = path.to_lowercase();
+        if self.unclaimed.remove(&key) {
+            self.used.remove(&key);
+        }
+        &mut self.used
+    }
 }
 
 fn materialize_greetings(
@@ -902,7 +602,7 @@ fn materialize_greetings(
     if greetings.is_empty() {
         return Ok(());
     }
-    let mut used = HashSet::new();
+    let mut used = ReservedNames::new(greetings.iter().map(|item| item.file_path.as_str()));
     let mut records = Vec::with_capacity(greetings.len());
 
     for (idx, g) in greetings.iter_mut().enumerate() {
@@ -920,7 +620,7 @@ fn materialize_greetings(
             &base_slug,
             "md",
             &g.id,
-            &mut used,
+            used.other_names(&g.file_path),
             migrate_legacy_numbered,
         );
         let rel = format!("greetings/{fname}");
@@ -942,13 +642,19 @@ fn materialize_lorebook(
     files: &mut BTreeMap<String, Vec<u8>>,
     lorebook: &mut [LorebookItem],
     migrate_legacy_numbered: bool,
+    peer: &[LorebookItem],
 ) -> Result<()> {
     if lorebook.is_empty() {
         return Ok(());
     }
 
     let mut folder_dirs: HashMap<String, String> = HashMap::new();
-    let mut used_folder_dirs_lower: HashSet<String> = HashSet::new();
+    let mut reserved_dirs = ReservedNames::new(
+        lorebook
+            .iter()
+            .filter(|item| item.mode == "folder")
+            .filter_map(|item| item.file_path.strip_prefix("lorebook/")),
+    );
     let mut folders = Vec::new();
     let mut folder_counter = 0usize;
 
@@ -984,7 +690,7 @@ fn materialize_lorebook(
                 &base_slug,
                 &fid,
                 folder_counter,
-                &mut used_folder_dirs_lower,
+                reserved_dirs.other_names(existing_dir),
                 migrate_legacy_numbered,
             );
             item.file_path = format!("lorebook/{dir_name}");
@@ -1003,9 +709,14 @@ fn materialize_lorebook(
 
     let mut order = Vec::new();
     let mut entry_counter = 0usize;
-    let mut used_paths_lower: HashSet<String> = HashSet::new();
+    let mut reserved_paths = ReservedNames::new(
+        lorebook
+            .iter()
+            .filter(|item| item.mode != "folder")
+            .map(|item| item.file_path.as_str()),
+    );
 
-    for item in lorebook.iter_mut() {
+    for (index, item) in lorebook.iter_mut().enumerate() {
         if item.mode == "folder" {
             let fid = if !item.keys.is_empty() {
                 item.keys.clone()
@@ -1015,16 +726,27 @@ fn materialize_lorebook(
             order.push(format!("folder:{fid}"));
             continue;
         }
+        let unchanged = peer.get(index) == Some(item);
         entry_counter += 1;
         if item.id.is_empty() {
             item.id = format!("lore_{:04}", entry_counter);
         }
         let slug = sanitize_slug(&item.comment, &sanitize_slug(&item.id, "entry"));
-        let sub_dir = item
-            .folder_id
-            .as_ref()
-            .and_then(|fid| folder_dirs.get(fid))
-            .cloned();
+        let existing = item
+            .file_path
+            .strip_prefix("lorebook/")
+            .and_then(|path| path.rsplit_once('/'))
+            .and_then(|(dir, _)| crate::codec_charx::sanitize_rel_path(dir).ok());
+        let requested = item.folder_id.as_ref().and_then(|id| folder_dirs.get(id));
+        let sub_dir = existing
+            .filter(|dir| {
+                let first = dir.split('/').next().unwrap_or_default();
+                match requested {
+                    Some(folder) => folder == first,
+                    None => !folder_dirs.values().any(|known| known == first),
+                }
+            })
+            .or_else(|| requested.cloned());
 
         let dir_prefix = match &sub_dir {
             Some(d) => format!("lorebook/{d}"),
@@ -1036,7 +758,7 @@ fn materialize_lorebook(
             &slug,
             "md",
             &item.id,
-            &mut used_paths_lower,
+            reserved_paths.other_names(&item.file_path),
             migrate_legacy_numbered,
         );
         let rel_under_lore = match &sub_dir {
@@ -1046,8 +768,10 @@ fn materialize_lorebook(
         let full_rel = format!("lorebook/{rel_under_lore}");
         item.file_path = full_rel.clone();
 
-        let rendered = render_frontmatter(&item.as_frontmatter_ref(), &item.content)?;
-        files.insert(full_rel, rendered.into_bytes());
+        if !unchanged {
+            let rendered = render_frontmatter(&item.as_frontmatter_ref(), &item.content)?;
+            files.insert(full_rel, rendered.into_bytes());
+        }
         order.push(rel_under_lore);
     }
 
@@ -1065,7 +789,7 @@ fn materialize_lua(
     if triggers.is_empty() {
         return Ok(());
     }
-    let mut used = HashSet::new();
+    let mut used = ReservedNames::new(triggers.iter().map(|item| item.file_path.as_str()));
     let mut records = Vec::with_capacity(triggers.len());
 
     for (idx, item) in triggers.iter_mut().enumerate() {
@@ -1085,7 +809,7 @@ fn materialize_lua(
             &slug,
             "lua",
             &item.id,
-            &mut used,
+            used.other_names(&item.file_path),
             migrate_legacy_numbered,
         );
         let rel = format!("scripts/lua/{fname}");
@@ -1112,14 +836,16 @@ fn materialize_regex(
     files: &mut BTreeMap<String, Vec<u8>>,
     scripts: &mut [RegexItem],
     migrate_legacy_numbered: bool,
+    peer: &[RegexItem],
 ) -> Result<()> {
     if scripts.is_empty() {
         return Ok(());
     }
-    let mut used = HashSet::new();
+    let mut used = ReservedNames::new(scripts.iter().map(|item| item.file_path.as_str()));
     let mut order = Vec::with_capacity(scripts.len());
 
     for (idx, item) in scripts.iter_mut().enumerate() {
+        let unchanged = peer.get(idx) == Some(item);
         if item.id.is_empty() {
             item.id = format!("rx_{:03}", idx + 1);
         }
@@ -1130,13 +856,15 @@ fn materialize_regex(
             &slug,
             "yaml",
             &item.id,
-            &mut used,
+            used.other_names(&item.file_path),
             migrate_legacy_numbered,
         );
         let rel = format!("scripts/regex/{fname}");
         item.file_path = rel.clone();
-        let yaml = serialize_yaml_safe(&item.as_file_ref())?;
-        files.insert(rel, yaml.into_bytes());
+        if !unchanged {
+            let yaml = serialize_yaml_safe(&item.as_file_ref())?;
+            files.insert(rel, yaml.into_bytes());
+        }
         order.push(fname);
     }
 
@@ -1163,14 +891,16 @@ fn materialize_prompts(
     files: &mut BTreeMap<String, Vec<u8>>,
     prompts: &mut [PromptBlockItem],
     migrate_legacy_numbered: bool,
+    peer: &[PromptBlockItem],
 ) -> Result<()> {
     if prompts.is_empty() {
         return Ok(());
     }
-    let mut used = HashSet::new();
+    let mut used = ReservedNames::new(prompts.iter().map(|item| item.file_path.as_str()));
     let mut order = Vec::with_capacity(prompts.len());
 
     for (idx, p) in prompts.iter_mut().enumerate() {
+        let unchanged = peer.get(idx) == Some(p);
         if p.id.is_empty() {
             p.id = format!("prompt_{:03}", idx + 1);
         }
@@ -1186,17 +916,52 @@ fn materialize_prompts(
             &slug,
             "md",
             &p.id,
-            &mut used,
+            used.other_names(&p.file_path),
             migrate_legacy_numbered,
         );
         let rel = format!("prompts/{fname}");
         p.file_path = rel.clone();
-        let rendered = render_frontmatter(&p.as_frontmatter_ref(), &p.text)?;
-        files.insert(rel, rendered.into_bytes());
+        if !unchanged {
+            let rendered = render_frontmatter(&p.as_frontmatter_ref(), &p.text)?;
+            files.insert(rel, rendered.into_bytes());
+        }
         order.push(fname);
     }
 
     let order_yaml = serialize_yaml_safe(&SimpleOrderFile { order })?;
     files.insert("prompts/_order.yaml".into(), order_yaml.into_bytes());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_disk_change_restores_prior_writes_byte_for_byte() {
+        let stage = tempfile::tempdir().unwrap();
+        let original = b"\xef\xbb\xbfline\r\n";
+        let path = stage.path().join("description.md");
+        let later = stage.path().join("first-message.md");
+        fs::write(&path, original).unwrap();
+        let changes = [
+            FileChange {
+                rel: "description.md",
+                target: path.clone(),
+                original: Some(original.to_vec()),
+                next: Some(b"new"),
+            },
+            FileChange {
+                rel: "first-message.md",
+                target: later.clone(),
+                original: None,
+                next: Some(b"new"),
+            },
+        ];
+        fs::write(&later, b"external").unwrap();
+        let err = apply_changes(&changes).unwrap_err();
+        assert!(err.to_string().contains("first-message.md"));
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert_eq!(fs::read(later).unwrap(), b"external");
+    }
 }

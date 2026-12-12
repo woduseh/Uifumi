@@ -1,6 +1,6 @@
 use crate::{
     cbs::{normalize_fn, parse_cbs_cst, segment_is_plain_ident, CbsNode, MacroSegment},
-    simulate::SimChatMessage,
+    simulate::{SimChatMessage, SimulationState},
 };
 use serde_json::{Map, Value};
 use std::{
@@ -12,6 +12,8 @@ pub(crate) struct CbsEnv<'a> {
     pub char_name: &'a str,
     pub user_name: &'a str,
     pub char_desc: &'a str,
+    pub personality: &'a str,
+    pub scenario: &'a str,
     pub persona: &'a str,
     pub first_message: &'a str,
     pub example_message: &'a str,
@@ -26,7 +28,36 @@ pub(crate) struct CbsEnv<'a> {
     pub current_message: &'a str,
     pub default_slot: &'a str,
     pub seed: u64,
+    pub unix_time: u64,
     pub call_counter: &'a mut u64,
+}
+
+impl<'a> CbsEnv<'a> {
+    pub fn new(char_name: &'a str, user_name: &'a str, state: &'a mut SimulationState) -> Self {
+        Self {
+            char_name,
+            user_name,
+            char_desc: "",
+            personality: "",
+            scenario: "",
+            persona: "",
+            first_message: "",
+            example_message: "",
+            main_prompt: "",
+            global_note: "",
+            jailbreak: "",
+            author_note: "",
+            chat_role: "",
+            ai_model: "",
+            max_context: 0,
+            chat_history: &[],
+            current_message: "",
+            default_slot: "",
+            seed: state.seed,
+            unix_time: state.unix_time,
+            call_counter: &mut state.cbs_counter,
+        }
+    }
 }
 
 const MAX_CBS_EVAL_STEPS: usize = 200_000;
@@ -831,7 +862,17 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     "globalnote" | "systemnote" | "ujb" => out.push_str(ctx.env.global_note),
                     "jb" | "jailbreak" => out.push_str(ctx.env.jailbreak),
                     "authornote" => out.push_str(ctx.env.author_note),
-                    "charpersona" | "personality" | "scenario" => {}
+                    "charpersona" | "personality" => {
+                        // A card field can reference itself through another field or an alias.
+                        let field = std::mem::take(&mut ctx.env.personality);
+                        out.push_str(&eval_cbs_with_ctx(field, ctx));
+                        ctx.env.personality = field;
+                    }
+                    "scenario" => {
+                        let field = std::mem::take(&mut ctx.env.scenario);
+                        out.push_str(&eval_cbs_with_ctx(field, ctx));
+                        ctx.env.scenario = field;
+                    }
                     "isfirstmsg" | "isfirstmessage" => {
                         let first =
                             ctx.env.chat_history.is_empty() && ctx.env.current_message.is_empty();
@@ -845,13 +886,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                         });
                     }
                     "triggerid" => out.push_str("null"),
-                    "unixtime" => {
-                        let secs = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        out.push_str(&secs.to_string());
-                    }
+                    "unixtime" => out.push_str(&ctx.env.unix_time.to_string()),
                     "model" => out.push_str(ctx.env.ai_model),
                     "maxcontext" => out.push_str(&ctx.env.max_context.to_string()),
                     "roll" | "dice" => {
@@ -1459,43 +1494,6 @@ pub(crate) fn eval_cbs_text_with_env(
     eval_cbs_with_ctx(text, &mut ctx)
 }
 
-pub(crate) fn eval_cbs_text_with_temp(
-    text: &str,
-    char_name: &str,
-    user_name: &str,
-    vars: &mut BTreeMap<String, String>,
-    temp_vars: &mut BTreeMap<String, String>,
-    toggles: &BTreeMap<String, String>,
-) -> String {
-    let mut call_counter = 0u64;
-    eval_cbs_text_with_env(
-        text,
-        CbsEnv {
-            char_name,
-            user_name,
-            char_desc: "",
-            persona: "",
-            first_message: "",
-            example_message: "",
-            main_prompt: "",
-            global_note: "",
-            jailbreak: "",
-            author_note: "",
-            chat_role: "",
-            ai_model: "",
-            max_context: 0,
-            chat_history: &[],
-            current_message: "",
-            default_slot: "",
-            seed: 0,
-            call_counter: &mut call_counter,
-        },
-        vars,
-        temp_vars,
-        toggles,
-    )
-}
-
 pub fn eval_cbs_text(
     text: &str,
     char_name: &str,
@@ -1503,6 +1501,11 @@ pub fn eval_cbs_text(
     vars: &mut BTreeMap<String, String>,
     toggles: &BTreeMap<String, String>,
 ) -> String {
-    let mut temp_vars = BTreeMap::new();
-    eval_cbs_text_with_temp(text, char_name, user_name, vars, &mut temp_vars, toggles)
+    eval_cbs_text_with_env(
+        text,
+        CbsEnv::new(char_name, user_name, &mut SimulationState::new(None)),
+        vars,
+        &mut BTreeMap::new(),
+        toggles,
+    )
 }

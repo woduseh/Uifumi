@@ -2,7 +2,7 @@ use crate::{
     assets::{
         analyze_asset_wizard, apply_asset_wizard_in_doc, delete_workspace_asset,
         import_asset_bytes_with_options, import_asset_files_with_options, list_workspace_assets,
-        optimize_assets_webp_in_doc, rename_workspace_asset_in_doc, UploadedAssetBytes,
+        stage_rename, stage_webp, UploadedAssetBytes,
     },
     codec_charx::has_png_card_chunk,
     danbooru::search_tags,
@@ -855,14 +855,15 @@ impl StudioSession {
                     ))
                 }),
                 "optimize_webp" => {
-                    let (report, doc, mut written) =
+                    let ((report, pending), doc, mut written) =
                         self.store
                             .mutate_doc_with_cas_preflight(&p.workspace_dir, |ws, doc| {
-                                let rep = optimize_assets_webp_in_doc(ws, doc, p.lossless)
+                                let (rep, pending) = stage_webp(ws, doc, p.lossless)
                                     .map_err(|e| e.to_string())?;
                                 let should_save = !rep.updated_files.is_empty();
-                                Ok((rep, should_save))
+                                Ok(((rep, pending), should_save))
                             })?;
+                    pending.commit();
                     for (old_p, new_p) in &report.renamed_paths {
                         written.push(old_p.clone());
                         written.push(new_p.clone());
@@ -943,14 +944,15 @@ impl StudioSession {
                     let new_name = p
                         .new_name
                         .ok_or_else(|| "필수 파라미터 누락: newName".to_string())?;
-                    let (report, doc, mut written) =
+                    let ((report, pending), doc, mut written) =
                         self.store
                             .mutate_doc_with_cas_preflight(&p.workspace_dir, |ws, doc| {
-                                let rep = rename_workspace_asset_in_doc(ws, doc, &rel, &new_name)
+                                let (rep, pending) = stage_rename(ws, doc, &rel, &new_name)
                                     .map_err(|e| e.to_string())?;
                                 let should_save = rep.occurrences > 0;
-                                Ok((rep, should_save))
+                                Ok(((rep, pending), should_save))
                             })?;
+                    pending.commit();
                     written.push(rel);
                     written.push(report.path.clone());
                     let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;

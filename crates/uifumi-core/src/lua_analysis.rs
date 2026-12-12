@@ -897,7 +897,6 @@ impl<'a> LuaLintAnalyzer<'a> {
                         });
                     }
 
-                    // Special-case inline listenEdit("editDisplay", function(...) ... end) or async(function(...) ... end)
                     if base == "listenEdit" {
                         if let FunctionArgs::Parentheses { arguments, .. } = args {
                             let mut it = arguments.iter();
@@ -919,31 +918,6 @@ impl<'a> LuaLintAnalyzer<'a> {
                                 }
                             }
                         }
-                    }
-                } else if let (
-                    Some(Suffix::Index(Index::Dot { name: field_tok, .. })),
-                    Some(Suffix::Call(Call::AnonymousCall(_))),
-                ) = (sufs.first(), sufs.get(1))
-                {
-                    let field = field_tok.token().to_string();
-                    if base == "math" && field == "randomseed" {
-                        self.lints.push(LuaLint {
-                            code: "lua.blocked-uimori-api",
-                            severity: Severity::Warning,
-                            line,
-                            column: col,
-                            message: "math.randomseed()는 Uimori Lua 샌드박스에서 차단되어 런타임 오류를 유발합니다.".into(),
-                        });
-                    } else if base == "os" && matches!(field.as_str(), "time" | "date") {
-                        self.lints.push(LuaLint {
-                            code: "lua.wasm-missing-global",
-                            severity: Severity::Warning,
-                            line,
-                            column: col,
-                            message: format!(
-                                "os.{field}()는 Uimori WASM Lua에 없습니다. tonumber(cbs(\"{{{{unixtime}}}}\"))을 사용하세요."
-                            ),
-                        });
                     }
                 }
             }
@@ -982,25 +956,6 @@ impl<'a> LuaLintAnalyzer<'a> {
                 }
             }
             Expression::Var(Var::Expression(ve)) => {
-                if let Prefix::Name(ptok) = ve.prefix() {
-                    if ptok.token().to_string() == "os" && !self.is_local("os") {
-                        if let Some(Suffix::Index(Index::Dot { name, .. })) = ve.suffixes().next() {
-                            let f = name.token().to_string();
-                            if matches!(f.as_str(), "time" | "date") {
-                                let (line, col) = Self::pos_of(ve);
-                                self.lints.push(LuaLint {
-                                    code: "lua.wasm-missing-global",
-                                    severity: Severity::Warning,
-                                    line,
-                                    column: col,
-                                    message: format!(
-                                        "os.{f}는 Uimori WASM Lua에 없습니다. tonumber(cbs(\"{{{{unixtime}}}}\"))을 사용하세요."
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
                 self.visit_prefix(ve.prefix());
                 for suf in ve.suffixes() {
                     self.visit_suffix(suf);
@@ -1349,6 +1304,9 @@ mod tests {
     fn ast_lints_cover_sandbox_shadowing_editdisplay_await_and_hook_chaining() {
         let shadowed_clean = r#"
 local json = require("json")
+local clock, date = os.time, os.date
+local year = os.date("%Y", clock())
+math.randomseed(os.time())
 local function log(msg)
   return msg
 end
@@ -1374,8 +1332,6 @@ end
 local http = require("http")
 log("blocked")
 print("missing")
-local t = os.time()
-math.randomseed(1)
 function onStart(id)
   local r = LLM(id, build_prompt(id)):await()
   alertConfirm(id, "no await")
@@ -1395,14 +1351,14 @@ end))
         let codes: Vec<&str> = rep.lints.iter().map(|l| l.code).collect();
         assert_eq!(
             codes.iter().filter(|&&c| c == "lua.blocked-uimori-api").count(),
-            3,
-            "require(http), log(), math.randomseed(): {:?}",
+            2,
+            "require(http), log(): {:?}",
             rep.lints
         );
         assert_eq!(
             codes.iter().filter(|&&c| c == "lua.wasm-missing-global").count(),
-            2,
-            "print(), os.time(): {:?}",
+            1,
+            "print(): {:?}",
             rep.lints
         );
         assert_eq!(

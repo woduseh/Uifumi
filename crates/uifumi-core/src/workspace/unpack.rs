@@ -50,6 +50,7 @@ pub fn init_workspace(
     kind: ArtifactKind,
     name: &str,
 ) -> Result<WorkspaceDocument> {
+    super::require_empty_target(workspace_dir)?;
     fs::create_dir_all(workspace_dir)?;
     let display_name = if name.trim().is_empty() {
         "새 작품"
@@ -106,6 +107,8 @@ pub fn init_workspace(
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
         kind,
         manifest,
+        scenario: String::new(),
+        personality: String::new(),
         description: String::new(),
         first_message: if kind == ArtifactKind::Charx {
             "고서관의 낡은 문이 천천히 열립니다.".into()
@@ -146,6 +149,7 @@ pub fn unpack_bytes_to_dir(
     target_dir: &Path,
 ) -> Result<WorkspaceSummary> {
     fs::create_dir_all(target_dir)?;
+    super::require_empty_target(target_dir)?;
     let lower_ext = ext.trim_start_matches('.').to_ascii_lowercase();
     match lower_ext.as_str() {
         "charx" | "png" | "json" => {
@@ -171,6 +175,7 @@ pub fn unpack_bytes_to_dir(
 }
 
 pub fn unpack_to_dir(source_file: &Path, target_dir: &Path) -> Result<WorkspaceSummary> {
+    super::require_empty_target(target_dir)?;
     let ext = source_file
         .extension()
         .and_then(|s| s.to_str())
@@ -378,6 +383,8 @@ fn unpack_charx_metadata(
         workspace_dir: target_dir.to_string_lossy().to_string(),
         kind: ArtifactKind::Charx,
         manifest,
+        scenario: data.get("scenario").and_then(Value::as_str).unwrap_or_default().into(),
+        personality: data.get("personality").and_then(Value::as_str).unwrap_or_default().into(),
         description: data
             .get("description")
             .and_then(|v| v.as_str())
@@ -656,6 +663,8 @@ fn unpack_risum_metadata(
         workspace_dir: target_dir.to_string_lossy().to_string(),
         kind: ArtifactKind::Risum,
         manifest,
+        scenario: String::new(),
+        personality: String::new(),
         description: mod_obj
             .get("description")
             .and_then(|v| v.as_str())
@@ -843,6 +852,8 @@ pub(crate) fn unpack_risup_archive(
         workspace_dir: target_dir.to_string_lossy().to_string(),
         kind: ArtifactKind::Risup,
         manifest,
+        scenario: String::new(),
+        personality: String::new(),
         description: preset
             .get("mainPrompt")
             .and_then(|v| v.as_str())

@@ -63,6 +63,10 @@ function resolveAssetLookup(workspaceDir: string, assets: AssetEntry[]): Map<str
     map.set(a.path, url);
     map.set(`embeded://${a.path}`, url);
     map.set(a.name, url);
+    for (const alias of a.aliases ?? []) {
+      map.set(alias, url);
+      if (a.ext) map.set(`${alias}.${a.ext}`, url);
+    }
     const filename = a.path.split('/').pop();
     if (filename) {
       map.set(filename, url);

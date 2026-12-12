@@ -1,5 +1,38 @@
-use serde_json::Value;
+use super::{ArtifactKind, RawSidecar, WorkspaceDocument};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
+
+impl RawSidecar {
+    pub(crate) fn diff_metadata(&self, doc: &WorkspaceDocument) -> Value {
+        let mut present_keys = BTreeSet::new();
+        match doc.kind {
+            ArtifactKind::Charx => {
+                let (mut card, module) = super::build_charx_doc_values(doc, self);
+                crate::codec_charx::reconcile_card_asset_paths(
+                    &mut card, doc.assets.iter().map(|a| a.path.as_str()),
+                );
+                let mut module = Some(module);
+                strip_promoted_charx(&mut card, &mut module, &mut present_keys);
+                json!({"card": card, "module_json": module, "x_meta": self.x_meta})
+            }
+            ArtifactKind::Risum => {
+                let mut module = super::build_risum_doc_value(doc, self);
+                strip_promoted_risum(&mut module, &mut present_keys);
+                json!({"module_json": module, "risum_asset_map": self.risum_asset_map})
+            }
+            ArtifactKind::Risup => {
+                let mut preset = super::build_risup_doc_value(doc, self);
+                strip_promoted_risup(&mut preset, &mut present_keys);
+                crate::codec_risup::strip_sensitive_keys(&mut preset);
+                json!({
+                    "preset": preset,
+                    "risup_envelope": self.risup_envelope,
+                    "risup_compression": self.risup_compression,
+                })
+            }
+        }
+    }
+}
 
 fn strip_promoted_uimori_extensions(
     container: &mut serde_json::Map<String, Value>,
@@ -65,11 +98,15 @@ pub(crate) fn strip_promoted_charx(
             "character_version",
             "tags",
             "alternate_greetings",
-            "character_book",
-            "assets",
         ] {
             if data.remove(key).is_some() {
                 present_keys.insert(format!("card.{key}"));
+            }
+        }
+        if let Some(book) = data.get_mut("character_book").and_then(Value::as_object_mut) {
+            book.remove("entries");
+            if book.is_empty() {
+                data.remove("character_book");
             }
         }
         if let Some(risu) = data
