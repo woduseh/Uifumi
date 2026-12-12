@@ -274,7 +274,7 @@ export function App() {
           link.target_id,
         );
         if (linkedDir) {
-          await openWorkspaceDir(linkedDir);
+          if (!(await openWorkspaceDir(linkedDir))) return;
           showToast(`연결된 로컬 공방을 열었습니다: ${link.title || link.target_id}`);
           return;
         }
