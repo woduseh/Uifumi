@@ -292,6 +292,11 @@ fn canonicalize_charx_meta(
         .cloned()
         .unwrap_or_default();
 
+    let effective_lla = risu_ext
+        .get("lowLevelAccess")
+        .and_then(|v| v.as_bool())
+        .or_else(|| mod_obj.get("lowLevelAccess").and_then(|v| v.as_bool()));
+
     if let Some(d) = card.get_mut("data").and_then(|v| v.as_object_mut()) {
         d.remove("character_book");
         d.remove("assets");
@@ -304,6 +309,25 @@ fn canonicalize_charx_meta(
             ext.remove("virtualscript");
             ext.remove("customScripts");
         }
+        if let Some(lla) = effective_lla {
+            let exts = d
+                .entry("extensions")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !exts.is_object() {
+                *exts = Value::Object(Map::new());
+            }
+            if let Some(exts_map) = exts.as_object_mut() {
+                let risu = exts_map
+                    .entry("risuai")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !risu.is_object() {
+                    *risu = Value::Object(Map::new());
+                }
+                if let Some(risu_map) = risu.as_object_mut() {
+                    risu_map.insert("lowLevelAccess".into(), Value::Bool(lla));
+                }
+            }
+        }
     }
 
     let mut clean_mod = mod_obj.clone();
@@ -311,6 +335,7 @@ fn canonicalize_charx_meta(
     clean_mod.remove("regex");
     clean_mod.remove("trigger");
     clean_mod.remove("assets");
+    clean_mod.remove("lowLevelAccess");
     if !compare_module_identity {
         clean_mod.remove("id");
         clean_mod.remove("name");

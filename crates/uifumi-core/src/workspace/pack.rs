@@ -263,16 +263,12 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
         let has_residual_toggles = residual_risuai
             .and_then(|r| r.get("toggles"))
             .is_some_and(Value::is_string);
-        let has_residual_lla = residual_risuai.is_some_and(|r| r.contains_key("lowLevelAccess"));
         let has_residual_hide = residual_risuai.is_some_and(|r| r.contains_key("hideChatIcon"));
         let has_residual_ns = residual_risuai.is_some_and(|r| r.contains_key("moduleNamespace"));
 
         let toggles_on_card = raw.present_keys.contains("card.risuai.toggles")
             || has_residual_toggles
             || !raw.present_keys.contains("charx.module.customModuleToggle");
-        let lla_on_card = raw.present_keys.contains("card.risuai.lowLevelAccess")
-            || has_residual_lla
-            || !raw.present_keys.contains("charx.module.lowLevelAccess");
         let hide_on_card = raw.present_keys.contains("card.risuai.hideChatIcon")
             || has_residual_hide
             || !raw.present_keys.contains("charx.module.hideIcon");
@@ -290,7 +286,7 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
             && (!doc.toggles.is_empty()
                 || raw.present_keys.contains("card.risuai.toggles")
                 || has_residual_toggles);
-        let write_lla = lla_on_card && doc.manifest.low_level_access.is_some();
+        let write_lla = doc.manifest.low_level_access.is_some();
         let write_hide_icon = hide_on_card && doc.manifest.hide_icon.is_some();
         let write_ns = ns_on_card
             && (doc.manifest.module_namespace.is_some()
@@ -334,11 +330,9 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
             } else if toggles_on_card && risuai.get("toggles").is_some_and(Value::is_string) {
                 risuai.remove("toggles");
             }
-            if write_lla {
-                if let Some(v) = doc.manifest.low_level_access {
-                    risuai.insert("lowLevelAccess".into(), Value::Bool(v));
-                }
-            } else if lla_on_card {
+            if let Some(v) = doc.manifest.low_level_access {
+                risuai.insert("lowLevelAccess".into(), Value::Bool(v));
+            } else {
                 risuai.remove("lowLevelAccess");
             }
             if write_hide_icon {
@@ -416,15 +410,10 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
         m.insert("lorebook".into(), Value::Array(lore_risu));
         m.insert("regex".into(), Value::Array(regex_vals));
         m.insert("trigger".into(), Value::Array(merged_triggers));
-        if raw.present_keys.contains("charx.module.lowLevelAccess") {
-            if let Some(v) = doc.manifest.low_level_access {
-                m.insert("lowLevelAccess".into(), Value::Bool(v));
-            } else {
-                m.remove("lowLevelAccess");
-            }
-        } else {
-            m.remove("lowLevelAccess");
-        }
+        // RisuAI <= v2026.10.295 deadlocks .charx import when embedded module.risum sets
+        // lowLevelAccess: true (CharXImporter asset progress overwrites readModule's confirm);
+        // RisuAI's own .charx export writes lowLevelAccess only to card.data.extensions.risuai.
+        m.remove("lowLevelAccess");
         if raw.present_keys.contains("charx.module.hideIcon") {
             if let Some(v) = doc.manifest.hide_icon {
                 m.insert("hideIcon".into(), Value::Bool(v));

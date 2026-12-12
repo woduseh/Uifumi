@@ -2398,12 +2398,10 @@ mod tests {
         assert!(legacy_findings.iter().any(
             |f| f.code == "charx.legacy-module-only-toggles" && f.severity == Severity::Warning
         ));
-        assert!(legacy_findings.iter().any(|f| {
-            f.code == "charx.legacy-module-only-low-level-access" && f.severity == Severity::Warning
-        }));
+        assert_eq!(legacy_findings.len(), 1);
 
         legacy_raw.card = Some(serde_json::json!({
-            "data": { "extensions": { "risuai": { "toggles": "", "lowLevelAccess": false } } }
+            "data": { "extensions": { "risuai": { "toggles": "" } } }
         }));
         let mut promoted_findings = Vec::new();
         check_charx_legacy_module_fields(&doc, &legacy_raw, &mut promoted_findings);

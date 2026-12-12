@@ -1043,7 +1043,6 @@ pub(crate) fn check_charx_legacy_module_fields(
     let has_residual_toggles = residual_risuai
         .and_then(|r| r.get("toggles"))
         .is_some_and(serde_json::Value::is_string);
-    let has_residual_lla = residual_risuai.is_some_and(|r| r.contains_key("lowLevelAccess"));
 
     if !doc.toggles.trim().is_empty()
         && raw.present_keys.contains("charx.module.customModuleToggle")
@@ -1058,22 +1057,6 @@ pub(crate) fn check_charx_legacy_module_fields(
             line: 1,
             column: 1,
             message: ".uifumi/raw.json이 레거시 module.risum 전용 customModuleToggle 레이아웃으로 고정돼 있어 card.data.extensions.risuai.toggles에 기록되지 않습니다(RisuAI·PocketRisu가 .charx 임포트 시 무시함).".into(),
-        });
-    }
-
-    if doc.manifest.low_level_access == Some(true)
-        && raw.present_keys.contains("charx.module.lowLevelAccess")
-        && !raw.present_keys.contains("card.risuai.lowLevelAccess")
-        && !has_residual_lla
-    {
-        findings.push(DiagnosticFinding {
-            section: "manifest".into(),
-            code: "charx.legacy-module-only-low-level-access".into(),
-            severity: Severity::Warning,
-            file: "uifumi.yaml".into(),
-            line: 1,
-            column: 1,
-            message: ".uifumi/raw.json이 레거시 module.risum 전용 lowLevelAccess 레이아웃으로 고정돼 있어 card.data.extensions.risuai.lowLevelAccess에 기록되지 않습니다(RisuAI·PocketRisu·Uimori가 .charx 임포트 시 무시함).".into(),
         });
     }
 }
