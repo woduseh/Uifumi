@@ -124,11 +124,11 @@ pub(crate) fn strip_promoted_charx(
                     present_keys.insert("charx.module.empty_namespace".into());
                 }
             }
+            m.remove("lowLevelAccess");
             for key in [
                 "lorebook",
                 "regex",
                 "trigger",
-                "lowLevelAccess",
                 "hideIcon",
                 "customModuleToggle",
             ] {

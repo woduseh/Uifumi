@@ -1079,9 +1079,142 @@ mod tests {
                 .pointer("/data/extensions/risuai/lowLevelAccess"),
             Some(&Value::Bool(true))
         );
+        let legacy_mod = legacy_parsed
+            .module_json
+            .as_ref()
+            .and_then(|v| v.get("module"))
+            .and_then(Value::as_object)
+            .expect("legacy embedded module");
+        assert!(
+            !legacy_mod.contains_key("lowLevelAccess"),
+            "embedded module.risum must never emit lowLevelAccess on .charx"
+        );
         assert_eq!(
             legacy_parsed.card.pointer("/data/extensions/risuai/toggles"),
             Some(&Value::String("mode=Mode=select=A,B\n".into()))
+        );
+
+        // Legacy workspace with module-only lowLevelAccess (no residual card.extensions.risuai.lowLevelAccess
+        // and stale module_json.module.lowLevelAccess) must still promote to card and strip from module.risum.
+        let mod_only_ws = stage.path().join("mod_only_ws");
+        init_workspace(&mod_only_ws, ArtifactKind::Charx, "ModOnlyBot").unwrap();
+        let mod_only_raw = json!({
+            "residual_version": RESIDUAL_FORMAT_VERSION,
+            "kind": "charx",
+            "card": {
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {}
+            },
+            "module_json": {
+                "type": "risuModule",
+                "module": {
+                    "id": "legacy-2",
+                    "name": "ModOnlyBot Module",
+                    "description": "",
+                    "lowLevelAccess": true,
+                    "assets": []
+                }
+            },
+            "present_keys": [
+                "charx.has_module",
+                "charx.module.lowLevelAccess"
+            ]
+        });
+        fs::create_dir_all(mod_only_ws.join(".uifumi")).unwrap();
+        fs::write(
+            mod_only_ws.join(".uifumi/raw.json"),
+            serde_json::to_string_pretty(&mod_only_raw).unwrap(),
+        )
+        .unwrap();
+        let mut mod_only_doc = load_workspace(&mod_only_ws).unwrap();
+        mod_only_doc.manifest.low_level_access = Some(true);
+        save_workspace(&mod_only_ws, &mod_only_doc).unwrap();
+        let (_, _, mod_only_packed) = pack_to_bytes(&mod_only_ws).unwrap();
+        let mod_only_parsed = crate::codec_charx::parse_charx_bytes(&mod_only_packed).unwrap();
+        assert_eq!(
+            mod_only_parsed
+                .card
+                .pointer("/data/extensions/risuai/lowLevelAccess"),
+            Some(&Value::Bool(true))
+        );
+        let mod_only_embedded = mod_only_parsed
+            .module_json
+            .as_ref()
+            .and_then(|v| v.get("module"))
+            .and_then(Value::as_object)
+            .expect("module-only embedded module");
+        assert!(!mod_only_embedded.contains_key("lowLevelAccess"));
+
+        // Unpacking a legacy .charx whose embedded module.risum has lowLevelAccess: true must not record
+        // charx.module.lowLevelAccess, and repacking must strip module.lowLevelAccess cleanly.
+        let dirty_charx = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "DirtyCharx",
+                    "description": "",
+                    "first_mes": "",
+                    "extensions": { "risuai": { "lowLevelAccess": true } }
+                }
+            }),
+            module_json: Some(json!({
+                "type": "risuModule",
+                "module": {
+                    "id": "dirty-1",
+                    "name": "DirtyCharx Module",
+                    "description": "",
+                    "lowLevelAccess": true,
+                    "lorebook": [],
+                    "regex": [],
+                    "trigger": [],
+                    "assets": []
+                }
+            })),
+            risum_assets: vec![],
+            assets: vec![],
+            x_meta: Default::default(),
+            extra_entries: vec![],
+        })
+        .unwrap();
+        let dirty_unpacked = stage.path().join("dirty_unpacked");
+        unpack_bytes_to_dir("charx", "dirty", &dirty_charx, &dirty_unpacked).unwrap();
+        let dirty_raw = read_raw_sidecar(&dirty_unpacked);
+        assert!(!dirty_raw.present_keys.contains("charx.module.lowLevelAccess"));
+        let (_, _, cleaned_packed) = pack_to_bytes(&dirty_unpacked).unwrap();
+        let cleaned_parsed = crate::codec_charx::parse_charx_bytes(&cleaned_packed).unwrap();
+        assert_eq!(
+            cleaned_parsed
+                .card
+                .pointer("/data/extensions/risuai/lowLevelAccess"),
+            Some(&Value::Bool(true))
+        );
+        assert!(cleaned_parsed
+            .module_json
+            .as_ref()
+            .and_then(|v| v.pointer("/module/lowLevelAccess"))
+            .is_none());
+        let dirty_doc_rep =
+            crate::doctor::verify_archive_bytes_roundtrip("charx", "dirty.charx", &dirty_charx)
+                .unwrap();
+        assert!(
+            dirty_doc_rep.ok,
+            "legacy dirty charx doctor drifts: {:?}",
+            dirty_doc_rep.drifts
+        );
+
+        // Standalone .risum must continue writing module.lowLevelAccess.
+        let risum_ws = stage.path().join("risum_ws");
+        init_workspace(&risum_ws, ArtifactKind::Risum, "StandaloneMod").unwrap();
+        let mut risum_doc = load_workspace(&risum_ws).unwrap();
+        risum_doc.manifest.low_level_access = Some(true);
+        save_workspace(&risum_ws, &risum_doc).unwrap();
+        let (_, _, risum_packed) = pack_to_bytes(&risum_ws).unwrap();
+        let risum_parsed = crate::codec_risum::parse_risum(&risum_packed).unwrap();
+        assert_eq!(
+            risum_parsed.module_json.pointer("/module/lowLevelAccess"),
+            Some(&Value::Bool(true))
         );
     }
 }
