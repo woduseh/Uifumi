@@ -610,6 +610,8 @@ pub struct PackOpRequest {
     #[serde(default)]
     pub force_rehash: bool,
     #[serde(default)]
+    pub keep_remote_assets: bool,
+    #[serde(default)]
     pub content_kind: Option<String>,
 }
 
@@ -683,6 +685,7 @@ where
                 access_token,
                 create_chat: req.create_chat,
                 force_rehash: req.force_rehash,
+                keep_remote_assets: req.keep_remote_assets,
                 content_kind: req.content_kind,
             };
             let batch_dirs: Vec<&str> = req

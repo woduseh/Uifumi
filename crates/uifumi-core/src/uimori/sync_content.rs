@@ -828,6 +828,7 @@ fn preserve_unmanaged_uimori_extensions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sync_content_in_place(
     client: &mut UimoriClient,
     workspace_dir: &Path,
@@ -836,6 +837,7 @@ pub(super) fn sync_content_in_place(
     link: &UimoriLinkState,
     current_hashes: &BTreeMap<String, String>,
     current_stats: &BTreeMap<String, AssetStatEntry>,
+    keep_remote_assets: bool,
 ) -> Result<Option<UimoriPushResult>> {
     if link.resource_kind != "content" {
         return Ok(None);
@@ -869,7 +871,25 @@ pub(super) fn sync_content_in_place(
         return Ok(None);
     }
 
-    let assets_changed = current_hashes != &link.asset_hashes;
+    let remote_asset_count = pkg
+        .get("images")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0)
+        .max(
+            pkg.pointer("/nativeRisu/assets")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0),
+        );
+    if !keep_remote_assets && doc.assets.is_empty() && remote_asset_count > 0 {
+        return Err(UifumiError::Format(format!(
+            "로컬 assets/ 폴더가 비어 있는데 원격 서재 항목({})에 에셋 {}개가 있습니다. 원격 에셋을 유지하고 코드·텍스트만 반영하려면 --keep-remote-assets 옵션을 사용하세요.",
+            link.target_id, remote_asset_count
+        )));
+    }
+
+    let assets_changed = !keep_remote_assets && current_hashes != &link.asset_hashes;
 
     if doc.kind == ArtifactKind::Charx {
         let (mut card_full, mod_full) = build_charx_doc_values(doc, raw);
@@ -884,10 +904,12 @@ pub(super) fn sync_content_in_place(
             .get("module")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        if let (Some(obj), Some(assets_val)) =
-            (next_mod_inner.as_object_mut(), existing_mod_assets)
-        {
-            obj.insert("assets".into(), assets_val);
+        if let Some(obj) = next_mod_inner.as_object_mut() {
+            if let Some(assets_val) = existing_mod_assets {
+                obj.insert("assets".into(), assets_val);
+            } else if keep_remote_assets {
+                obj.insert("assets".into(), json!([]));
+            }
         }
 
         if assets_changed {
@@ -919,11 +941,12 @@ pub(super) fn sync_content_in_place(
             {
                 return Ok(None);
             }
-        } else if let (Some(data_obj), Some(assets_val)) = (
-            card_full.get_mut("data").and_then(|v| v.as_object_mut()),
-            existing_card_assets,
-        ) {
-            data_obj.insert("assets".into(), assets_val);
+        } else if let Some(data_obj) = card_full.get_mut("data").and_then(|v| v.as_object_mut()) {
+            if let Some(assets_val) = existing_card_assets {
+                data_obj.insert("assets".into(), assets_val);
+            } else if keep_remote_assets {
+                data_obj.remove("assets");
+            }
         }
 
         let mut next_card_data = card_full
@@ -980,10 +1003,12 @@ pub(super) fn sync_content_in_place(
             {
                 return Ok(None);
             }
-        } else if let (Some(obj), Some(assets_val)) =
-            (next_mod_inner.as_object_mut(), existing_mod_assets)
-        {
-            obj.insert("assets".into(), assets_val);
+        } else if let Some(obj) = next_mod_inner.as_object_mut() {
+            if let Some(assets_val) = existing_mod_assets {
+                obj.insert("assets".into(), assets_val);
+            } else if keep_remote_assets {
+                obj.insert("assets".into(), json!([]));
+            }
         }
         preserve_unmanaged_uimori_extensions(
             pkg.pointer("/nativeRisu/module"),

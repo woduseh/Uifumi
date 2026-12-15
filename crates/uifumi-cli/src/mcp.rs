@@ -518,6 +518,7 @@ fn risu_pack_tool() -> Value {
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
                 "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" },
+                "keep_remote_assets": { "type": "boolean", "description": "uimori_push 인플레이스 갱신 시 로컬 assets/를 건너뛰고 원격 서재의 기존 에셋을 그대로 유지할지 여부 (기본 false)" },
                 "content_kind": { "type": "string", "enum": ["bot", "persona", "module"], "description": "uimori_push 신규 등록 시 콘텐츠 종류 지정 (생략 시 uifumi.yaml의 uimori_kind 또는 기본값 사용)" }
             }
         }
