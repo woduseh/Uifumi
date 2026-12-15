@@ -39,6 +39,9 @@ pub struct UimoriPushRequest {
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub force_rehash: bool,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub keep_remote_assets: bool,
+    #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub content_kind: Option<String>,
 }
@@ -346,6 +349,7 @@ fn try_in_place_sync(
     link: &UimoriLinkState,
     current_hashes: &BTreeMap<String, String>,
     current_stats: &BTreeMap<String, AssetStatEntry>,
+    keep_remote_assets: bool,
 ) -> Result<Option<UimoriPushResult>> {
     validate_path_segment(&link.target_id, "Uimori 링크")?;
     let doc = load_workspace(workspace_dir)?;
@@ -369,6 +373,7 @@ fn try_in_place_sync(
             link,
             current_hashes,
             current_stats,
+            keep_remote_assets,
         ),
     }
 }
@@ -382,8 +387,18 @@ pub fn push_to_uimori_as_new(workspace_dir: &Path, req: &UimoriPushRequest) -> R
 }
 
 fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: bool) -> Result<UimoriPushResult> {
+    if req.keep_remote_assets && create_new {
+        return Err(UifumiError::Format(
+            "--keep-remote-assets는 --create-new와 함께 사용할 수 없습니다. 기존 연결된 서재 항목 갱신에서만 사용하세요.".into(),
+        ));
+    }
     let mut client = UimoriClient::new(&req.base_url)?;
     let link = read_link(workspace_dir)?.filter(|_| !create_new);
+    if req.keep_remote_assets && link.is_none() {
+        return Err(UifumiError::Format(
+            "--keep-remote-assets는 이미 연결된 서재 항목이 있을 때만 사용할 수 있습니다. 먼저 서재 항목과 연결하거나 에셋이 있는 환경에서 등록하세요.".into(),
+        ));
+    }
     if let Some(link) = &link {
         if link.base_url.trim_end_matches('/') != client.base {
             return Err(UifumiError::Format(
@@ -392,16 +407,30 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
         }
     }
     client.ensure_authenticated(req.access_token.as_deref())?;
-    let (asset_hashes, asset_stats) = sync_content::checked_asset_hashes(
-        workspace_dir, link.as_ref().map(|l| &l.asset_stats), req.force_rehash,
-    )?;
+    let (asset_hashes, asset_stats) = if req.keep_remote_assets {
+        let linked = link.as_ref().unwrap();
+        (linked.asset_hashes.clone(), linked.asset_stats.clone())
+    } else {
+        sync_content::checked_asset_hashes(
+            workspace_dir,
+            link.as_ref().map(|l| &l.asset_stats),
+            req.force_rehash,
+        )?
+    };
 
     if let Some(link) = &link {
-        return try_in_place_sync(&mut client, workspace_dir, link, &asset_hashes, &asset_stats)?
-            .ok_or_else(|| UifumiError::Format(format!(
-                "연결된 서재 항목({})을 갱신할 수 없습니다. 대상과 형식, 에셋을 확인하세요. 별도 항목 등록은 --create-new를 사용하세요.",
-                link.target_id
-            )));
+        return try_in_place_sync(
+            &mut client,
+            workspace_dir,
+            link,
+            &asset_hashes,
+            &asset_stats,
+            req.keep_remote_assets,
+        )?
+        .ok_or_else(|| UifumiError::Format(format!(
+            "연결된 서재 항목({})을 갱신할 수 없습니다. 대상과 형식, 에셋을 확인하세요. 별도 항목 등록은 --create-new를 사용하세요.",
+            link.target_id
+        )));
     }
 
     let manifest_uimori_kind = load_workspace(workspace_dir)?.manifest.uimori_kind;
@@ -723,6 +752,7 @@ mod tests {
                 access_token: Some("secret-test-token".into()),
                 create_chat: true,
                 force_rehash: false,
+                keep_remote_assets: false,
                 content_kind: None,
             },
         )
@@ -742,6 +772,7 @@ mod tests {
                 access_token: Some("secret-test-token".into()),
                 create_chat: true,
                 force_rehash: false,
+                keep_remote_assets: false,
                 content_kind: None,
             },
         )
@@ -1089,6 +1120,7 @@ mod tests {
                 access_token: None,
                 create_chat: false,
                 force_rehash: false,
+                keep_remote_assets: false,
                 content_kind: None,
             },
         )
@@ -1107,6 +1139,7 @@ mod tests {
                 access_token: None,
                 create_chat: false,
                 force_rehash: false,
+                keep_remote_assets: false,
                 content_kind: None,
             },
         )
@@ -1249,6 +1282,7 @@ mod tests {
                 access_token: None,
                 create_chat: false,
                 force_rehash: false,
+                keep_remote_assets: false,
                 content_kind: None,
             },
         )
@@ -1388,6 +1422,7 @@ mod tests {
                 access_token: None,
                 create_chat: true,
                 force_rehash: false,
+                keep_remote_assets: false,
                 content_kind: None,
             },
         )
@@ -1401,6 +1436,7 @@ mod tests {
                 access_token: None,
                 create_chat: false,
                 force_rehash: false,
+                keep_remote_assets: false,
                 content_kind: None,
             },
         )
@@ -1519,6 +1555,7 @@ mod tests {
                 access_token: None,
                 create_chat: false,
                 force_rehash: false,
+                keep_remote_assets: false,
                 content_kind: None,
             },
         )
@@ -1540,5 +1577,265 @@ mod tests {
 
         let pulled_doc = load_workspace(&pulled_dir).unwrap();
         assert_eq!(pulled_doc.manifest.uimori_kind.as_deref(), Some("persona"));
+    }
+
+    #[test]
+    fn keep_remote_assets_preserves_server_images_and_blocks_accidental_empty_wipe() {
+        let stage = tempfile::tempdir().unwrap();
+        let bot_dir = stage.path().join("bot_ws");
+        init_workspace(&bot_dir, ArtifactKind::Charx, "NoLocalAssetsBot").unwrap();
+        let mut doc = load_workspace(&bot_dir).unwrap();
+        doc.first_message = "Patched on Linux without assets!".into();
+        save_workspace(&bot_dir, &doc).unwrap();
+
+        let mod_dir = stage.path().join("mod_ws");
+        init_workspace(&mod_dir, ArtifactKind::Risum, "NoLocalAssetsMod").unwrap();
+        let mut mdoc = load_workspace(&mod_dir).unwrap();
+        mdoc.description = "Updated module text!".into();
+        save_workspace(&mod_dir, &mdoc).unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let prior_hashes = BTreeMap::from([(
+            "assets/icon/main.webp".to_string(),
+            "deadbeef".repeat(8),
+        )]);
+        save_uimori_link(
+            &bot_dir,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "content".into(),
+                target_id: "bot_keep_1".into(),
+                title: "NoLocalAssetsBot".into(),
+                last_revision: Some(4),
+                asset_hashes: prior_hashes.clone(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        save_uimori_link(
+            &mod_dir,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "content".into(),
+                target_id: "mod_keep_1".into(),
+                title: "NoLocalAssetsMod".into(),
+                last_revision: Some(2),
+                asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let remote_hash = "a".repeat(64);
+        let remote_hash_c = remote_hash.clone();
+        let handle = thread::spawn(move || {
+            let bot_remote = json!({
+                "id": "bot_keep_1",
+                "revision": 4,
+                "kind": "bot",
+                "title": "NoLocalAssetsBot",
+                "description": "",
+                "text": "",
+                "loading": "discoverable",
+                "relatedIds": [],
+                "package": {
+                    "version": 2,
+                    "images": [{
+                        "id": "image-0",
+                        "title": "main",
+                        "description": "",
+                        "blobHash": remote_hash_c,
+                        "mime": "image/webp",
+                        "allowedUse": "profile"
+                    }],
+                    "portraitImageId": "image-0",
+                    "nativeRisu": {
+                        "version": 1,
+                        "card": {
+                            "name": "NoLocalAssetsBot",
+                            "assets": [{
+                                "type": "icon",
+                                "uri": "embeded://assets/icon/main.webp",
+                                "name": "main",
+                                "ext": "webp"
+                            }]
+                        },
+                        "module": { "assets": [["bgm", "embeded://__risu_module__/0.webp", "webp"]] },
+                        "assets": [{
+                            "name": "main",
+                            "uri": "embeded://assets/icon/main.webp",
+                            "imageId": "image-0"
+                        }],
+                        "sourceHash": "0".repeat(64)
+                    }
+                }
+            });
+            let mod_remote = json!({
+                "id": "mod_keep_1",
+                "revision": 2,
+                "kind": "module",
+                "title": "NoLocalAssetsMod",
+                "description": "",
+                "text": "",
+                "loading": "discoverable",
+                "relatedIds": [],
+                "package": {
+                    "version": 2,
+                    "images": [{
+                        "id": "image-0",
+                        "title": "badge",
+                        "description": "",
+                        "blobHash": remote_hash_c,
+                        "mime": "image/webp",
+                        "allowedUse": "both"
+                    }],
+                    "nativeRisu": {
+                        "version": 1,
+                        "card": {},
+                        "module": {
+                            "name": "NoLocalAssetsMod",
+                            "assets": [["badge", "embeded://module-assets/image-0.webp", "webp"]]
+                        },
+                        "assets": [{
+                            "name": "badge",
+                            "uri": "embeded://module-assets/image-0.webp",
+                            "imageId": "image-0"
+                        }],
+                        "sourceHash": "0".repeat(64)
+                    }
+                }
+            });
+
+            // 1) Guarded push without keep_remote_assets: session + get content (2 reqs)
+            // 2) Charx push with keep_remote_assets: session + get content + save (3 reqs)
+            // 3) Risum push with keep_remote_assets: session + get content + save (3 reqs)
+            for _ in 0..8 {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock keep_remote_assets server timed out");
+                let url = req.url().to_string();
+                let mut body = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body);
+
+                let resp = match (req.method().as_str(), url.as_str()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    ("GET", "/api/resources/content/bot_keep_1") => {
+                        tiny_http::Response::from_string(bot_remote.to_string())
+                    }
+                    ("GET", "/api/resources/content/mod_keep_1") => {
+                        tiny_http::Response::from_string(mod_remote.to_string())
+                    }
+                    ("POST", "/api/resources/save") => {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        if parsed["id"] == "bot_keep_1" {
+                            let pkg = &parsed["model"]["package"];
+                            assert_eq!(pkg["portraitImageId"], "image-0");
+                            assert_eq!(pkg["images"].as_array().unwrap().len(), 1);
+                            assert_eq!(pkg["images"][0]["blobHash"], remote_hash_c);
+                            assert_eq!(pkg["nativeRisu"]["assets"].as_array().unwrap().len(), 1);
+                            assert_eq!(pkg["nativeRisu"]["card"]["assets"].as_array().unwrap().len(), 1);
+                            assert_eq!(pkg["nativeRisu"]["module"]["assets"].as_array().unwrap().len(), 1);
+                            assert_eq!(
+                                pkg["nativeRisu"]["card"]["first_mes"],
+                                "Patched on Linux without assets!"
+                            );
+                            tiny_http::Response::from_string(
+                                r#"{"saved":{"id":"bot_keep_1","revision":5},"created":false}"#,
+                            )
+                        } else {
+                            let pkg = &parsed["model"]["package"];
+                            assert_eq!(pkg["images"].as_array().unwrap().len(), 1);
+                            assert_eq!(pkg["nativeRisu"]["assets"].as_array().unwrap().len(), 1);
+                            assert_eq!(pkg["nativeRisu"]["module"]["assets"].as_array().unwrap().len(), 1);
+                            assert_eq!(
+                                pkg["nativeRisu"]["module"]["description"],
+                                "Updated module text!"
+                            );
+                            tiny_http::Response::from_string(
+                                r#"{"saved":{"id":"mod_keep_1","revision":3},"created":false}"#,
+                            )
+                        }
+                    }
+                    other => panic!("Unexpected request: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        // 1) Without keep_remote_assets, empty local assets + remote assets must fail safely
+        let blocked = push_to_uimori(
+            &bot_dir,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+                keep_remote_assets: false,
+                content_kind: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            blocked.to_string().contains("--keep-remote-assets"),
+            "unexpected guard error: {blocked}"
+        );
+        assert_eq!(get_uimori_link(&bot_dir).unwrap().last_revision, Some(4));
+
+        // 2) With keep_remote_assets, charx updates in place and keeps remote images & link hashes
+        let bot_res = push_to_uimori(
+            &bot_dir,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+                keep_remote_assets: true,
+                content_kind: None,
+            },
+        )
+        .unwrap();
+        assert!(bot_res.synced_in_place);
+        assert_eq!(bot_res.revision, Some(5));
+        let updated_link = get_uimori_link(&bot_dir).unwrap();
+        assert_eq!(updated_link.last_revision, Some(5));
+        assert_eq!(updated_link.asset_hashes, prior_hashes);
+
+        // 3) With keep_remote_assets, risum module updates in place and keeps remote assets
+        let mod_res = push_to_uimori(
+            &mod_dir,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+                keep_remote_assets: true,
+                content_kind: None,
+            },
+        )
+        .unwrap();
+        assert!(mod_res.synced_in_place);
+        assert_eq!(mod_res.revision, Some(3));
+
+        handle.join().unwrap();
+
+        // 4) Rejects keep_remote_assets for create_new or unlinked workspace
+        let unlinked_dir = stage.path().join("unlinked_ws");
+        init_workspace(&unlinked_dir, ArtifactKind::Charx, "Unlinked").unwrap();
+        let req_keep = UimoriPushRequest {
+            base_url,
+            access_token: None,
+            create_chat: false,
+            force_rehash: false,
+            keep_remote_assets: true,
+            content_kind: None,
+        };
+        assert!(push_to_uimori_as_new(&bot_dir, &req_keep).is_err());
+        assert!(push_to_uimori(&unlinked_dir, &req_keep).is_err());
     }
 }

@@ -326,6 +326,9 @@ enum Commands {
         /// 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산
         #[arg(long)]
         force_rehash: bool,
+        /// 로컬 assets/를 건너뛰고 원격 서재의 기존 에셋을 그대로 유지한 채 코드·텍스트만 인플레이스 반영
+        #[arg(long, conflicts_with = "create_new")]
+        keep_remote_assets: bool,
         /// 신규 Uimori 등록 시 콘텐츠 종류 지정 (bot, persona, module)
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
@@ -503,6 +506,7 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
         access_token: req.access_token.clone(),
         create_chat: false,
         force_rehash: req.force_rehash,
+        keep_remote_assets: req.keep_remote_assets,
         content_kind: req.content_kind.clone(),
     };
 
@@ -966,6 +970,7 @@ fn main() -> ExitCode {
             no_chat,
             watch,
             force_rehash,
+            keep_remote_assets,
             kind,
             ..
         } => {
@@ -976,6 +981,7 @@ fn main() -> ExitCode {
                 access_token: token,
                 create_chat: !no_chat,
                 force_rehash,
+                keep_remote_assets,
                 content_kind: kind,
             };
             if create_new {
@@ -1108,15 +1114,30 @@ mod tests {
             "http://127.0.0.1:4310",
             "--watch",
             "--no-chat",
+            "--keep-remote-assets",
         ])
         .unwrap();
         match watch_cmd.command {
-            Commands::PushUimori { watch, no_chat, .. } => {
+            Commands::PushUimori {
+                watch,
+                no_chat,
+                keep_remote_assets,
+                ..
+            } => {
                 assert!(watch);
                 assert!(no_chat);
+                assert!(keep_remote_assets);
             }
             _ => panic!("expected push-uimori command"),
         }
+        assert!(Cli::try_parse_from([
+            "uifumi",
+            "push-uimori",
+            "./ws",
+            "--create-new",
+            "--keep-remote-assets",
+        ])
+        .is_err());
         assert!(is_watch_ignored_path(Path::new("ws"), Path::new("ws/.uifumi/uimori-link.json")));
         assert!(is_watch_ignored_path(Path::new("ws"), Path::new("ws/.git/HEAD")));
         assert!(!is_watch_ignored_path(Path::new("ws"), Path::new("ws/lorebook/test.md")));

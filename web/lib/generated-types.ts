@@ -525,6 +525,7 @@ export interface UimoriPushRequest {
   access_token?: string | null;
   create_chat: boolean;
   force_rehash?: boolean;
+  keep_remote_assets?: boolean;
   content_kind?: string | null;
 }
 

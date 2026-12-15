@@ -74,7 +74,7 @@ Run `uifumi.exe --help` for full options.
 ### Working with existing projects
 
 - Use a new or empty destination for `init`, `unpack`, and `pull-uimori`. To replace an existing workspace explicitly, pass `--overwrite` (MCP `overwrite: true`). The previous folder stays in a sibling directory reported as `backup_dir`. Its library link and assets do not carry over.
-- A linked `push-uimori` stops if the remote revision changed or the target disappeared. Pull to a different folder, compare with `diff`, and apply edits to the current revision. Use `--create-new` only to import separately and relink this workspace.
+- A linked `push-uimori` stops if the remote revision changed, the target disappeared, or local `assets/` is empty while the remote item still holds assets. Pull to a different folder, compare with `diff`, and apply edits to the current revision. Pass `--keep-remote-assets` (MCP `keep_remote_assets: true`) to sync text, scripts, lorebook, and styles in place while preserving existing remote assets on asset-less hosts; use `--create-new` only to import separately and relink this workspace.
 - An explicit `simulate --seed` makes Lua and CBS randomness reproducible and fixes the clock at midnight UTC on 2000-01-01. `simulate .\my-bot --cases-stdin --json` reads a JSON array such as `[{"message":"library"},{"message":"garden"}]`, loads the workspace once, and returns independent results in order. Use `test` for stateful scenarios.
 
 [Code and regression test map (Korean)](REPO-MAP.md)
