@@ -79,6 +79,9 @@ pub(super) fn sync_preset_in_place(
     }
     let get_resp = client.get_bytes(&format!("/api/resources/prompt-preset/{}", link.target_id))?;
     let existing = parse_json_or_err(&get_resp, "프리셋 조회")?;
+    if super::is_native_creative_preset(&existing) {
+        return Err(super::native_preset_unsupported_error(&link.target_id));
+    }
     let revision = super::checked_revision(link, &existing)?;
     let role = existing
         .get("role")
