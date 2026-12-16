@@ -25,6 +25,88 @@ use sync_preset::sync_preset_in_place;
 use uuid::Uuid;
 
 const MAX_UIMORI_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const NATIVE_WORK_FORMAT: &str = "native-work-v1";
+const NATIVE_CREATIVE_PROGRAM_KIND: &str = "native-semantic";
+
+pub(super) fn is_native_work_content(v: &Value) -> bool {
+    v.get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| f == NATIVE_WORK_FORMAT)
+}
+
+pub(super) fn is_native_creative_preset(v: &Value) -> bool {
+    v.get("programKind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k == NATIVE_CREATIVE_PROGRAM_KIND)
+        || v.pointer("/program/kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == NATIVE_CREATIVE_PROGRAM_KIND)
+}
+
+pub(super) fn native_work_unsupported_error(target_id: &str) -> UifumiError {
+    UifumiError::Format(format!(
+        "Uimori 네이티브 작품({target_id}, format={NATIVE_WORK_FORMAT})은 Risu .charx/.risum 아카이브가 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 uikobo 네이티브 파이프라인에서 편집해 주세요."
+    ))
+}
+
+pub(super) fn native_preset_unsupported_error(target_id: &str) -> UifumiError {
+    UifumiError::Format(format!(
+        "Uimori 네이티브 창작 프리셋({target_id}, programKind={NATIVE_CREATIVE_PROGRAM_KIND})은 Risu .risup 프리셋이 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 uikobo 네이티브 파이프라인에서 편집해 주세요."
+    ))
+}
+
+fn response_error_code(resp: &client::HttpBytesResponse) -> Option<String> {
+    serde_json::from_slice::<Value>(&resp.body)
+        .ok()
+        .and_then(|v| {
+            v.get("code")
+                .or_else(|| v.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
+fn check_native_pull_rejection(
+    client: &mut UimoriClient,
+    is_preset: bool,
+    target_id: &str,
+    resp: &client::HttpBytesResponse,
+) -> Result<()> {
+    let err_code = response_error_code(resp);
+    if is_preset {
+        if err_code.as_deref() == Some("NATIVE_PRESET_RISUP_UNSUPPORTED") {
+            return Err(native_preset_unsupported_error(target_id));
+        }
+        if let Ok(meta_resp) =
+            client.get_bytes(&format!("/api/resources/prompt-preset/{target_id}"))
+        {
+            if (200..300).contains(&meta_resp.status) {
+                if let Ok(meta) = serde_json::from_slice::<Value>(&meta_resp.body) {
+                    if is_native_creative_preset(&meta) {
+                        return Err(native_preset_unsupported_error(target_id));
+                    }
+                }
+            }
+        }
+    } else {
+        if matches!(
+            err_code.as_deref(),
+            Some("NATIVE_WORK_RISU_UNSUPPORTED" | "NATIVE_WORK_EXPORT_UNSUPPORTED")
+        ) {
+            return Err(native_work_unsupported_error(target_id));
+        }
+        if let Ok(meta_resp) = client.get_bytes(&format!("/api/resources/content/{target_id}")) {
+            if (200..300).contains(&meta_resp.status) {
+                if let Ok(meta) = serde_json::from_slice::<Value>(&meta_resp.body) {
+                    if is_native_work_content(&meta) {
+                        return Err(native_work_unsupported_error(target_id));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -180,6 +262,9 @@ pub fn list_uimori_library(
 
     if let Some(contents) = json.get("contents").and_then(|v| v.as_array()) {
         for c in contents {
+            if is_native_work_content(c) {
+                continue;
+            }
             let has_pkg = c
                 .get("hasPackage")
                 .and_then(|v| v.as_bool())
@@ -220,6 +305,13 @@ pub fn list_uimori_library(
 
     if let Some(presets) = json.get("promptPresets").and_then(|v| v.as_array()) {
         for p in presets {
+            if is_native_creative_preset(p)
+                || p.get("programKind")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|k| k != "risu")
+            {
+                continue;
+            }
             let id = p
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -292,6 +384,9 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     };
 
     let resp = client.get_bytes(&path)?;
+    if resp.status == 400 || resp.status == 409 {
+        check_native_pull_rejection(&mut client, is_preset, &req.target_id, &resp)?;
+    }
     ensure_ok_status(&resp, "내보내기")?;
 
     let revision = resp
@@ -1837,5 +1932,369 @@ mod tests {
         };
         assert!(push_to_uimori_as_new(&bot_dir, &req_keep).is_err());
         assert!(push_to_uimori(&unlinked_dir, &req_keep).is_err());
+    }
+
+    #[test]
+    fn list_uimori_library_excludes_native_works_and_native_presets() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock library filter server timed out");
+                let resp = match req.url() {
+                    "/api/session" => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    "/api/library?view=summary" => tiny_http::Response::from_string(
+                        json!({
+                            "contents": [
+                                {"id": "bot_risu", "revision": 3, "kind": "bot", "title": "RisuBot", "hasPackage": true},
+                                {"id": "mod_risu", "revision": 2, "kind": "module", "title": "RisuMod", "hasPackage": true},
+                                {"id": "work_native_clean", "revision": 1, "kind": "bot", "format": "native-work-v1", "title": "NativeWork"},
+                                {"id": "work_native_with_pkg", "revision": 1, "kind": "bot", "format": "native-work-v1", "title": "NativeWorkPkg", "hasPackage": true},
+                                {"id": "plain_no_pkg", "revision": 1, "kind": "bot", "title": "PlainDoc", "hasPackage": false}
+                            ],
+                            "promptPresets": [
+                                {"id": "pr_risu", "revision": 4, "title": "Pheme Risu", "role": "main", "programKind": "risu"},
+                                {"id": "pr_legacy", "revision": 1, "title": "Legacy Preset", "role": "translation"},
+                                {"id": "pr_native_summary", "revision": 2, "title": "Pheme Native", "role": "main", "programKind": "native-semantic"},
+                                {"id": "pr_native_full", "revision": 2, "title": "Native Full", "role": "main", "program": {"kind": "native-semantic", "version": 1}},
+                                {"id": "pr_unknown", "revision": 1, "title": "Future Preset", "role": "main", "programKind": "future-v2"}
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    other => panic!("Unexpected request: {other}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let list = list_uimori_library(&base_url, None).unwrap();
+        handle.join().unwrap();
+
+        let summary: Vec<(&str, &str, ArtifactKind)> = list
+            .iter()
+            .map(|item| (item.id.as_str(), item.resource_kind.as_str(), item.artifact_kind))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("bot_risu", "content", ArtifactKind::Charx),
+                ("mod_risu", "content", ArtifactKind::Risum),
+                ("pr_risu", "prompt-preset", ArtifactKind::Risup),
+                ("pr_legacy", "prompt-preset", ArtifactKind::Risup),
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_pull_and_sync_reject_native_work_and_native_preset_without_create_new_hint() {
+        let stage = tempfile::tempdir().unwrap();
+        let charx_ws = stage.path().join("charx_ws");
+        let risup_ws = stage.path().join("risup_ws");
+        init_workspace(&charx_ws, ArtifactKind::Charx, "LinkedBot").unwrap();
+        init_workspace(&risup_ws, ArtifactKind::Risup, "LinkedPreset").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        save_uimori_link(
+            &charx_ws,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "content".into(),
+                target_id: "work_native_1".into(),
+                title: "LinkedBot".into(),
+                last_revision: Some(1),
+                asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        save_uimori_link(
+            &risup_ws,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "prompt-preset".into(),
+                target_id: "preset_native_2".into(),
+                title: "LinkedPreset".into(),
+                last_revision: Some(1),
+                asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..15 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock native guard server timed out");
+                let resp = match (req.method().as_str(), req.url()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    ("GET", "/api/content/work_native_1/risu-export") => {
+                        tiny_http::Response::from_string(
+                            r#"{"code":"RISU_EXPORT_MODULE_UNSUPPORTED"}"#,
+                        )
+                        .with_status_code(409)
+                    }
+                    ("GET", "/api/resources/content/work_native_1") => {
+                        tiny_http::Response::from_string(
+                            r#"{"id":"work_native_1","revision":9,"kind":"bot","format":"native-work-v1","title":"Native Work","description":"","work":{}}"#,
+                        )
+                    }
+                    ("GET", "/api/prompt-presets/preset_native_1/risu-export") => {
+                        tiny_http::Response::from_string(
+                            r#"{"code":"NATIVE_PRESET_RISUP_UNSUPPORTED"}"#,
+                        )
+                        .with_status_code(400)
+                    }
+                    ("GET", "/api/prompt-presets/preset_native_2/risu-export") => {
+                        tiny_http::Response::from_string(
+                            r#"{"code":"RISU_EXPORT_MODULE_UNSUPPORTED"}"#,
+                        )
+                        .with_status_code(409)
+                    }
+                    ("GET", "/api/resources/prompt-preset/preset_native_2") => {
+                        tiny_http::Response::from_string(
+                            r#"{"id":"preset_native_2","revision":4,"title":"Pheme Native","role":"main","program":{"kind":"native-semantic","version":1}}"#,
+                        )
+                    }
+                    ("GET", "/api/content/bot_broken/risu-export") => {
+                        tiny_http::Response::from_string(
+                            r#"{"code":"RISU_EXPORT_MODULE_UNSUPPORTED"}"#,
+                        )
+                        .with_status_code(409)
+                    }
+                    ("GET", "/api/resources/content/bot_broken") => {
+                        tiny_http::Response::from_string(
+                            r#"{"id":"bot_broken","revision":1,"kind":"module","title":"BrokenMod","package":{}}"#,
+                        )
+                    }
+                    other => panic!("Unexpected request: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        // 1) Pull native-work-v1 content -> clear Korean native-work error, no --create-new
+        let pull_work_err = pull_from_uimori(
+            &UimoriPullRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                resource_kind: "content".into(),
+                target_id: "work_native_1".into(),
+            },
+            &stage.path().join("pull_work"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(pull_work_err.contains("네이티브 작품"), "{pull_work_err}");
+        assert!(pull_work_err.contains("native-work-v1"), "{pull_work_err}");
+        assert!(pull_work_err.contains("Uimori 스튜디오"), "{pull_work_err}");
+        assert!(pull_work_err.contains("uikobo"), "{pull_work_err}");
+        assert!(!pull_work_err.contains("--create-new"), "{pull_work_err}");
+
+        // 2) Pull native-semantic preset (direct 400 code) -> clear Korean native-preset error
+        let pull_preset_err = pull_from_uimori(
+            &UimoriPullRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                resource_kind: "prompt-preset".into(),
+                target_id: "preset_native_1".into(),
+            },
+            &stage.path().join("pull_preset_1"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(pull_preset_err.contains("네이티브 창작 프리셋"), "{pull_preset_err}");
+        assert!(pull_preset_err.contains("native-semantic"), "{pull_preset_err}");
+        assert!(pull_preset_err.contains("Uimori 스튜디오"), "{pull_preset_err}");
+        assert!(pull_preset_err.contains("uikobo"), "{pull_preset_err}");
+        assert!(!pull_preset_err.contains("--create-new"), "{pull_preset_err}");
+
+        // 3) Pull native-semantic preset (fallback metadata probe on 409)
+        let pull_preset_probe_err = pull_from_uimori(
+            &UimoriPullRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                resource_kind: "prompt-preset".into(),
+                target_id: "preset_native_2".into(),
+            },
+            &stage.path().join("pull_preset_2"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            pull_preset_probe_err.contains("네이티브 창작 프리셋"),
+            "{pull_preset_probe_err}"
+        );
+        assert!(
+            !pull_preset_probe_err.contains("--create-new"),
+            "{pull_preset_probe_err}"
+        );
+
+        // 4) Non-native broken Risu module still surfaces original HTTP 409 error
+        let pull_broken_err = pull_from_uimori(
+            &UimoriPullRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                resource_kind: "content".into(),
+                target_id: "bot_broken".into(),
+            },
+            &stage.path().join("pull_broken"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(pull_broken_err.contains("409"), "{pull_broken_err}");
+        assert!(
+            pull_broken_err.contains("RISU_EXPORT_MODULE_UNSUPPORTED"),
+            "{pull_broken_err}"
+        );
+        assert!(!pull_broken_err.contains("네이티브 작품"), "{pull_broken_err}");
+
+        // 5) In-place sync against native-work-v1 -> clear Korean error without --create-new
+        let sync_work_err = push_to_uimori(
+            &charx_ws,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+                keep_remote_assets: false,
+                content_kind: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(sync_work_err.contains("네이티브 작품"), "{sync_work_err}");
+        assert!(sync_work_err.contains("native-work-v1"), "{sync_work_err}");
+        assert!(sync_work_err.contains("Uimori 스튜디오"), "{sync_work_err}");
+        assert!(sync_work_err.contains("uikobo"), "{sync_work_err}");
+        assert!(!sync_work_err.contains("--create-new"), "{sync_work_err}");
+
+        // 6) In-place sync against native-semantic preset -> clear Korean error without --create-new
+        let sync_preset_err = push_to_uimori(
+            &risup_ws,
+            &UimoriPushRequest {
+                base_url,
+                access_token: None,
+                create_chat: false,
+                force_rehash: false,
+                keep_remote_assets: false,
+                content_kind: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(sync_preset_err.contains("네이티브 창작 프리셋"), "{sync_preset_err}");
+        assert!(sync_preset_err.contains("native-semantic"), "{sync_preset_err}");
+        assert!(sync_preset_err.contains("Uimori 스튜디오"), "{sync_preset_err}");
+        assert!(sync_preset_err.contains("uikobo"), "{sync_preset_err}");
+        assert!(!sync_preset_err.contains("--create-new"), "{sync_preset_err}");
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn audit_all_uimori_skips_native_items_and_explicit_audit_reports_native_error() {
+        let src_stage = tempfile::tempdir().unwrap();
+        init_workspace(src_stage.path(), ArtifactKind::Charx, "AuditRisuBot").unwrap();
+        let (_, _, charx_bytes) = pack_to_bytes(src_stage.path()).unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let handle = thread::spawn(move || {
+            for _ in 0..7 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock audit server timed out");
+                let resp = match req.url() {
+                    "/api/session" => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    "/api/library?view=summary" => tiny_http::Response::from_string(
+                        json!({
+                            "contents": [
+                                {"id": "bot_ok", "revision": 1, "kind": "bot", "title": "AuditRisuBot", "hasPackage": true},
+                                {"id": "work_native", "revision": 1, "kind": "bot", "format": "native-work-v1", "title": "SkipNativeWork"}
+                            ],
+                            "promptPresets": [
+                                {"id": "preset_native", "revision": 1, "title": "SkipNativePreset", "role": "main", "programKind": "native-semantic"}
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    "/api/content/bot_ok/risu-export" => {
+                        tiny_http::Response::from_data(charx_bytes.clone())
+                            .with_header(
+                                tiny_http::Header::from_bytes(&b"X-Uimori-Revision"[..], &b"1"[..])
+                                    .unwrap(),
+                            )
+                            .with_header(
+                                tiny_http::Header::from_bytes(
+                                    &b"Content-Disposition"[..],
+                                    &b"attachment; filename=\"uimori.charx\""[..],
+                                )
+                                .unwrap(),
+                            )
+                    }
+                    "/api/content/work_native/risu-export" => {
+                        tiny_http::Response::from_string(
+                            r#"{"code":"RISU_EXPORT_MODULE_UNSUPPORTED"}"#,
+                        )
+                        .with_status_code(409)
+                    }
+                    "/api/resources/content/work_native" => tiny_http::Response::from_string(
+                        r#"{"id":"work_native","revision":1,"kind":"bot","format":"native-work-v1","title":"SkipNativeWork","description":"","work":{}}"#,
+                    ),
+                    other => panic!("Unexpected audit request (native item leaked?): {other}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let bulk = crate::ops::execute_diagnose_op_with_auth(
+            crate::ops::DiagnoseOpRequest {
+                action: "audit".into(),
+                all_uimori: true,
+                base_url: Some(base_url.clone()),
+                ..Default::default()
+            },
+            |u, t, _| (u.unwrap_or_default().to_string(), t.map(str::to_string)),
+        )
+        .unwrap();
+        assert_eq!(bulk["total"], 1);
+        assert_eq!(bulk["passed"], 1);
+        assert_eq!(bulk["failed"], 0);
+
+        let single_err = crate::ops::execute_diagnose_op_with_auth(
+            crate::ops::DiagnoseOpRequest {
+                action: "audit".into(),
+                uimori_id: Some("work_native".into()),
+                resource_kind: Some("content".into()),
+                base_url: Some(base_url),
+                ..Default::default()
+            },
+            |u, t, _| (u.unwrap_or_default().to_string(), t.map(str::to_string)),
+        )
+        .unwrap_err();
+        assert!(single_err.contains("네이티브 작품"), "{single_err}");
+        assert!(!single_err.contains("--create-new"), "{single_err}");
+
+        handle.join().unwrap();
     }
 }

@@ -844,6 +844,9 @@ pub(super) fn sync_content_in_place(
     }
     let get_resp = client.get_bytes(&format!("/api/resources/content/{}", link.target_id))?;
     let existing = parse_json_or_err(&get_resp, "콘텐츠 조회")?;
+    if super::is_native_work_content(&existing) {
+        return Err(super::native_work_unsupported_error(&link.target_id));
+    }
     let revision = super::checked_revision(link, &existing)?;
     let content_kind = existing
         .get("kind")
