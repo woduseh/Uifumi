@@ -65,6 +65,7 @@ pub(super) fn reconcile_risup_values(toggles_text: &str, existing_values: &Value
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sync_preset_in_place(
     client: &mut UimoriClient,
     workspace_dir: &Path,
@@ -73,6 +74,7 @@ pub(super) fn sync_preset_in_place(
     link: &UimoriLinkState,
     current_hashes: &BTreeMap<String, String>,
     current_stats: &BTreeMap<String, AssetStatEntry>,
+    expected_revision: Option<i64>,
 ) -> Result<Option<UimoriPushResult>> {
     if link.resource_kind != "prompt-preset" {
         return Ok(None);
@@ -82,7 +84,7 @@ pub(super) fn sync_preset_in_place(
     if super::is_native_creative_preset(&existing) {
         return Err(super::native_preset_unsupported_error(&link.target_id));
     }
-    let revision = super::checked_revision(link, &existing)?;
+    let revision = super::resolve_sync_revision(&link.target_id, expected_revision, &existing)?;
     let role = existing
         .get("role")
         .and_then(|v| v.as_str())

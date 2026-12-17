@@ -1,15 +1,26 @@
 use super::{is_display_event, lua_val_to_string, LuaHostState};
-use crate::simulate::cbs_eval::{eval_cbs_text_with_env, CbsEnv};
-use mlua::{serde::SerializeOptions, AppDataRef, AppDataRefMut, Lua, LuaSerdeExt, MultiValue, Value as LuaValue};
-use serde_json::Value as JsonValue;
+use crate::simulate::{
+    cbs_eval::{eval_cbs_text_with_env, CbsEnv},
+    estimate_tokens,
+};
+use mlua::{
+    serde::SerializeOptions, AppDataRef, AppDataRefMut, Lua, LuaSerdeExt, MultiValue, Table,
+    Value as LuaValue,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as JsonValue};
+use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 
 const MAX_LUA_LOGS: usize = 1_000;
-const MAX_LUA_LOG_BYTES: usize = 1024 * 1024;
-const MAX_LUA_VARS: usize = 4_096;
-const MAX_LUA_VAR_BYTES: usize = 4 * 1024 * 1024;
-const MAX_LUA_MESSAGES: usize = 2_000;
-const MAX_LUA_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LUA_LOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LUA_VARS: usize = 16_384;
+const MAX_LUA_VAR_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LUA_MESSAGES: usize = 10_000;
+const MAX_LUA_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_READABLE_LORE_BOOKS: usize = 512;
+const MAX_LOCAL_LORE_BOOKS: usize = 256;
+const LOCAL_LORE_VAR_KEY: &str = "__uimori_local_lore";
 
 pub(super) fn state_ref(lua: &Lua) -> mlua::Result<AppDataRef<'_, LuaHostState>> {
     let r = lua
@@ -35,17 +46,39 @@ pub(super) fn state_mut(lua: &Lua) -> mlua::Result<AppDataRefMut<'_, LuaHostStat
     Ok(r)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalLoreEntry {
+    comment: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    always_active: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ReadableLoreBook {
+    comment: String,
+    key: String,
+    secondkey: String,
+    content: String,
+    insertorder: i64,
+    always_active: bool,
+    selective: bool,
+    use_regex: bool,
+    mode: String,
+}
+
 fn push_bounded_log(st: &mut LuaHostState, entry: String) -> mlua::Result<()> {
+    // Keep memory bounded while never crashing verbose scripts when log capture reaches its cap.
     if st.logs.len() >= MAX_LUA_LOGS {
-        return Err(mlua::Error::RuntimeError(
-            "Lua 로그 출력 한도(1,000건)를 초과했습니다.".into(),
-        ));
+        return Ok(());
     }
     let used: usize = st.logs.iter().map(String::len).sum();
     if used.saturating_add(entry.len()) > MAX_LUA_LOG_BYTES {
-        return Err(mlua::Error::RuntimeError(
-            "Lua 로그 메모리 한도(1 MiB)를 초과했습니다.".into(),
-        ));
+        return Ok(());
     }
     st.logs.push(entry);
     Ok(())
@@ -54,7 +87,7 @@ fn push_bounded_log(st: &mut LuaHostState, entry: String) -> mlua::Result<()> {
 fn set_bounded_var(st: &mut LuaHostState, key: String, val: String) -> mlua::Result<()> {
     if !st.vars.contains_key(&key) && st.vars.len() >= MAX_LUA_VARS {
         return Err(mlua::Error::RuntimeError(
-            "Lua 변수 개수 한도(4,096개)를 초과했습니다.".into(),
+            "Lua 변수 개수 한도(16,384개)를 초과했습니다.".into(),
         ));
     }
     let prev_bytes = st
@@ -69,7 +102,7 @@ fn set_bounded_var(st: &mut LuaHostState, key: String, val: String) -> mlua::Res
         .saturating_add(val.len());
     if next_total > MAX_LUA_VAR_BYTES {
         return Err(mlua::Error::RuntimeError(
-            "Lua 변수 총 용량 한도(4 MiB)를 초과했습니다.".into(),
+            "Lua 변수 총 용량 한도(16 MiB)를 초과했습니다.".into(),
         ));
     }
     st.vars.insert(key, val);
@@ -79,7 +112,7 @@ fn set_bounded_var(st: &mut LuaHostState, key: String, val: String) -> mlua::Res
 fn check_message_budget(st: &LuaHostState, replace_idx: Option<usize>, next_len: usize) -> mlua::Result<()> {
     if replace_idx.is_none() && st.messages.len() >= MAX_LUA_MESSAGES {
         return Err(mlua::Error::RuntimeError(
-            "Lua 채팅 메시지 개수 한도(2,000건)를 초과했습니다.".into(),
+            "Lua 채팅 메시지 개수 한도(10,000건)를 초과했습니다.".into(),
         ));
     }
     let prev_len = replace_idx
@@ -89,7 +122,25 @@ fn check_message_budget(st: &LuaHostState, replace_idx: Option<usize>, next_len:
     let cur_total: usize = st.messages.iter().map(|(_, d)| d.len()).sum();
     if cur_total.saturating_sub(prev_len).saturating_add(next_len) > MAX_LUA_MESSAGE_BYTES {
         return Err(mlua::Error::RuntimeError(
-            "Lua 채팅 메시지 총 용량 한도(8 MiB)를 초과했습니다.".into(),
+            "Lua 채팅 메시지 총 용량 한도(32 MiB)를 초과했습니다.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_chat_writable(st: &LuaHostState) -> mlua::Result<()> {
+    if is_display_event(&st.event) {
+        return Err(mlua::Error::RuntimeError(
+            "display 이벤트에서는 채팅을 수정할 수 없습니다.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_interaction_allowed(st: &LuaHostState) -> mlua::Result<()> {
+    if is_display_event(&st.event) {
+        return Err(mlua::Error::RuntimeError(
+            "display 이벤트에서는 상호작용 또는 상태 변경 API를 호출할 수 없습니다.".into(),
         ));
     }
     Ok(())
@@ -99,6 +150,91 @@ fn resolve_chat_index(len: usize, idx: i64) -> Option<usize> {
     let len_i64 = len as i64;
     let resolved = if idx < 0 { len_i64 + idx } else { idx };
     (resolved >= 0 && resolved < len_i64).then_some(resolved as usize)
+}
+
+fn resolve_clamped_chat_pos(len: usize, idx: i64) -> usize {
+    let len_i64 = len as i64;
+    let resolved = if idx < 0 { len_i64 + idx } else { idx };
+    resolved.clamp(0, len_i64) as usize
+}
+
+fn eval_host_cbs(st: &mut LuaHostState, text: &str) -> String {
+    eval_cbs_text_with_env(
+        text,
+        CbsEnv {
+            char_desc: &st.description,
+            first_message: &st.first_message,
+            global_note: &st.global_note,
+            personality: &st.personality,
+            scenario: &st.scenario,
+            persona: &st.persona,
+            ..CbsEnv::new(&st.char_name, &st.user_name, &mut st.simulation)
+        },
+        &mut st.vars,
+        &mut Default::default(),
+        &st.toggles,
+    )
+}
+
+fn parse_local_lore_entries(raw: Option<&String>) -> Vec<LocalLoreEntry> {
+    raw.and_then(|s| serde_json::from_str::<Vec<LocalLoreEntry>>(s).ok())
+        .unwrap_or_default()
+}
+
+fn collect_readable_lore(st: &LuaHostState) -> Vec<ReadableLoreBook> {
+    let mut merged: Vec<ReadableLoreBook> = st
+        .lorebook
+        .iter()
+        .filter(|l| l.mode != "folder" && l.enabled != Some(false))
+        .map(|l| ReadableLoreBook {
+            comment: l.comment.clone(),
+            key: l.keys.clone(),
+            secondkey: l.secondary_keys.clone(),
+            content: l.content.clone(),
+            insertorder: l.insert_order,
+            always_active: l.always_active || l.mode == "constant",
+            selective: l.selective,
+            use_regex: l.use_regex,
+            mode: l.mode.clone(),
+        })
+        .collect();
+    for local in parse_local_lore_entries(st.vars.get(LOCAL_LORE_VAR_KEY)) {
+        let next = ReadableLoreBook {
+            comment: local.comment,
+            key: local.key,
+            secondkey: String::new(),
+            content: local.content,
+            insertorder: 100,
+            always_active: local.always_active,
+            selective: false,
+            use_regex: false,
+            mode: if local.always_active {
+                "constant".into()
+            } else {
+                "normal".into()
+            },
+        };
+        if let Some(existing) = merged.iter_mut().find(|item| item.comment == next.comment) {
+            *existing = next;
+        } else {
+            merged.push(next);
+        }
+    }
+    merged
+}
+
+fn lore_book_to_lua_table(lua: &Lua, book: &ReadableLoreBook, evaluated_content: &str) -> mlua::Result<Table> {
+    let tbl = lua.create_table()?;
+    tbl.set("comment", book.comment.as_str())?;
+    tbl.set("key", book.key.as_str())?;
+    tbl.set("secondkey", book.secondkey.as_str())?;
+    tbl.set("content", evaluated_content)?;
+    tbl.set("insertorder", book.insertorder)?;
+    tbl.set("alwaysActive", book.always_active)?;
+    tbl.set("selective", book.selective)?;
+    tbl.set("useRegex", book.use_regex)?;
+    tbl.set("mode", book.mode.as_str())?;
+    Ok(tbl)
 }
 
 pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
@@ -139,6 +275,10 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         "setChatVar",
         lua.create_function(|lua, (_id, key, val): (LuaValue, String, LuaValue)| {
             let mut g = state_mut(lua)?;
+            if matches!(val, LuaValue::Nil) {
+                g.vars.remove(&key);
+                return Ok(());
+            }
             set_bounded_var(&mut g, key, lua_val_to_string(&val))
         })?,
     )?;
@@ -146,6 +286,13 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         "setChatVarChanged",
         lua.create_function(|lua, (_id, key, val): (LuaValue, String, LuaValue)| {
             let mut g = state_mut(lua)?;
+            if matches!(val, LuaValue::Nil) {
+                return if g.vars.remove(&key).is_some() {
+                    Ok(LuaValue::Boolean(true))
+                } else {
+                    Ok(LuaValue::Nil)
+                };
+            }
             let next = lua_val_to_string(&val);
             if g.vars.get(&key).map(|s| s.as_str()) == Some(next.as_str()) {
                 return Ok(LuaValue::Nil);
@@ -173,21 +320,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         "cbs",
         lua.create_function(|lua, text: String| {
             let mut guard = state_mut(lua)?;
-            let st = &mut *guard;
-            Ok(eval_cbs_text_with_env(
-                &text,
-                CbsEnv {
-                    char_desc: &st.description,
-                    first_message: &st.first_message,
-                    global_note: &st.global_note,
-                    personality: &st.personality,
-                    scenario: &st.scenario,
-                    ..CbsEnv::new(&st.char_name, &st.user_name, &mut st.simulation)
-                },
-                &mut st.vars,
-                &mut Default::default(),
-                &st.toggles,
-            ))
+            Ok(eval_host_cbs(&mut guard, &text))
         })?,
     )?;
 
@@ -198,6 +331,14 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
     globals.set(
         "getPersonaName",
         lua.create_function(|lua, _id: LuaValue| Ok(state_ref(lua)?.user_name.clone()))?,
+    )?;
+    globals.set(
+        "getPersonaDescription",
+        lua.create_function(|lua, _id: LuaValue| {
+            let mut g = state_mut(lua)?;
+            let raw = g.persona.clone();
+            Ok(eval_host_cbs(&mut g, &raw))
+        })?,
     )?;
     globals.set(
         "getDescription",
@@ -214,6 +355,99 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
     globals.set(
         "getAuthorsNote",
         lua.create_function(|lua, _id: LuaValue| Ok(state_ref(lua)?.global_note.clone()))?,
+    )?;
+
+    globals.set(
+        "getLoreBooks",
+        lua.create_function(|lua, (_id, search): (LuaValue, Option<String>)| {
+            let arr = lua.create_table()?;
+            let Some(target) = search else {
+                return Ok(arr);
+            };
+            let mut g = state_mut(lua)?;
+            let books = collect_readable_lore(&g);
+            let mut out_idx = 1usize;
+            for book in books {
+                if book.comment != target {
+                    continue;
+                }
+                let evaluated = eval_host_cbs(&mut g, &book.content);
+                arr.set(out_idx, lore_book_to_lua_table(lua, &book, &evaluated)?)?;
+                out_idx += 1;
+            }
+            Ok(arr)
+        })?,
+    )?;
+    globals.set(
+        "__uifumi_loadLoreBooks",
+        lua.create_function(|lua, (_id, _reserve): (LuaValue, Option<i64>)| {
+            let arr = lua.create_table()?;
+            let mut g = state_mut(lua)?;
+            let books = collect_readable_lore(&g);
+            for (idx, book) in books.into_iter().take(MAX_READABLE_LORE_BOOKS).enumerate() {
+                let evaluated = eval_host_cbs(&mut g, &book.content);
+                arr.set(idx + 1, lore_book_to_lua_table(lua, &book, &evaluated)?)?;
+            }
+            Ok(arr)
+        })?,
+    )?;
+    globals.set(
+        "__uifumi_upsertLocalLoreBook",
+        lua.create_function(
+            |lua, (_id, name_val, content_val, options): (LuaValue, LuaValue, LuaValue, Option<Table>)| {
+                let mut g = state_mut(lua)?;
+                ensure_interaction_allowed(&g)?;
+                let raw_name = if matches!(name_val, LuaValue::Nil) {
+                    String::new()
+                } else {
+                    lua_val_to_string(&name_val)
+                };
+                let name: String = raw_name.trim().chars().take(200).collect();
+                if name.is_empty() {
+                    return Ok(false);
+                }
+                let raw_content = if matches!(content_val, LuaValue::Nil) {
+                    String::new()
+                } else {
+                    lua_val_to_string(&content_val)
+                };
+                let content: String = raw_content.chars().take(20_000).collect();
+                let mut key = name.clone();
+                let mut always_active = false;
+                if let Some(opts) = options {
+                    if let Ok(keys_tbl) = opts.get::<Table>("keys") {
+                        let mut parts = Vec::new();
+                        for val in keys_tbl.sequence_values::<LuaValue>().flatten() {
+                            parts.push(lua_val_to_string(&val));
+                        }
+                        key = parts.join(", ");
+                    } else if let Ok(k) = opts.get::<String>("key") {
+                        key = k;
+                    }
+                    always_active = opts.get::<bool>("alwaysActive").unwrap_or(false)
+                        || opts.get::<bool>("constant").unwrap_or(false);
+                }
+                let mut list = parse_local_lore_entries(g.vars.get(LOCAL_LORE_VAR_KEY));
+                let next_entry = LocalLoreEntry {
+                    comment: name.clone(),
+                    key,
+                    content,
+                    always_active,
+                };
+                if let Some(existing) = list.iter_mut().find(|item| item.comment == name) {
+                    *existing = next_entry;
+                } else {
+                    list.push(next_entry);
+                }
+                if list.len() > MAX_LOCAL_LORE_BOOKS {
+                    let drop_count = list.len() - MAX_LOCAL_LORE_BOOKS;
+                    list.drain(0..drop_count);
+                }
+                let serialized = serde_json::to_string(&list).unwrap_or_else(|_| json!([]).to_string());
+                set_bounded_var(&mut g, LOCAL_LORE_VAR_KEY.to_string(), serialized)?;
+                Ok(true)
+            },
+        )?,
     )?;
 
     globals.set(
@@ -267,6 +501,22 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     globals.set(
+        "getRecentChats",
+        lua.create_function(|lua, (_id, count): (LuaValue, Option<i64>)| {
+            let g = state_ref(lua)?;
+            let n = count.unwrap_or(0).max(0) as usize;
+            let start = g.messages.len().saturating_sub(n);
+            let arr = lua.create_table()?;
+            for (i, (role, data)) in g.messages[start..].iter().enumerate() {
+                let item = lua.create_table()?;
+                item.set("role", role.as_str())?;
+                item.set("data", data.as_str())?;
+                arr.set(i + 1, item)?;
+            }
+            Ok(arr)
+        })?,
+    )?;
+    globals.set(
         "getUserLastMessage",
         lua.create_function(|lua, _id: LuaValue| {
             let g = state_ref(lua)?;
@@ -292,13 +542,10 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
     )?;
     globals.set(
         "addChat",
-        lua.create_function(|lua, (_id, role, data): (LuaValue, String, String)| {
+        lua.create_function(|lua, (_id, role, data): (LuaValue, String, Option<String>)| {
             let mut g = state_mut(lua)?;
-            if is_display_event(&g.event) {
-                return Err(mlua::Error::RuntimeError(
-                    "display 이벤트에서는 채팅을 수정할 수 없습니다.".into(),
-                ));
-            }
+            ensure_chat_writable(&g)?;
+            let data = data.unwrap_or_default();
             check_message_budget(&g, None, data.len())?;
             let norm_role = if role == "user" { "user" } else { "char" };
             g.messages.push((norm_role.into(), data));
@@ -307,13 +554,10 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
     )?;
     globals.set(
         "setChat",
-        lua.create_function(|lua, (_id, idx, data): (LuaValue, i64, String)| {
+        lua.create_function(|lua, (_id, idx, data): (LuaValue, i64, Option<String>)| {
             let mut g = state_mut(lua)?;
-            if is_display_event(&g.event) {
-                return Err(mlua::Error::RuntimeError(
-                    "display 이벤트에서는 채팅을 수정할 수 없습니다.".into(),
-                ));
-            }
+            ensure_chat_writable(&g)?;
+            let data = data.unwrap_or_default();
             if let Some(pos) = resolve_chat_index(g.messages.len(), idx) {
                 check_message_budget(&g, Some(pos), data.len())?;
                 g.messages[pos].1 = data;
@@ -321,11 +565,143 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    globals.set(
+        "setChatRole",
+        lua.create_function(|lua, (_id, idx, role): (LuaValue, i64, String)| {
+            let mut g = state_mut(lua)?;
+            ensure_chat_writable(&g)?;
+            if let Some(pos) = resolve_chat_index(g.messages.len(), idx) {
+                g.messages[pos].0 = if role == "user" { "user".into() } else { "char".into() };
+            }
+            Ok(())
+        })?,
+    )?;
+    globals.set(
+        "insertChat",
+        lua.create_function(|lua, (_id, idx, role, data): (LuaValue, i64, String, Option<String>)| {
+            let mut g = state_mut(lua)?;
+            ensure_chat_writable(&g)?;
+            let data = data.unwrap_or_default();
+            check_message_budget(&g, None, data.len())?;
+            let pos = resolve_clamped_chat_pos(g.messages.len(), idx);
+            let norm_role = if role == "user" { "user" } else { "char" };
+            g.messages.insert(pos, (norm_role.into(), data));
+            Ok(())
+        })?,
+    )?;
+    globals.set(
+        "removeChat",
+        lua.create_function(|lua, (_id, idx): (LuaValue, i64)| {
+            let mut g = state_mut(lua)?;
+            ensure_chat_writable(&g)?;
+            if let Some(pos) = resolve_chat_index(g.messages.len(), idx) {
+                g.messages.remove(pos);
+            }
+            Ok(())
+        })?,
+    )?;
+    globals.set(
+        "cutChat",
+        lua.create_function(|lua, (_id, first, last): (LuaValue, i64, i64)| {
+            let mut g = state_mut(lua)?;
+            ensure_chat_writable(&g)?;
+            let len = g.messages.len();
+            let start = resolve_clamped_chat_pos(len, first);
+            let end = resolve_clamped_chat_pos(len, last);
+            g.messages = if start < end {
+                g.messages[start..end].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(())
+        })?,
+    )?;
+    globals.set(
+        "setFullChat",
+        lua.create_function(|lua, (_id, list): (LuaValue, Table)| {
+            let mut g = state_mut(lua)?;
+            ensure_chat_writable(&g)?;
+            let mut next_msgs = Vec::new();
+            let mut total_bytes = 0usize;
+            for item in list.sequence_values::<Table>() {
+                let tbl = item.map_err(|_| {
+                    mlua::Error::RuntimeError("setFullChat 항목은 { role, data } 테이블이어야 합니다.".into())
+                })?;
+                let role: String = tbl.get("role").map_err(|_| {
+                    mlua::Error::RuntimeError("setFullChat 항목에 문자열 role이 필요합니다.".into())
+                })?;
+                let data: String = tbl.get("data").map_err(|_| {
+                    mlua::Error::RuntimeError("setFullChat 항목에 문자열 data가 필요합니다.".into())
+                })?;
+                if role != "user" && role != "char" {
+                    return Err(mlua::Error::RuntimeError(
+                        "setFullChat role은 'user' 또는 'char'여야 합니다.".into(),
+                    ));
+                }
+                if next_msgs.len() >= MAX_LUA_MESSAGES {
+                    return Err(mlua::Error::RuntimeError(
+                        "Lua 채팅 메시지 개수 한도(10,000건)를 초과했습니다.".into(),
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(data.len());
+                if total_bytes > MAX_LUA_MESSAGE_BYTES {
+                    return Err(mlua::Error::RuntimeError(
+                        "Lua 채팅 메시지 총 용량 한도(32 MiB)를 초과했습니다.".into(),
+                    ));
+                }
+                next_msgs.push((role, data));
+            }
+            g.messages = next_msgs;
+            Ok(())
+        })?,
+    )?;
+
+    globals.set(
+        "__uifumi_hash",
+        lua.create_function(|_lua, val: LuaValue| {
+            let text = if matches!(val, LuaValue::Nil) {
+                "null".to_string()
+            } else {
+                lua_val_to_string(&val)
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(text.as_bytes());
+            Ok(format!("{:x}", hasher.finalize()))
+        })?,
+    )?;
+    globals.set(
+        "__uifumi_getTokens",
+        lua.create_function(|lua, val: String| {
+            let g = state_ref(lua)?;
+            if is_display_event(&g.event) {
+                return Ok(LuaValue::Nil);
+            }
+            Ok(LuaValue::Integer(estimate_tokens(&val) as i64))
+        })?,
+    )?;
+    globals.set(
+        "__uifumi_charImage",
+        lua.create_function(|lua, ()| Ok(state_ref(lua)?.character_image.clone()))?,
+    )?;
+    globals.set(
+        "__uifumi_interact",
+        lua.create_function(|lua, (kind, val): (String, LuaValue)| {
+            let mut g = state_mut(lua)?;
+            ensure_interaction_allowed(&g)?;
+            push_bounded_log(&mut g, format!("[{kind}] {}", lua_val_to_string(&val)))?;
+            match kind.as_str() {
+                "alertConfirm" => Ok(LuaValue::Boolean(true)),
+                "alertSelect" => Ok(LuaValue::String(lua.create_string("0")?)),
+                _ => Ok(LuaValue::String(lua.create_string("")?)),
+            }
+        })?,
+    )?;
 
     globals.set(
         "alertNormal",
         lua.create_function(|lua, (_id, msg): (LuaValue, String)| {
             let mut g = state_mut(lua)?;
+            ensure_interaction_allowed(&g)?;
             push_bounded_log(&mut g, format!("[alert] {msg}"))
         })?,
     )?;
@@ -333,6 +709,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         "alertError",
         lua.create_function(|lua, (_id, msg): (LuaValue, String)| {
             let mut g = state_mut(lua)?;
+            ensure_interaction_allowed(&g)?;
             push_bounded_log(&mut g, format!("[error] {msg}"))
         })?,
     )?;
@@ -346,12 +723,20 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         push_bounded_log(&mut g, joined)
     })?;
     globals.set("log", log_fn.clone())?;
+    globals.set("logMain", log_fn.clone())?;
     globals.set("print", log_fn)?;
     globals.set(
         "reloadDisplay",
         lua.create_function(|lua, _id: LuaValue| {
             let mut g = state_mut(lua)?;
             push_bounded_log(&mut g, "[effect] reloadDisplay".into())
+        })?,
+    )?;
+    globals.set(
+        "reloadChat",
+        lua.create_function(|lua, _id: LuaValue| {
+            let mut g = state_mut(lua)?;
+            push_bounded_log(&mut g, "[effect] reloadChat".into())
         })?,
     )?;
     globals.set(

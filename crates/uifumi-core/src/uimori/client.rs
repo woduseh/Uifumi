@@ -174,7 +174,7 @@ impl UimoriClient {
         let body = resp
             .into_body()
             .with_config()
-            .limit(64 * 1024 * 1024)
+            .limit(128 * 1024 * 1024)
             .read_to_vec()
             .map_err(|e| UifumiError::Format(format!("Uimori 응답 읽기 실패 ({url}): {e}")))?;
         Ok(HttpBytesResponse {

@@ -660,7 +660,7 @@ describe('Studio hardening UI components & hooks', () => {
     expect(container.textContent).toContain(
       '가져올 수 있는 Risu 항목(.charx/.risum/.risup)이 없습니다',
     );
-    expect(container.textContent).toContain('uikobo');
+    expect(container.textContent).toContain('resource_patch');
 
     // Populated fetch with Risu items still keeps the Risu-only boundary note visible
     apiMocks.listUimoriLibrary.mockResolvedValueOnce([

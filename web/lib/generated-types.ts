@@ -524,9 +524,13 @@ export interface UimoriPushRequest {
   base_url: string;
   access_token?: string | null;
   create_chat: boolean;
+  create_new?: boolean;
   force_rehash?: boolean;
   keep_remote_assets?: boolean;
+  allow_empty_assets?: boolean;
   content_kind?: string | null;
+  target_id?: string | null;
+  expected_revision?: number | null;
 }
 
 export interface UimoriPushResult {

@@ -60,10 +60,10 @@ impl<'a> CbsEnv<'a> {
     }
 }
 
-const MAX_CBS_EVAL_STEPS: usize = 200_000;
-const MAX_CBS_EVAL_DEPTH: usize = 64;
-const MAX_CBS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CALC_DEPTH: usize = 64;
+const MAX_CBS_EVAL_STEPS: usize = 1_000_000;
+const MAX_CBS_EVAL_DEPTH: usize = 128;
+const MAX_CBS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CALC_DEPTH: usize = 128;
 
 pub(crate) struct CbsCtx<'a> {
     pub env: CbsEnv<'a>,

@@ -13,13 +13,14 @@ use uifumi_core::ops::{
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_LINE_BYTES: usize = 64 * 1024 * 1024;
 const MCP_INSTRUCTIONS: &str = "\
 Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 다룹니다.
 - 자유로운 파일 편집: 공방의 마크다운·YAML·Lua·텍스트 파일은 에이전트 기본 파일 도구로 직접 읽고 수정·추가합니다.
 - 자동 인식과 보존: 새 파일은 `_order.yaml`을 건드리지 않아도 로드되며(순서 지정이나 Lua 이벤트·조건 설정 시에만 편집), `.uifumi/raw.json`은 미지원 확장 필드를 자동 보존하므로 직접 수정할 필요가 없습니다.
 - 7개 도메인 도구: 해체·초기화·풀(`risu_unpack`), 제본·푸시(`risu_pack`), 읽기 전용 탐색·진단·왕복검증·감사·비교(`risu_diagnose`), 전역 변수 리팩터링(`risu_refactor`), 시뮬레이션·정규식·시나리오 테스트(`risu_simulate`), 에셋 조회·썸네일 프리뷰·최적화·변경(`risu_assets`), 태그 조회(`danbooru_tag`)를 목적에 맞게 사용합니다.
-- 권장 워크플로: 낯선 공방은 `risu_diagnose(action=\"inspect\")`로 구조를 1회에 파악하고, 파괴적 작업 전에는 `dry_run: true`로 영향을 미리 확인할 수 있습니다.
+- Uimori v0.62+ 연동: `risu_pack(action=\"uimori_push\")`는 `expected_revision`을 생략하면 서재의 최신 메타데이터를 유지한 채 마찰 없이 즉시 인플레이스 반영하며(`target_id`로 미연결 공방 직접 연결 가능), 명시한 경우에만 리비전 충돌을 검사합니다. 네이티브 작품(`native-work-v1`)과 네이티브 창작 프리셋(`native-semantic`)은 Uimori MCP(`resource_read` / `resource_patch`)로 편집합니다.
+- 권장 워크플로: 낯선 공방은 `risu_diagnose(action=\"inspect\")`로 구조를 1회에 파악하고, 필요 시 `dry_run: true`로 변경·푸시 영향을 미리 확인할 수 있습니다.
 - 경로: 서버 작업 디렉터리와 무관하게 절대 경로를 사용합니다.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +138,8 @@ fn lua_event_schema(description: Option<&str>) -> Value {
             "display",
             "request",
             "button",
+            "form",
+            "manual",
             "editdisplay",
             "editinput",
             "editoutput",
@@ -451,7 +454,7 @@ fn risu_unpack_tool() -> Value {
                 },
                 "source_path": { "type": "string", "description": "unpack 원본 아카이브 경로" },
                 "target_dir": { "type": "string", "description": "해체·초기화·풀 결과를 저장할 공방 폴더 경로" },
-                "workspace_dir": { "type": "string", "description": "target_dir 별칭 (init/uimori_pull 호환)" },
+                "workspace_dir": { "type": "string", "description": "target_dir 별칭" },
                 "verify": { "type": "boolean", "description": "unpack 후 왕복 무결성 검증 여부 (기본 true)" },
                 "overwrite": { "type": "boolean", "description": "기존 공방을 같은 상위 폴더에 백업하고 교체 (기본 false, 일반 폴더 교체 불가)" },
                 "dry_run": { "type": "boolean", "description": "true이면 디스크에 쓰지 않고 대상 경로·덮어쓰기 여부만 사전 점검 (기본 false)" },
@@ -469,7 +472,8 @@ fn risu_unpack_tool() -> Value {
                     "enum": ["content", "prompt-preset"],
                     "description": "uimori_pull 리소스 종류 (기본 content)"
                 },
-                "target_id": { "type": "string", "description": "uimori_pull 대상 리소스 ID" }
+                "target_id": { "type": "string", "description": "uimori_pull 대상 리소스 ID" },
+                "uimori_id": { "type": "string", "description": "target_id 별칭 (risu_diagnose 호환)" }
             }
         }
     })
@@ -478,7 +482,7 @@ fn risu_unpack_tool() -> Value {
 fn risu_pack_tool() -> Value {
     json!({
         "name": McpTool::RisuPack.name(),
-        "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. 배치 작업은 항목별 성공/실패 영수증을 반환합니다. action: pack | uimori_push",
+        "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. uimori_push는 expected_revision을 생략하면 서재의 최신 메타데이터를 유지한 채 즉시 인플레이스 반영하며(target_id로 직접 연결 가능), 배치 작업은 항목별 영수증을 반환합니다. action: pack | uimori_push",
         "annotations": {
             "title": "Pack Archive & Push to Uimori",
             "readOnlyHint": false,
@@ -517,9 +521,14 @@ fn risu_pack_tool() -> Value {
                 "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 가급적 token_env 환경변수 조회 권장)" },
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
+                "create_new": { "type": "boolean", "description": "uimori_push 시 기존 서재 연결을 무시하고 새 항목으로 별도 등록한 뒤 현재 공방을 연결 (기본 false)" },
                 "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" },
                 "keep_remote_assets": { "type": "boolean", "description": "uimori_push 인플레이스 갱신 시 로컬 assets/를 건너뛰고 원격 서재의 기존 에셋을 그대로 유지할지 여부 (기본 false)" },
-                "content_kind": { "type": "string", "enum": ["bot", "persona", "module"], "description": "uimori_push 신규 등록 시 콘텐츠 종류 지정 (생략 시 uifumi.yaml의 uimori_kind 또는 기본값 사용)" }
+                "allow_empty_assets": { "type": "boolean", "description": "uimori_push 인플레이스 갱신 시 로컬 assets/가 비어 있을 때 원격 에셋을 의도적으로 모두 비울지 여부 (기본 false)" },
+                "content_kind": { "type": "string", "enum": ["bot", "persona", "module"], "description": "uimori_push 신규 등록 시 콘텐츠 종류 지정 (생략 시 uifumi.yaml의 uimori_kind 또는 기본값 사용)" },
+                "target_id": { "type": "string", "description": "uimori_push 시 지정한 기존 서재 리소스 ID에 직접 인플레이스 반영하고 연결 파일을 갱신" },
+                "expected_revision": { "type": "integer", "description": "uimori_push 인플레이스 갱신 시 선택적 리비전 충돌 검사(생략 시 최신 원격 리비전 위로 즉시 반영, 지정 시 불일치하면 차단)" },
+                "dry_run": { "type": "boolean", "description": "true이면 디스크나 서재에 쓰지 않고 제본 크기·대상 리비전·변경 에셋 수만 사전 점검 (기본 false)" }
             }
         }
     })

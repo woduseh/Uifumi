@@ -9,7 +9,7 @@ Rust 경로는 `crates/uifumi-core/src/` 기준입니다. 수정할 동작이 �
 | 에셋 변경 | `assets.rs`에서 작업을 검증하고 `refactor.rs`가 본문 참조를 변경합니다. 에셋·원문·메타데이터가 함께 저장돼야 합니다. 실패 복구는 `tests/asset_changes.rs`에서 확인합니다. |
 | 아카이브 | `codec_*.rs`는 바이너리 형식, `workspace/{unpack,pack,residual}.rs`는 원본 필드의 평문 노출과 잔여 정보 보존을 담당합니다. `doctor.rs`는 왕복, `diff.rs`는 두 대상 비교입니다. `tests/charx_metadata.rs`는 독립적으로 만든 ZIP을 사용합니다. |
 | 시뮬레이션 | `simulate/mod.rs`, `simulate/cbs_eval.rs`, `lua_eval/`에서 실행합니다. `test_runner.rs`는 턴 사이 상태를 이어갑니다. `tests/simulation_parity.rs`는 로컬 Uimori 런타임과 비교한 사례를 담습니다. 정적 진단은 `diagnose.rs`, `diagnose_rules.rs`, `lua_analysis.rs`에서 별도로 확인하세요. |
-| 서재 | `uimori/mod.rs`에서 연결 유무·등록 방식과 Uimori v0.58+ 네이티브 작품(`native-work-v1`)·네이티브 창작 프리셋(`native-semantic`) 목록 제외 및 Pull 가드를 처리합니다. `sync_content.rs`, `sync_preset.rs`는 네이티브 리소스 차단과 연결 리비전 검증을 거쳐 인플레이스 저장합니다. 모의 서버 테스트가 같은 모듈에 있습니다. |
+| 서재 | `uimori/mod.rs`에서 연결 유무·등록 방식·사전 점검(`dry_run`)과 Uimori v0.62+ 네이티브 작품(`native-work-v1`)·네이티브 창작 프리셋(`native-semantic`) 목록 제외 및 Pull 가드를 처리합니다. `sync_content.rs`, `sync_preset.rs`는 네이티브 리소스 차단과 선택적 CAS(`expected_revision`) 검증을 거쳐 인플레이스 저장합니다. 모의 서버 테스트가 같은 모듈에 있습니다. |
 | Studio | `web/hooks/useWorkspaceSession.ts`는 편집과 저장, `useUimoriSync.ts`는 원격 반영을 관리합니다. `web/components/__tests__/hardening-ui.test.tsx`에서 지연 응답과 종료를 검증합니다. Rust DTO 변경 시 `ts_contract.rs`로 `web/lib/generated-types.ts`를 갱신하세요. |
 
 코어의 통합 테스트는 `crates/uifumi-core/tests/`에 있습니다. 실제 작품을 검증할 때 변경 작업은 임시 복사본에서 수행하세요. 실행 중 I/O 실패 복구의 범위에는 정전이나 프로세스 강제 종료가 포함되지 않습니다.

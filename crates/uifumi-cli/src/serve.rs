@@ -9,9 +9,9 @@ use std::{
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use uifumi_core::{assets::get_or_create_thumbnail, session::StudioSession};
 
-const MAX_CONCURRENT_REQUESTS: usize = 8;
-const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const ASSET_UPLOAD_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const ASSET_UPLOAD_MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 struct ConcurrencyLimiter {
     active: Mutex<usize>,

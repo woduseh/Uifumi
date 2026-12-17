@@ -3,14 +3,14 @@ mod host_api;
 use crate::{
     lua_analysis::registers_lua_callbacks,
     simulate::{cbs_eval::format_number, SimChatMessage, SimulationState},
-    workspace::{rebuild_triggers, LuaTriggerItem, WorkspaceDocument},
+    workspace::{rebuild_triggers, LorebookItem, LuaTriggerItem, WorkspaceDocument},
 };
 use mlua::{
     chunk::ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value as LuaValue,
     VmState,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use serde_json::{json, Value as JsonValue};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -20,10 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+const LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const LUA_INSTRUCTION_STEP: u32 = 10_000;
-const LUA_MAX_INSTRUCTIONS: usize = 2_000_000;
-const LUA_WALL_TIMEOUT: Duration = Duration::from_secs(3);
+const LUA_MAX_INSTRUCTIONS: usize = 10_000_000;
+const LUA_WALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -39,12 +39,15 @@ pub(super) struct LuaHostState {
     pub simulation: SimulationState,
     pub char_name: String,
     pub user_name: String,
+    pub persona: String,
+    pub character_image: String,
     pub description: String,
     pub personality: String,
     pub scenario: String,
     pub first_message: String,
     pub background_html: String,
     pub global_note: String,
+    pub lorebook: Vec<LorebookItem>,
     pub event: String,
     pub vars: BTreeMap<String, String>,
     pub toggles: BTreeMap<String, String>,
@@ -382,6 +385,7 @@ pub fn run_sandboxed_lua_with_history(
             user_message,
             input_text,
             user_name,
+            persona: "",
             chat_history,
         },
         vars,
@@ -395,6 +399,7 @@ pub(crate) struct LuaTurn<'a> {
     pub user_message: &'a str,
     pub input_text: &'a str,
     pub user_name: &'a str,
+    pub persona: &'a str,
     pub chat_history: &'a [SimChatMessage],
 }
 
@@ -410,6 +415,7 @@ pub(crate) fn run_lua_turn(
         user_message,
         input_text,
         user_name,
+        persona,
         chat_history,
     } = turn;
     let mut messages = Vec::new();
@@ -494,12 +500,19 @@ pub(crate) fn run_lua_turn(
         simulation: *simulation,
         char_name: doc.manifest.name.clone(),
         user_name: user_name.to_string(),
+        persona: persona.to_string(),
+        character_image: doc
+            .assets
+            .first()
+            .map(|a| a.name.clone())
+            .unwrap_or_default(),
         description: doc.description.clone(),
         personality: doc.personality.clone(),
         scenario: doc.scenario.clone(),
         first_message: doc.first_message.clone(),
         background_html: doc.background_html.clone(),
         global_note: doc.global_note.clone(),
+        lorebook: doc.lorebook.clone(),
         event: event.to_string(),
         vars,
         toggles: toggles.clone(),
@@ -597,13 +610,13 @@ fn execute_vm_inner(
             if count > LUA_MAX_INSTRUCTIONS {
                 abort_clone.store(true, Ordering::Relaxed);
                 return Err(mlua::Error::RuntimeError(
-                    "Lua 실행 제한(2,000,000 명령어)을 초과했습니다 (무한 루프 의심)".into(),
+                    "Lua 실행 제한(10,000,000 명령어)을 초과했습니다 (무한 루프 의심)".into(),
                 ));
             }
             if started.elapsed() > LUA_WALL_TIMEOUT {
                 abort_clone.store(true, Ordering::Relaxed);
                 return Err(mlua::Error::RuntimeError(
-                    "Lua 실행 시간 제한(3초)을 초과했습니다.".into(),
+                    "Lua 실행 시간 제한(10초)을 초과했습니다.".into(),
                 ));
             }
             Ok(VmState::Continue)
@@ -742,6 +755,25 @@ function listenEdit(ev, fn)
   end
   table.insert(__callbacks[ev], fn)
 end
+local function __promise(v)
+  return { await = function() return v end }
+end
+function sleep(id, ms) return __promise(nil) end
+function getCharacterImage(id) return __promise(__uifumi_charImage()) end
+function getPersonaImage(id) return __promise('') end
+function hash(id, value) return __promise(__uifumi_hash(value)) end
+function getTokens(id, value) return __promise(__uifumi_getTokens(value)) end
+function loadLoreBooks(id, reserve) return __promise(__uifumi_loadLoreBooks(id, reserve)) end
+function upsertLocalLoreBook(id, name, content, options)
+  return __promise(__uifumi_upsertLocalLoreBook(id, name, content, options))
+end
+function alertInput(id, value) return __promise(__uifumi_interact('alertInput', value)) end
+function alertSelect(id, value) return __promise(__uifumi_interact('alertSelect', value)) end
+function alertConfirm(id, value) return __promise(__uifumi_interact('alertConfirm', value)) end
+function getChatMain(id, index) return json.encode(getChat(id, index)) end
+function getFullChatMain(id) return json.encode(getFullChat(id)) end
+function getRecentChatsMain(id, count) return json.encode(getRecentChats(id, count)) end
+function setFullChatMain(id, value) setFullChat(id, json.decode(value)) end
 "#;
     lua.load(prelude)
         .set_mode(ChunkMode::Text)
@@ -762,23 +794,30 @@ end
     let norm_ev = event.to_ascii_lowercase();
     let mut current_text = input_text.to_string();
 
-    let hook_fn_name = match norm_ev.as_str() {
-        "start" => Some("onStart"),
-        "input" | "editinput" => Some("onInput"),
-        "output" | "editoutput" => Some("onOutput"),
-        "button" => Some("onButtonClick"),
+    let hook_fn_name: Option<String> = match norm_ev.as_str() {
+        "start" => Some("onStart".into()),
+        "input" | "editinput" => Some("onInput".into()),
+        "output" | "editoutput" => Some("onOutput".into()),
+        "button" => Some("onButtonClick".into()),
+        "form" => Some("onFormSubmit".into()),
+        "manual" if !user_message.trim().is_empty() => Some(user_message.trim().to_string()),
         _ => None,
     };
 
-    if let Some(fn_name) = hook_fn_name {
-        if let Ok(func) = globals.get::<Function>(fn_name) {
+    if let Some(ref fn_name) = hook_fn_name {
+        if let Ok(func) = globals.get::<Function>(fn_name.as_str()) {
             let arg = if norm_ev.contains("input") {
                 user_message
             } else {
                 current_text.as_str()
             };
-            func.call::<LuaValue>((trigger_id, arg))
-                .map_err(|e| format!("[{fn_name}] {e}"))?;
+            if norm_ev == "form" {
+                func.call::<LuaValue>((trigger_id, arg, "{}"))
+                    .map_err(|e| format!("[{fn_name}] {e}"))?;
+            } else {
+                func.call::<LuaValue>((trigger_id, arg))
+                    .map_err(|e| format!("[{fn_name}] {e}"))?;
+            }
         }
     }
 
@@ -795,14 +834,49 @@ end
             .get::<Table>("__callbacks")
             .and_then(|t| t.get::<Table>(cb_key))
             .map_err(|e| e.to_string())?;
-        for pair in callbacks.sequence_values::<Function>() {
-            let cb = pair.map_err(|e| e.to_string())?;
-            let next_val: LuaValue = cb
-                .call((trigger_id, current_text.as_str()))
-                .map_err(|e| format!("[listenEdit:{cb_key}] {e}"))?;
-            if let LuaValue::String(s) = next_val {
-                if let Ok(st) = s.to_str() {
-                    current_text = st.to_string();
+        if cb_key == "editRequest" {
+            let mut has_cb = false;
+            let (mut req_tbl, was_json_array) =
+                build_edit_request_table(lua, &current_text, user_message)
+                    .map_err(|e| e.to_string())?;
+            for pair in callbacks.sequence_values::<Function>() {
+                has_cb = true;
+                let cb = pair.map_err(|e| e.to_string())?;
+                let meta_tbl = lua.create_table().map_err(|e| e.to_string())?;
+                let next_val: LuaValue = cb
+                    .call((trigger_id, req_tbl.clone(), meta_tbl))
+                    .map_err(|e| format!("[listenEdit:{cb_key}] {e}"))?;
+                match next_val {
+                    LuaValue::Table(tbl) => {
+                        req_tbl = tbl;
+                    }
+                    LuaValue::String(s) => {
+                        if let Ok(st) = s.to_str() {
+                            current_text = st.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_cb {
+                if let Some(serialized) =
+                    extract_edit_request_table(lua, &req_tbl, was_json_array)
+                        .map_err(|e| e.to_string())?
+                {
+                    current_text = serialized;
+                }
+            }
+        } else {
+            for pair in callbacks.sequence_values::<Function>() {
+                let cb = pair.map_err(|e| e.to_string())?;
+                let meta_tbl = lua.create_table().map_err(|e| e.to_string())?;
+                let next_val: LuaValue = cb
+                    .call((trigger_id, current_text.as_str(), meta_tbl))
+                    .map_err(|e| format!("[listenEdit:{cb_key}] {e}"))?;
+                if let LuaValue::String(s) = next_val {
+                    if let Ok(st) = s.to_str() {
+                        current_text = st.to_string();
+                    }
                 }
             }
         }
@@ -811,6 +885,131 @@ end
     let next_rng: i64 = random_state.call(()).map_err(|e| e.to_string())?;
     host_api::state_mut(lua).map_err(|e| e.to_string())?.simulation.lua_rng = next_rng as u64;
     Ok(current_text)
+}
+
+fn map_internal_role_to_request(role: &str) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "user" => "user",
+        "char" | "assistant" | "bot" | "model" => "assistant",
+        _ => "system",
+    }
+}
+
+fn map_request_role_to_internal(role: &str) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "user" => "user",
+        "assistant" | "char" | "bot" | "model" => "char",
+        _ => "system",
+    }
+}
+
+fn build_edit_request_table(
+    lua: &Lua,
+    current_text: &str,
+    user_message: &str,
+) -> mlua::Result<(Table, bool)> {
+    if current_text.trim_start().starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<JsonValue>>(current_text) {
+            if !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|v| v.as_object().is_some_and(|o| o.contains_key("content") || o.contains_key("data")))
+            {
+                let tbl = lua.create_table()?;
+                for (i, item) in arr.iter().enumerate() {
+                    let obj = item.as_object().expect("checked object");
+                    let role = obj
+                        .get("role")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("user");
+                    let content = obj
+                        .get("content")
+                        .or_else(|| obj.get("data"))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let entry = lua.create_table()?;
+                    entry.set("role", map_internal_role_to_request(role))?;
+                    entry.set("content", content)?;
+                    tbl.set(i + 1, entry)?;
+                }
+                return Ok((tbl, true));
+            }
+        }
+    }
+
+    let g = host_api::state_ref(lua)?;
+    let tbl = lua.create_table()?;
+    let mut idx = 1usize;
+    if g.messages.is_empty() {
+        let entry = lua.create_table()?;
+        entry.set("role", "user")?;
+        entry.set("content", current_text)?;
+        tbl.set(idx, entry)?;
+    } else {
+        if !current_text.is_empty()
+            && current_text != user_message
+            && g.messages.iter().all(|(_, d)| d != current_text)
+        {
+            let entry = lua.create_table()?;
+            entry.set("role", "system")?;
+            entry.set("content", current_text)?;
+            tbl.set(idx, entry)?;
+            idx += 1;
+        }
+        for (role, data) in &g.messages {
+            let entry = lua.create_table()?;
+            entry.set("role", map_internal_role_to_request(role))?;
+            entry.set("content", data.as_str())?;
+            tbl.set(idx, entry)?;
+            idx += 1;
+        }
+    }
+    Ok((tbl, false))
+}
+
+fn extract_edit_request_table(
+    lua: &Lua,
+    req_tbl: &Table,
+    was_json_array: bool,
+) -> mlua::Result<Option<String>> {
+    let mut extracted: Vec<(String, String)> = Vec::new();
+    for item in req_tbl.sequence_values::<Table>() {
+        let Ok(entry) = item else {
+            return Ok(None);
+        };
+        let role = entry
+            .get::<String>("role")
+            .unwrap_or_else(|_| "user".into());
+        let content = entry
+            .get::<String>("content")
+            .or_else(|_| entry.get::<String>("data"))
+            .unwrap_or_default();
+        extracted.push((role, content));
+    }
+    {
+        let mut g = host_api::state_mut(lua)?;
+        g.messages = extracted
+            .iter()
+            .map(|(r, c)| (map_request_role_to_internal(r).to_string(), c.clone()))
+            .collect();
+    }
+    if was_json_array {
+        let json_items: Vec<JsonValue> = extracted
+            .into_iter()
+            .map(|(role, content)| json!({ "role": role, "content": content }))
+            .collect();
+        return Ok(serde_json::to_string(&json_items).ok());
+    }
+    if extracted.len() == 1 {
+        return Ok(Some(extracted[0].1.clone()));
+    }
+    Ok(Some(
+        extracted
+            .into_iter()
+            .map(|(r, c)| format!("[{r}] {c}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
 }
 
 #[cfg(test)]
@@ -1065,5 +1264,142 @@ end)
         );
         assert!(out.error.is_none(), "lua error: {:?}", out.error);
         assert!(out.text.ends_with("<!--tags=3000-->"));
+    }
+
+    #[test]
+    fn verbose_logs_cap_without_crashing_and_uimori_promise_and_chat_apis_work() {
+        use crate::workspace::AssetEntry;
+
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            manifest: WorkspaceManifest {
+                name: "우이".into(),
+                ..Default::default()
+            },
+            assets: vec![AssetEntry {
+                aliases: Vec::new(),
+                path: "assets/icon.png".into(),
+                name: "hero_icon".into(),
+                ext: "png".into(),
+                size_bytes: 128,
+                is_icon: true,
+            }],
+            lorebook: vec![LorebookItem {
+                id: "l1".into(),
+                comment: "WorldRule".into(),
+                keys: "world".into(),
+                content: "Leader={{char}}".into(),
+                always_active: true,
+                ..Default::default()
+            }],
+            lua_triggers: vec![LuaTriggerItem {
+                id: "uimori_compat".into(),
+                trigger_id: "uimori_compat".into(),
+                name: "compat".into(),
+                event: "output".into(),
+                content: r#"
+                    function onOutput(id, text)
+                        for i = 1, 1500 do
+                            print("spam_" .. tostring(i))
+                        end
+                        logMain("after_cap")
+                        sleep(id, 10):await()
+                        local img = getCharacterImage(id):await()
+                        local digest = hash(id, "abc"):await()
+                        local tok = getTokens(id, "안녕하세요 우이후미"):await()
+                        local ok = upsertLocalLoreBook(id, "DynamicNote", "User={{user}}", { keys = { "dyn", "note" }, alwaysActive = true }):await()
+                        local loaded = loadLoreBooks(id, 0):await()
+                        local found = getLoreBooks(id, "DynamicNote")
+                        addChat(id, "user", "first")
+                        addChat(id, "char", "second")
+                        insertChat(id, 1, "user", "inserted")
+                        local recent = getRecentChats(id, 2)
+                        removeChat(id, 0)
+                        setChatVar(id, "img", img)
+                        setChatVar(id, "digest_prefix", string.sub(digest, 1, 8))
+                        setChatVar(id, "tok_pos", tostring(type(tok) == "number" and tok > 0))
+                        setChatVar(id, "upsert_ok", tostring(ok))
+                        setChatVar(id, "loaded_count", tostring(#loaded))
+                        setChatVar(id, "found_content", found[1] and found[1].content or "")
+                        setChatVar(id, "recent_first", recent[1] and recent[1].data or "")
+                        setChatVar(id, "final_chat_len", tostring(getChatLength(id)))
+                    end
+                "#
+                .into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let out = run_sandboxed_lua(
+            &doc,
+            "output",
+            "",
+            "reply",
+            "재연",
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(out.error.is_none(), "unexpected lua error: {:?}", out.error);
+        assert_eq!(out.logs.len(), 1_000, "logs should cap cleanly at 1,000");
+        assert_eq!(out.vars.get("img").map(String::as_str), Some("hero_icon"));
+        assert_eq!(
+            out.vars.get("digest_prefix").map(String::as_str),
+            Some("ba7816bf")
+        );
+        assert_eq!(out.vars.get("tok_pos").map(String::as_str), Some("true"));
+        assert_eq!(out.vars.get("upsert_ok").map(String::as_str), Some("true"));
+        assert_eq!(out.vars.get("loaded_count").map(String::as_str), Some("2"));
+        assert_eq!(
+            out.vars.get("found_content").map(String::as_str),
+            Some("User=재연")
+        );
+        assert_eq!(
+            out.vars.get("recent_first").map(String::as_str),
+            Some("inserted")
+        );
+        assert_eq!(
+            out.vars.get("final_chat_len").map(String::as_str),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn edit_request_passes_message_array_table_to_listen_edit_callbacks() {
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            first_message: "반가워요!".into(),
+            lua_triggers: vec![LuaTriggerItem {
+                id: "req_hook".into(),
+                trigger_id: "req_hook".into(),
+                name: "edit_req".into(),
+                event: "start".into(),
+                content: r#"
+                    listenEdit('editRequest', function(id, messages)
+                        messages[#messages].content = messages[#messages].content .. ' [TAGGED]'
+                        table.insert(messages, 1, { role = 'system', content = 'SYSTEM_RULE' })
+                        setChatVar(id, 'msg_count', tostring(#messages))
+                        return messages
+                    end)
+                "#
+                .into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let out = run_sandboxed_lua(
+            &doc,
+            "editrequest",
+            "상태창 열어줘",
+            "반가워요!",
+            "User",
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(out.error.is_none(), "editRequest failed: {:?}", out.error);
+        assert_eq!(out.vars.get("msg_count").map(String::as_str), Some("3"));
+        assert!(out.text.contains("[system] SYSTEM_RULE"));
+        assert!(out.text.contains("[user] 상태창 열어줘 [TAGGED]"));
     }
 }

@@ -24,7 +24,7 @@ use sync_content::sync_content_in_place;
 use sync_preset::sync_preset_in_place;
 use uuid::Uuid;
 
-const MAX_UIMORI_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UIMORI_IMAGE_BYTES: usize = 90 * 1024 * 1024;
 const NATIVE_WORK_FORMAT: &str = "native-work-v1";
 const NATIVE_CREATIVE_PROGRAM_KIND: &str = "native-semantic";
 
@@ -45,13 +45,13 @@ pub(super) fn is_native_creative_preset(v: &Value) -> bool {
 
 pub(super) fn native_work_unsupported_error(target_id: &str) -> UifumiError {
     UifumiError::Format(format!(
-        "Uimori 네이티브 작품({target_id}, format={NATIVE_WORK_FORMAT})은 Risu .charx/.risum 아카이브가 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 uikobo 네이티브 파이프라인에서 편집해 주세요."
+        "Uimori 네이티브 작품({target_id}, format={NATIVE_WORK_FORMAT})은 Risu .charx/.risum 아카이브가 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch)에서 편집해 주세요."
     ))
 }
 
 pub(super) fn native_preset_unsupported_error(target_id: &str) -> UifumiError {
     UifumiError::Format(format!(
-        "Uimori 네이티브 창작 프리셋({target_id}, programKind={NATIVE_CREATIVE_PROGRAM_KIND})은 Risu .risup 프리셋이 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 uikobo 네이티브 파이프라인에서 편집해 주세요."
+        "Uimori 네이티브 창작 프리셋({target_id}, programKind={NATIVE_CREATIVE_PROGRAM_KIND})은 Risu .risup 프리셋이 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch)에서 편집해 주세요."
     ))
 }
 
@@ -119,13 +119,42 @@ pub struct UimoriPushRequest {
     pub create_chat: bool,
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub create_new: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub force_rehash: bool,
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub keep_remote_assets: bool,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub allow_empty_assets: bool,
+    #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub content_kind: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
+    pub expected_revision: Option<i64>,
+}
+
+impl Default for UimoriPushRequest {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            access_token: None,
+            create_chat: true,
+            create_new: false,
+            force_rehash: false,
+            keep_remote_assets: false,
+            allow_empty_assets: false,
+            content_kind: None,
+            target_id: None,
+            expected_revision: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -224,23 +253,30 @@ pub fn get_uimori_link(workspace_dir: &Path) -> Option<UimoriLinkState> {
     read_link(workspace_dir).ok().flatten()
 }
 
-fn checked_revision(link: &UimoriLinkState, existing: &Value) -> Result<i64> {
-    if existing.get("id").and_then(Value::as_str) != Some(link.target_id.as_str()) {
+pub(super) fn resolve_sync_revision(
+    target_id: &str,
+    expected_revision: Option<i64>,
+    existing: &Value,
+) -> Result<i64> {
+    if existing.get("id").and_then(Value::as_str) != Some(target_id) {
         return Err(UifumiError::Format("조회한 서재 항목 ID가 연결과 다릅니다.".into()));
     }
-    let base = link.last_revision.filter(|r| *r > 0).ok_or_else(|| {
-        UifumiError::Format("마지막 동기화 리비전이 없습니다. 새 폴더로 내려받아 변경 내용을 비교하세요.".into())
-    })?;
     let current = existing.get("revision").and_then(Value::as_i64).ok_or_else(|| {
         UifumiError::Format("서재 리비전을 확인할 수 없습니다.".into())
     })?;
-    if base != current {
-        return Err(UifumiError::Format(format!(
-            "서재 편집 충돌 ({}): 공방 r{base}, 서재 r{current}. 새 폴더로 내려받아 변경 내용을 비교하세요.",
-            link.target_id
-        )));
+    if let Some(expected) = expected_revision {
+        if expected <= 0 {
+            return Err(UifumiError::Format(format!(
+                "유효하지 않은 expected_revision입니다 ({expected}): 1 이상의 정수여야 합니다."
+            )));
+        }
+        if expected != current {
+            return Err(UifumiError::Format(format!(
+                "서재 편집 충돌 ({target_id}): 기대 리비전 r{expected}, 서재 r{current}."
+            )));
+        }
     }
-    Ok(base)
+    Ok(current)
 }
 
 pub fn save_uimori_link(workspace_dir: &Path, state: &UimoriLinkState) -> Result<()> {
@@ -438,6 +474,7 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_in_place_sync(
     client: &mut UimoriClient,
     workspace_dir: &Path,
@@ -445,6 +482,8 @@ fn try_in_place_sync(
     current_hashes: &BTreeMap<String, String>,
     current_stats: &BTreeMap<String, AssetStatEntry>,
     keep_remote_assets: bool,
+    allow_empty_assets: bool,
+    expected_revision: Option<i64>,
 ) -> Result<Option<UimoriPushResult>> {
     validate_path_segment(&link.target_id, "Uimori 링크")?;
     let doc = load_workspace(workspace_dir)?;
@@ -459,6 +498,7 @@ fn try_in_place_sync(
             link,
             current_hashes,
             current_stats,
+            expected_revision,
         ),
         ArtifactKind::Charx | ArtifactKind::Risum => sync_content_in_place(
             client,
@@ -469,12 +509,236 @@ fn try_in_place_sync(
             current_hashes,
             current_stats,
             keep_remote_assets,
+            allow_empty_assets,
+            expected_revision,
         ),
     }
 }
 
+fn resolve_effective_push_link(
+    workspace_dir: &Path,
+    req: &UimoriPushRequest,
+    create_new: bool,
+    client_base: &str,
+) -> Result<Option<UimoriLinkState>> {
+    let create_new = create_new || req.create_new;
+    let explicit_target = req
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if req.keep_remote_assets && create_new {
+        return Err(UifumiError::Format(
+            "--keep-remote-assets는 --create-new와 함께 사용할 수 없습니다. 기존 연결된 서재 항목 갱신에서만 사용하세요.".into(),
+        ));
+    }
+    if req.allow_empty_assets && create_new {
+        return Err(UifumiError::Format(
+            "--allow-empty-assets는 --create-new와 함께 사용할 수 없습니다. 기존 연결된 서재 항목 갱신에서만 사용하세요.".into(),
+        ));
+    }
+    if req.keep_remote_assets && req.allow_empty_assets {
+        return Err(UifumiError::Format(
+            "--keep-remote-assets와 --allow-empty-assets는 함께 사용할 수 없습니다.".into(),
+        ));
+    }
+    if explicit_target.is_some() && create_new {
+        return Err(UifumiError::Format(
+            "--target-id(target_id)는 기존 서재 항목 인플레이스 갱신 전용이므로 --create-new와 함께 사용할 수 없습니다.".into(),
+        ));
+    }
+    if req.expected_revision.is_some() && create_new {
+        return Err(UifumiError::Format(
+            "--expected-revision(expected_revision)은 기존 서재 항목 인플레이스 갱신 전용이므로 --create-new와 함께 사용할 수 없습니다.".into(),
+        ));
+    }
+
+    let stored_link = read_link(workspace_dir)?;
+    if let Some(tid) = explicit_target {
+        validate_path_segment(tid, "Uimori 대상")?;
+        let doc = load_workspace(workspace_dir)?;
+        let rkind = if doc.kind == ArtifactKind::Risup {
+            "prompt-preset"
+        } else {
+            "content"
+        };
+        if let Some(existing) = stored_link.filter(|l| {
+            l.base_url.trim_end_matches('/') == client_base
+                && l.target_id == tid
+                && l.resource_kind == rkind
+        }) {
+            return Ok(Some(existing));
+        }
+        return Ok(Some(UimoriLinkState {
+            base_url: client_base.to_string(),
+            resource_kind: rkind.to_string(),
+            target_id: tid.to_string(),
+            title: doc.manifest.name,
+            last_revision: None,
+            asset_hashes: BTreeMap::new(),
+            asset_stats: BTreeMap::new(),
+        }));
+    }
+
+    let link = stored_link.filter(|_| !create_new);
+    if req.keep_remote_assets && link.is_none() {
+        return Err(UifumiError::Format(
+            "--keep-remote-assets는 이미 연결된 서재 항목이 있거나 --target-id(target_id)를 지정했을 때만 사용할 수 있습니다.".into(),
+        ));
+    }
+    if req.allow_empty_assets && link.is_none() {
+        return Err(UifumiError::Format(
+            "--allow-empty-assets는 이미 연결된 서재 항목이 있거나 --target-id(target_id)를 지정했을 때만 사용할 수 있습니다.".into(),
+        ));
+    }
+    if req.expected_revision.is_some() && link.is_none() {
+        return Err(UifumiError::Format(
+            "연결된 서재 항목이 없어 expected_revision을 검사할 수 없습니다. 기존 항목에 연결하려면 target_id를 함께 지정하세요.".into(),
+        ));
+    }
+    if let Some(link) = &link {
+        if link.base_url.trim_end_matches('/') != client_base {
+            return Err(UifumiError::Format(
+                "연결된 서재와 다른 서버입니다. 연결을 확인하거나 새 항목 등록 시 --create-new(또는 대상 ID 지정 시 --target-id)를 사용하세요.".into(),
+            ));
+        }
+    }
+    Ok(link)
+}
+
+fn resolve_new_content_uimori_kind(
+    kind: ArtifactKind,
+    requested: Option<&str>,
+    manifest_kind: Option<&str>,
+) -> Result<&'static str> {
+    let eff = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| manifest_kind.map(str::trim).filter(|s| !s.is_empty()));
+    match (kind, eff) {
+        (ArtifactKind::Charx, None | Some("bot")) => Ok("bot"),
+        (ArtifactKind::Charx, Some("persona")) => Ok("persona"),
+        (ArtifactKind::Risum, None | Some("module")) => Ok("module"),
+        (_, Some(other)) => Err(UifumiError::Format(format!(
+            "아티팩트 종류({kind:?})와 호환되지 않는 Uimori 콘텐츠 종류입니다: '{other}'"
+        ))),
+        (ArtifactKind::Risup, _) => unreachable!(),
+    }
+}
+
+pub fn preview_push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<Value> {
+    let mut client = UimoriClient::new(&req.base_url)?;
+    let link = resolve_effective_push_link(workspace_dir, req, false, &client.base)?;
+    if let Some(link) = &link {
+        validate_path_segment(&link.target_id, "Uimori 링크")?;
+        let doc = load_workspace(workspace_dir)?;
+        client.ensure_authenticated(req.access_token.as_deref())?;
+        let (asset_hashes, _) = if req.keep_remote_assets {
+            (link.asset_hashes.clone(), link.asset_stats.clone())
+        } else {
+            sync_content::checked_asset_hashes(
+                workspace_dir,
+                Some(&link.asset_stats),
+                req.force_rehash,
+            )?
+        };
+
+        let remote_path = format!("/api/resources/{}/{}", link.resource_kind, link.target_id);
+        let get_resp = client.get_bytes(&remote_path)?;
+        let existing = parse_json_or_err(&get_resp, "서재 항목 사전 점검")?;
+        if link.resource_kind == "prompt-preset" {
+            if is_native_creative_preset(&existing) {
+                return Err(native_preset_unsupported_error(&link.target_id));
+            }
+            let current_rev =
+                resolve_sync_revision(&link.target_id, req.expected_revision, &existing)?;
+            return Ok(json!({
+                "dry_run": true,
+                "mode": "in_place",
+                "artifact_kind": doc.kind,
+                "resource_kind": link.resource_kind,
+                "target_id": link.target_id,
+                "title": doc.manifest.name,
+                "remote_revision": current_rev
+            }));
+        }
+
+        if is_native_work_content(&existing) {
+            return Err(native_work_unsupported_error(&link.target_id));
+        }
+        let current_rev =
+            resolve_sync_revision(&link.target_id, req.expected_revision, &existing)?;
+        let pkg = existing.get("package").cloned().unwrap_or_else(|| json!({}));
+        let remote_asset_count = pkg
+            .get("images")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0)
+            .max(
+                pkg.pointer("/nativeRisu/assets")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0),
+            );
+        if !req.keep_remote_assets
+            && !req.allow_empty_assets
+            && doc.assets.is_empty()
+            && remote_asset_count > 0
+        {
+            return Err(UifumiError::Format(format!(
+                "로컬 assets/ 폴더가 비어 있는데 원격 서재 항목({})에 에셋 {}개가 있습니다. 원격 에셋을 유지하려면 --keep-remote-assets(keep_remote_assets: true), 원격 에셋을 모두 비우려면 --allow-empty-assets(allow_empty_assets: true)를 사용하세요.",
+                link.target_id, remote_asset_count
+            )));
+        }
+        let changed_assets = if req.keep_remote_assets {
+            0usize
+        } else {
+            doc.assets
+                .iter()
+                .filter(|a| link.asset_hashes.get(&a.path) != asset_hashes.get(&a.path))
+                .count()
+        };
+        return Ok(json!({
+            "dry_run": true,
+            "mode": "in_place",
+            "artifact_kind": doc.kind,
+            "resource_kind": link.resource_kind,
+            "target_id": link.target_id,
+            "title": doc.manifest.name,
+            "remote_revision": current_rev,
+            "local_asset_count": doc.assets.len(),
+            "remote_asset_count": remote_asset_count,
+            "changed_asset_count": changed_assets,
+            "keep_remote_assets": req.keep_remote_assets,
+            "allow_empty_assets": req.allow_empty_assets
+        }));
+    }
+
+    let doc = load_workspace(workspace_dir)?;
+    let (_, kind, bytes) = pack_to_bytes(workspace_dir)?;
+    let content_kind = match kind {
+        ArtifactKind::Charx | ArtifactKind::Risum => Some(resolve_new_content_uimori_kind(
+            kind,
+            req.content_kind.as_deref(),
+            doc.manifest.uimori_kind.as_deref(),
+        )?),
+        ArtifactKind::Risup => None,
+    };
+    Ok(json!({
+        "dry_run": true,
+        "mode": "create_new",
+        "base_url": client.base,
+        "artifact_kind": kind,
+        "content_kind": content_kind,
+        "title": doc.manifest.name,
+        "byte_size": bytes.len(),
+        "create_chat": req.create_chat && content_kind == Some("bot")
+    }))
+}
+
 pub fn push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<UimoriPushResult> {
-    push_workspace(workspace_dir, req, false)
+    push_workspace(workspace_dir, req, req.create_new)
 }
 
 pub fn push_to_uimori_as_new(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<UimoriPushResult> {
@@ -482,25 +746,8 @@ pub fn push_to_uimori_as_new(workspace_dir: &Path, req: &UimoriPushRequest) -> R
 }
 
 fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: bool) -> Result<UimoriPushResult> {
-    if req.keep_remote_assets && create_new {
-        return Err(UifumiError::Format(
-            "--keep-remote-assets는 --create-new와 함께 사용할 수 없습니다. 기존 연결된 서재 항목 갱신에서만 사용하세요.".into(),
-        ));
-    }
     let mut client = UimoriClient::new(&req.base_url)?;
-    let link = read_link(workspace_dir)?.filter(|_| !create_new);
-    if req.keep_remote_assets && link.is_none() {
-        return Err(UifumiError::Format(
-            "--keep-remote-assets는 이미 연결된 서재 항목이 있을 때만 사용할 수 있습니다. 먼저 서재 항목과 연결하거나 에셋이 있는 환경에서 등록하세요.".into(),
-        ));
-    }
-    if let Some(link) = &link {
-        if link.base_url.trim_end_matches('/') != client.base {
-            return Err(UifumiError::Format(
-                "연결된 서재와 다른 서버입니다. 연결을 확인하거나 새 항목 등록 시 --create-new를 사용하세요.".into(),
-            ));
-        }
-    }
+    let link = resolve_effective_push_link(workspace_dir, req, create_new, &client.base)?;
     client.ensure_authenticated(req.access_token.as_deref())?;
     let (asset_hashes, asset_stats) = if req.keep_remote_assets {
         let linked = link.as_ref().unwrap();
@@ -521,6 +768,8 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
             &asset_hashes,
             &asset_stats,
             req.keep_remote_assets,
+            req.allow_empty_assets,
+            req.expected_revision,
         )?
         .ok_or_else(|| UifumiError::Format(format!(
             "연결된 서재 항목({})을 갱신할 수 없습니다. 대상과 형식, 에셋을 확인하세요. 별도 항목 등록은 --create-new를 사용하세요.",
@@ -534,28 +783,11 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
 
     match kind {
         ArtifactKind::Charx | ArtifactKind::Risum => {
-            let requested_kind = req
-                .content_kind
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    manifest_uimori_kind
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                });
-            let uimori_kind = match (kind, requested_kind) {
-                (ArtifactKind::Charx, None | Some("bot")) => "bot",
-                (ArtifactKind::Charx, Some("persona")) => "persona",
-                (ArtifactKind::Risum, None | Some("module")) => "module",
-                (_, Some(other)) => {
-                    return Err(UifumiError::Format(format!(
-                        "아티팩트 종류({kind:?})와 호환되지 않는 Uimori 콘텐츠 종류입니다: '{other}'"
-                    )));
-                }
-                (ArtifactKind::Risup, _) => unreachable!(),
-            };
+            let uimori_kind = resolve_new_content_uimori_kind(
+                kind,
+                req.content_kind.as_deref(),
+                manifest_uimori_kind.as_deref(),
+            )?;
 
             let upload_resp =
                 client.post_bytes("/api/uploads", "application/octet-stream", &bytes)?;
@@ -849,6 +1081,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -869,6 +1102,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1217,6 +1451,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1236,6 +1471,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1379,6 +1615,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1519,6 +1756,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1533,6 +1771,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1652,6 +1891,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1873,6 +2113,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1892,6 +2133,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: true,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1911,6 +2153,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: true,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1929,6 +2172,7 @@ mod tests {
             force_rehash: false,
             keep_remote_assets: true,
             content_kind: None,
+            ..Default::default()
         };
         assert!(push_to_uimori_as_new(&bot_dir, &req_keep).is_err());
         assert!(push_to_uimori(&unlinked_dir, &req_keep).is_err());
@@ -2102,7 +2346,7 @@ mod tests {
         assert!(pull_work_err.contains("네이티브 작품"), "{pull_work_err}");
         assert!(pull_work_err.contains("native-work-v1"), "{pull_work_err}");
         assert!(pull_work_err.contains("Uimori 스튜디오"), "{pull_work_err}");
-        assert!(pull_work_err.contains("uikobo"), "{pull_work_err}");
+        assert!(pull_work_err.contains("resource_patch"), "{pull_work_err}");
         assert!(!pull_work_err.contains("--create-new"), "{pull_work_err}");
 
         // 2) Pull native-semantic preset (direct 400 code) -> clear Korean native-preset error
@@ -2120,7 +2364,7 @@ mod tests {
         assert!(pull_preset_err.contains("네이티브 창작 프리셋"), "{pull_preset_err}");
         assert!(pull_preset_err.contains("native-semantic"), "{pull_preset_err}");
         assert!(pull_preset_err.contains("Uimori 스튜디오"), "{pull_preset_err}");
-        assert!(pull_preset_err.contains("uikobo"), "{pull_preset_err}");
+        assert!(pull_preset_err.contains("resource_patch"), "{pull_preset_err}");
         assert!(!pull_preset_err.contains("--create-new"), "{pull_preset_err}");
 
         // 3) Pull native-semantic preset (fallback metadata probe on 409)
@@ -2173,6 +2417,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap_err()
@@ -2180,7 +2425,7 @@ mod tests {
         assert!(sync_work_err.contains("네이티브 작품"), "{sync_work_err}");
         assert!(sync_work_err.contains("native-work-v1"), "{sync_work_err}");
         assert!(sync_work_err.contains("Uimori 스튜디오"), "{sync_work_err}");
-        assert!(sync_work_err.contains("uikobo"), "{sync_work_err}");
+        assert!(sync_work_err.contains("resource_patch"), "{sync_work_err}");
         assert!(!sync_work_err.contains("--create-new"), "{sync_work_err}");
 
         // 6) In-place sync against native-semantic preset -> clear Korean error without --create-new
@@ -2193,6 +2438,7 @@ mod tests {
                 force_rehash: false,
                 keep_remote_assets: false,
                 content_kind: None,
+                ..Default::default()
             },
         )
         .unwrap_err()
@@ -2200,10 +2446,198 @@ mod tests {
         assert!(sync_preset_err.contains("네이티브 창작 프리셋"), "{sync_preset_err}");
         assert!(sync_preset_err.contains("native-semantic"), "{sync_preset_err}");
         assert!(sync_preset_err.contains("Uimori 스튜디오"), "{sync_preset_err}");
-        assert!(sync_preset_err.contains("uikobo"), "{sync_preset_err}");
+        assert!(sync_preset_err.contains("resource_patch"), "{sync_preset_err}");
         assert!(!sync_preset_err.contains("--create-new"), "{sync_preset_err}");
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn frictionless_sync_updates_ahead_remote_while_honoring_explicit_cas_target_id_empty_wipe_and_dry_run(
+    ) {
+        let stage = tempfile::tempdir().unwrap();
+        let linked_ws = stage.path().join("linked_ws");
+        init_workspace(&linked_ws, ArtifactKind::Charx, "FrictionlessBot").unwrap();
+        let mut doc = load_workspace(&linked_ws).unwrap();
+        doc.first_message = "Agent frictionless update".into();
+        save_workspace(&linked_ws, &doc).unwrap();
+
+        let unlinked_ws = stage.path().join("unlinked_ws");
+        init_workspace(&unlinked_ws, ArtifactKind::Charx, "RelinkedBot").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        save_uimori_link(
+            &linked_ws,
+            &UimoriLinkState {
+                base_url: base_url.clone(),
+                resource_kind: "content".into(),
+                target_id: "bot_v062".into(),
+                title: "FrictionlessBot".into(),
+                last_revision: Some(3),
+                asset_hashes: BTreeMap::new(),
+                asset_stats: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let remote_hash = "b".repeat(64);
+        let handle = thread::spawn(move || {
+            let mut current_rev = 7i64;
+            let mut has_remote_asset = true;
+            for _ in 0..10 {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock v062 server timed out");
+                let url = req.url().to_string();
+                let mut body = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body);
+
+                let resp = match (req.method().as_str(), url.as_str()) {
+                    ("GET", "/api/session") => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    ("GET", "/api/resources/content/bot_v062") => {
+                        let images = if has_remote_asset {
+                            json!([{
+                                "id": "image-0",
+                                "title": "main",
+                                "description": "",
+                                "blobHash": remote_hash,
+                                "mime": "image/webp",
+                                "allowedUse": "profile"
+                            }])
+                        } else {
+                            json!([])
+                        };
+                        let assets = if has_remote_asset {
+                            json!([{
+                                "name": "main",
+                                "uri": "embeded://assets/icon/main.webp",
+                                "imageId": "image-0"
+                            }])
+                        } else {
+                            json!([])
+                        };
+                        let payload = json!({
+                            "id": "bot_v062",
+                            "revision": current_rev,
+                            "kind": "bot",
+                            "title": "FrictionlessBot",
+                            "description": "",
+                            "text": "",
+                            "loading": "pinned",
+                            "relatedIds": ["mod_1"],
+                            "package": {
+                                "version": 2,
+                                "images": images,
+                                "portraitImageId": if has_remote_asset { json!("image-0") } else { Value::Null },
+                                "nativeRisu": {
+                                    "version": 1,
+                                    "card": { "name": "FrictionlessBot", "assets": [] },
+                                    "module": { "assets": [["bgm", "embeded://__risu_module__/0.webp", "webp"]] },
+                                    "assets": assets,
+                                    "sourceHash": "0".repeat(64)
+                                }
+                            }
+                        });
+                        tiny_http::Response::from_string(payload.to_string())
+                    }
+                    ("POST", "/api/resources/save") => {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(parsed["id"], "bot_v062");
+                        assert_eq!(parsed["expectedRevision"], current_rev);
+                        assert_eq!(parsed["model"]["loading"], "pinned");
+                        assert_eq!(parsed["model"]["relatedIds"], json!(["mod_1"]));
+                        let pkg = &parsed["model"]["package"];
+                        if current_rev == 8 {
+                            assert_eq!(pkg["images"].as_array().unwrap().len(), 0);
+                            assert!(pkg.get("portraitImageId").is_none());
+                            assert_eq!(pkg["nativeRisu"]["assets"].as_array().unwrap().len(), 0);
+                            assert_eq!(pkg["nativeRisu"]["module"]["assets"].as_array().unwrap().len(), 0);
+                            has_remote_asset = false;
+                        }
+                        current_rev += 1;
+                        tiny_http::Response::from_string(
+                            json!({
+                                "saved": { "id": "bot_v062", "revision": current_rev },
+                                "created": false
+                            })
+                            .to_string(),
+                        )
+                    }
+                    other => panic!("Unexpected request: {other:?}"),
+                };
+                let _ = req.respond(resp);
+            }
+            (current_rev, has_remote_asset)
+        });
+
+        let preview = preview_push_to_uimori(
+            &linked_ws,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                keep_remote_assets: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["mode"], "in_place");
+        assert_eq!(preview["remote_revision"], 7);
+        assert_eq!(get_uimori_link(&linked_ws).unwrap().last_revision, Some(3));
+
+        let synced = push_to_uimori(
+            &linked_ws,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                create_chat: false,
+                keep_remote_assets: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(synced.synced_in_place);
+        assert_eq!(synced.revision, Some(8));
+        assert_eq!(get_uimori_link(&linked_ws).unwrap().last_revision, Some(8));
+
+        let stale_err = push_to_uimori(
+            &linked_ws,
+            &UimoriPushRequest {
+                base_url: base_url.clone(),
+                create_chat: false,
+                keep_remote_assets: true,
+                expected_revision: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stale_err.contains("r3, 서재 r8"), "{stale_err}");
+
+        let wiped = push_to_uimori(
+            &unlinked_ws,
+            &UimoriPushRequest {
+                base_url,
+                create_chat: false,
+                allow_empty_assets: true,
+                target_id: Some("bot_v062".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(wiped.synced_in_place);
+        assert_eq!(wiped.revision, Some(9));
+        let new_link = get_uimori_link(&unlinked_ws).unwrap();
+        assert_eq!(new_link.target_id, "bot_v062");
+        assert_eq!(new_link.last_revision, Some(9));
+
+        let (final_rev, has_remote_asset) = handle.join().unwrap();
+        assert_eq!(final_rev, 9);
+        assert!(!has_remote_asset);
     }
 
     #[test]

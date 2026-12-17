@@ -73,6 +73,15 @@ enum CliLuaEvent {
     Input,
     Output,
     Display,
+    Request,
+    Button,
+    Form,
+    Manual,
+    Editdisplay,
+    Editinput,
+    Editoutput,
+    Editprocess,
+    Editrequest,
 }
 
 impl CliLuaEvent {
@@ -82,6 +91,15 @@ impl CliLuaEvent {
             CliLuaEvent::Input => "input",
             CliLuaEvent::Output => "output",
             CliLuaEvent::Display => "display",
+            CliLuaEvent::Request => "request",
+            CliLuaEvent::Button => "button",
+            CliLuaEvent::Form => "form",
+            CliLuaEvent::Manual => "manual",
+            CliLuaEvent::Editdisplay => "editdisplay",
+            CliLuaEvent::Editinput => "editinput",
+            CliLuaEvent::Editoutput => "editoutput",
+            CliLuaEvent::Editprocess => "editprocess",
+            CliLuaEvent::Editrequest => "editrequest",
         }
     }
 }
@@ -329,6 +347,15 @@ enum Commands {
         /// 로컬 assets/를 건너뛰고 원격 서재의 기존 에셋을 그대로 유지한 채 코드·텍스트만 인플레이스 반영
         #[arg(long, conflicts_with = "create_new")]
         keep_remote_assets: bool,
+        /// 로컬 assets/가 비어 있을 때 원격 에셋을 모두 비우고 인플레이스 반영
+        #[arg(long, conflicts_with_all = ["create_new", "keep_remote_assets"])]
+        allow_empty_assets: bool,
+        /// 기존 서재 연결 대신 지정한 리소스 ID에 직접 인플레이스 반영 후 연결
+        #[arg(long, value_name = "ID", conflicts_with = "create_new")]
+        target_id: Option<String>,
+        /// 선택적 리비전 충돌 검사 (생략 시 최신 서재 리비전 위로 즉시 인플레이스 반영)
+        #[arg(long, value_name = "REV", conflicts_with_all = ["create_new", "watch"])]
+        expected_revision: Option<i64>,
         /// 신규 Uimori 등록 시 콘텐츠 종류 지정 (bot, persona, module)
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
@@ -505,9 +532,13 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
         base_url: req.base_url.clone(),
         access_token: req.access_token.clone(),
         create_chat: false,
+        create_new: false,
         force_rehash: req.force_rehash,
         keep_remote_assets: req.keep_remote_assets,
+        allow_empty_assets: req.allow_empty_assets,
         content_kind: req.content_kind.clone(),
+        target_id: None,
+        expected_revision: None,
     };
 
     loop {
@@ -971,6 +1002,9 @@ fn main() -> ExitCode {
             watch,
             force_rehash,
             keep_remote_assets,
+            allow_empty_assets,
+            target_id,
+            expected_revision,
             kind,
             ..
         } => {
@@ -980,9 +1014,13 @@ fn main() -> ExitCode {
                 base_url,
                 access_token: token,
                 create_chat: !no_chat,
+                create_new,
                 force_rehash,
                 keep_remote_assets,
+                allow_empty_assets,
                 content_kind: kind,
+                target_id,
+                expected_revision,
             };
             if create_new {
                 push_to_uimori_as_new(&workspace_dir, &req)

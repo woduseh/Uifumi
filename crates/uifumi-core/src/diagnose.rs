@@ -368,6 +368,42 @@ fn is_valid_uimori_ref_image_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
 }
 
+fn is_internal_uimori_ref_image_id(ref_id: &str) -> bool {
+    ref_id
+        .strip_prefix("image-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        || ref_id
+            .strip_prefix("img-")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_valid_uimori_crop_rect(val: &serde_json::Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.len() != 4 || obj.keys().any(|k| !matches!(k.as_str(), "x" | "y" | "w" | "h")) {
+        return false;
+    }
+    let (Some(x), Some(y), Some(w), Some(h)) = (
+        obj.get("x").and_then(|v| v.as_f64()),
+        obj.get("y").and_then(|v| v.as_f64()),
+        obj.get("w").and_then(|v| v.as_f64()),
+        obj.get("h").and_then(|v| v.as_f64()),
+    ) else {
+        return false;
+    };
+    x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && x >= 0.0
+        && y >= 0.0
+        && w > 0.01
+        && h > 0.01
+        && x + w <= 1.0001
+        && y + h <= 1.0001
+}
+
 fn check_illustration_profiles(
     profiles: &[serde_json::Value],
     asset_keys: &HashSet<String>,
@@ -487,7 +523,7 @@ fn check_illustration_profiles(
         }
 
         match obj.get("appearance").and_then(|v| v.as_str()) {
-            Some(s) if !s.trim().is_empty() && s.chars().count() <= 2000 => {}
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 4000 => {}
             _ => findings.push(DiagnosticFinding {
                 section: "illustration_profiles".into(),
                 code: "illustration-profiles.invalid-schema".into(),
@@ -496,7 +532,7 @@ fn check_illustration_profiles(
                 line: 1,
                 column: 1,
                 message: format!(
-                    "인물 '{}'([{idx}])의 'appearance'(1..=2000자)가 비어 있거나 잘못되었습니다.",
+                    "인물 '{}'([{idx}])의 'appearance'(1..=4000자)가 비어 있거나 잘못되었습니다.",
                     pid
                 ),
             }),
@@ -525,10 +561,7 @@ fn check_illustration_profiles(
         if let Some(ref_val) = obj.get("referenceImageId") {
             match ref_val.as_str() {
                 Some(ref_id) if is_valid_uimori_ref_image_id(ref_id) => {
-                    let is_internal_id = ref_id
-                        .strip_prefix("image-")
-                        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
-                    if !is_internal_id && !asset_keys.contains(ref_id) {
+                    if !is_internal_uimori_ref_image_id(ref_id) && !asset_keys.contains(ref_id) {
                         findings.push(DiagnosticFinding {
                             section: "illustration_profiles".into(),
                             code: "illustration-profiles.missing-reference-image".into(),
@@ -555,6 +588,23 @@ fn check_illustration_profiles(
                         pid
                     ),
                 }),
+            }
+        }
+
+        if let Some(crop_val) = obj.get("referenceCrop") {
+            if !is_valid_uimori_crop_rect(crop_val) {
+                findings.push(DiagnosticFinding {
+                    section: "illustration_profiles".into(),
+                    code: "illustration-profiles.invalid-schema".into(),
+                    severity: Severity::Error,
+                    file: FILE_LABEL.into(),
+                    line: 1,
+                    column: 1,
+                    message: format!(
+                        "인물 '{}'([{idx}])의 'referenceCrop'은 0..=1 범위의 정규화 영역 {{x, y, w, h}}여야 합니다.",
+                        pid
+                    ),
+                });
             }
         }
 
@@ -628,7 +678,7 @@ fn check_illustration_profiles(
                 let prompt_ok = slot
                     .get("prompt")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|s| s.chars().count() <= 1000);
+                    .is_some_and(|s| s.chars().count() <= 2000);
                 if !oid_ok || !label_ok || !prompt_ok {
                     findings.push(DiagnosticFinding {
                         section: "illustration_profiles".into(),
@@ -638,10 +688,79 @@ fn check_illustration_profiles(
                         line: 1,
                         column: 1,
                         message: format!(
-                            "인물 '{}'의 outfits[{oidx}]에는 고유한 id(<=100자), label(<=100자), prompt(<=1000자)가 필요합니다.",
+                            "인물 '{}'의 outfits[{oidx}]에는 고유한 id(<=100자), label(<=100자), prompt(<=2000자)가 필요합니다.",
                             pid
                         ),
                     });
+                }
+                if let Some(ref_ref) = slot.get("referenceRef") {
+                    if !ref_ref
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 300)
+                    {
+                        findings.push(DiagnosticFinding {
+                            section: "illustration_profiles".into(),
+                            code: "illustration-profiles.invalid-schema".into(),
+                            severity: Severity::Error,
+                            file: FILE_LABEL.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "인물 '{}'의 outfits[{oidx}].referenceRef는 비공백 300자 이하 문자열이어야 합니다.",
+                                pid
+                            ),
+                        });
+                    }
+                }
+                if let Some(slot_ref_img) = slot.get("referenceImageId") {
+                    match slot_ref_img.as_str() {
+                        Some(ref_id) if is_valid_uimori_ref_image_id(ref_id) => {
+                            if !is_internal_uimori_ref_image_id(ref_id)
+                                && !asset_keys.contains(ref_id)
+                            {
+                                findings.push(DiagnosticFinding {
+                                    section: "illustration_profiles".into(),
+                                    code: "illustration-profiles.missing-reference-image".into(),
+                                    severity: Severity::Warning,
+                                    file: FILE_LABEL.into(),
+                                    line: 1,
+                                    column: 1,
+                                    message: format!(
+                                        "인물 '{}'의 outfits[{oidx}].referenceImageId '{ref_id}'에 해당하는 파일이 assets/ 폴더에 없습니다.",
+                                        pid
+                                    ),
+                                });
+                            }
+                        }
+                        _ => findings.push(DiagnosticFinding {
+                            section: "illustration_profiles".into(),
+                            code: "illustration-profiles.invalid-schema".into(),
+                            severity: Severity::Error,
+                            file: FILE_LABEL.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "인물 '{}'의 outfits[{oidx}].referenceImageId 형식이 잘못되었습니다(영숫자·_·-·. 1..=64자).",
+                                pid
+                            ),
+                        }),
+                    }
+                }
+                if let Some(slot_crop) = slot.get("referenceCrop") {
+                    if !is_valid_uimori_crop_rect(slot_crop) {
+                        findings.push(DiagnosticFinding {
+                            section: "illustration_profiles".into(),
+                            code: "illustration-profiles.invalid-schema".into(),
+                            severity: Severity::Error,
+                            file: FILE_LABEL.into(),
+                            line: 1,
+                            column: 1,
+                            message: format!(
+                                "인물 '{}'의 outfits[{oidx}].referenceCrop은 0..=1 범위의 정규화 영역 {{x, y, w, h}}여야 합니다.",
+                                pid
+                            ),
+                        });
+                    }
                 }
                 if let Some(parts_val) = slot.get("parts") {
                     if let Some(parts_obj) = parts_val.as_object() {
@@ -2041,6 +2160,42 @@ mod tests {
         assert!(over_limit_rep.findings.iter().any(|f| {
             f.code == "illustration-profiles.invalid-schema" && f.message.contains("256")
         }));
+
+        let expanded_caps_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            illustration_profiles: Some(vec![serde_json::json!({
+                "id": "yujin",
+                "name": "유진",
+                "gender": "girl",
+                "appearance": "a".repeat(3800),
+                "referenceImageId": "img-a1b2c3d4e5f60718",
+                "referenceCrop": { "x": 0.1, "y": 0.05, "w": 0.8, "h": 0.9 },
+                "outfits": [{
+                    "id": "coat",
+                    "label": "겨울 코트",
+                    "prompt": "b".repeat(1800),
+                    "referenceRef": "coat_ref",
+                    "referenceImageId": "img-1122334455667788",
+                    "referenceCrop": { "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0 }
+                }]
+            })]),
+            ..Default::default()
+        };
+        let expanded_rep = diagnose_document(&expanded_caps_doc);
+        assert!(expanded_rep.ok, "findings={:?}", expanded_rep.findings);
+        assert_eq!(expanded_rep.warning_count, 0);
+
+        let bad_crop_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            illustration_profiles: Some(vec![serde_json::json!({
+                "id": "yujin",
+                "name": "유진",
+                "appearance": "short hair",
+                "referenceCrop": { "x": 0.5, "y": 0.5, "w": 0.8, "h": 0.5 }
+            })]),
+            ..Default::default()
+        };
+        assert!(!diagnose_document(&bad_crop_doc).ok);
     }
 
     #[test]
