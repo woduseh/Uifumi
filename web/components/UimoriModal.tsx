@@ -73,8 +73,8 @@ export function UimoriModal({
       }
     >
       <p style={{ margin: 0, color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
-        실행 중인 Uimori 서버 주소를 연결하면 최초 반영 이후부터 동일 항목에 에셋 재업로드 없이
-        인플레이스 고속 동기화됩니다. (단축키 <kbd>Ctrl+Shift+E</kbd>)
+        실행 중인 Uimori 서버 주소를 연결하면 Risu 항목(.charx/.risum/.risup)이 최초 반영 이후부터
+        에셋 재업로드 없이 인플레이스 고속 동기화됩니다. (단축키 <kbd>Ctrl+Shift+E</kbd>)
       </p>
 
       {link && (

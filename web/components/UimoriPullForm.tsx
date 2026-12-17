@@ -49,6 +49,7 @@ export function UimoriPullForm({
   const [libLoading, setLibLoading] = useState(false);
   const [libError, setLibError] = useState<string | null>(null);
   const [libItems, setLibItems] = useState<UimoriLibraryItem[]>([]);
+  const [libLoaded, setLibLoaded] = useState(false);
   const [libFilter, setLibFilter] = useState('');
 
   const filteredLib = useMemo(() => {
@@ -68,6 +69,7 @@ export function UimoriPullForm({
         token.trim() || undefined,
       );
       setLibItems(items);
+      setLibLoaded(true);
       if (items.length > 0 && !selectedItem) {
         const first = items[0];
         onSelectItem(first);
@@ -173,6 +175,10 @@ export function UimoriPullForm({
               </button>
             ))}
           </div>
+          <p style={{ margin: 0, color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
+            Risu 항목(.charx/.risum/.risup)만 표시됩니다. Uimori 네이티브 작품·창작 프리셋은 Uimori
+            스튜디오 또는 uikobo에서 편집해 주세요.
+          </p>
         </>
       )}
 
@@ -213,8 +219,9 @@ export function UimoriPullForm({
 
       {!libLoading && !libError && libItems.length === 0 && !selectedItem && (
         <p style={{ margin: 0, color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
-          [서재 불러오기]를 누르면 실행 중인 Uimori의 봇·모듈·프리셋을 가져와 Live Link가 연결된
-          공방으로 바로 열 수 있습니다.
+          {libLoaded
+            ? '가져올 수 있는 Risu 항목(.charx/.risum/.risup)이 없습니다. Uimori 네이티브 작품·창작 프리셋은 Uimori 스튜디오 또는 uikobo에서 편집해 주세요.'
+            : '[서재 불러오기]를 누르면 실행 중인 Uimori의 Risu 봇·모듈·프리셋(.charx/.risum/.risup)을 가져와 Live Link 공방으로 바로 열 수 있습니다. Uimori 네이티브 작품·창작 프리셋은 Uimori 스튜디오 또는 uikobo에서 편집해 주세요.'}
         </p>
       )}
     </>

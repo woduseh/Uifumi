@@ -24,6 +24,7 @@ const apiMocks = vi.hoisted(() => ({
   patchWorkspace: vi.fn(),
   packWorkspace: vi.fn(),
   pushToUimori: vi.fn(),
+  listUimoriLibrary: vi.fn(),
   getUimoriLink: vi.fn(),
   isTauriRuntime: vi.fn(() => false),
   onCloseRequested: vi.fn(),
@@ -56,6 +57,7 @@ vi.mock('../../lib/api', async (importOriginal) => {
     patchWorkspace: apiMocks.patchWorkspace,
     packWorkspace: apiMocks.packWorkspace,
     pushToUimori: apiMocks.pushToUimori,
+    listUimoriLibrary: apiMocks.listUimoriLibrary,
     getUimoriLink: apiMocks.getUimoriLink,
     isTauriRuntime: apiMocks.isTauriRuntime,
     diagnoseWorkspace: apiMocks.diagnoseWorkspace,
@@ -76,6 +78,7 @@ import { ErrorBoundary } from '../ErrorBoundary';
 import { Modal } from '../Modal';
 import { RisupStudio } from '../RisupStudio';
 import { Select } from '../Select';
+import { UimoriPullForm } from '../UimoriPullForm';
 
 function makeRisupDoc(): WorkspaceDocument {
   return {
@@ -622,4 +625,60 @@ describe('Studio hardening UI components & hooks', () => {
       );
     },
   );
+
+  it('UimoriPullForm clarifies Risu-only scope in initial, populated, and empty-loaded states', async () => {
+    const props = {
+      nativeDialog: false,
+      url: 'http://127.0.0.1:4310',
+      token: '',
+      selectedItem: null,
+      pullDir: '',
+      onChangeUrl: vi.fn(),
+      onChangeToken: vi.fn(),
+      onSelectItem: vi.fn(),
+      onChangePullDir: vi.fn(),
+      onBrowseDir: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(<UimoriPullForm {...props} />);
+    });
+    expect(container.textContent).toContain('.charx/.risum/.risup');
+    expect(container.textContent).toContain('네이티브 작품·창작 프리셋');
+
+    const loadButton = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('서재 불러오기'),
+    );
+    expect(loadButton).toBeDefined();
+
+    // Empty fetch (e.g. Uimori library only contains Native Works / Native Creative Presets)
+    apiMocks.listUimoriLibrary.mockResolvedValueOnce([]);
+    await act(async () => {
+      loadButton?.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain(
+      '가져올 수 있는 Risu 항목(.charx/.risum/.risup)이 없습니다',
+    );
+    expect(container.textContent).toContain('uikobo');
+
+    // Populated fetch with Risu items still keeps the Risu-only boundary note visible
+    apiMocks.listUimoriLibrary.mockResolvedValueOnce([
+      {
+        resource_kind: 'content',
+        artifact_kind: 'charx',
+        id: 'bot_1',
+        revision: 2,
+        title: 'RisuBot',
+        subtitle: 'bot',
+      },
+    ]);
+    await act(async () => {
+      loadButton?.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('RisuBot');
+    expect(container.textContent).toContain('Risu 항목(.charx/.risum/.risup)만 표시됩니다');
+    expect(container.textContent).toContain('네이티브 작품·창작 프리셋');
+  });
 });
