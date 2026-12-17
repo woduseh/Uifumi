@@ -123,12 +123,14 @@ fn occupied_targets_are_protected_and_explicit_replacement_keeps_a_separate_back
 }
 
 #[test]
-fn stale_or_missing_remote_never_falls_back_to_create_or_rebases_local_edits() {
+fn missing_remote_never_falls_back_to_create_and_ahead_remote_syncs_frictionlessly_unless_cas_requested(
+) {
     for (kind, resource) in [
         (ArtifactKind::Charx, "content"),
         (ArtifactKind::Risup, "prompt-preset"),
     ] {
-        for status in [200, 404] {
+        // 1) Missing remote (404) must fail cleanly without falling back to creating a duplicate item
+        {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path();
             init_workspace(dir, kind, "Local").unwrap();
@@ -150,11 +152,8 @@ fn stale_or_missing_remote_never_falls_back_to_create_or_rebases_local_edits() {
                     .unwrap()
                     .unwrap();
                 assert_eq!(req.url(), format!("/api/resources/{resource}/original"));
-                let item = json!({"id":"original", "revision":8,"kind":"bot","package":{"nativeRisu":{"card":{}}},"program":{"nativeRisuPreset":{}}});
-                req.respond(
-                    tiny_http::Response::from_string(item.to_string()).with_status_code(status),
-                )
-                .unwrap();
+                req.respond(tiny_http::Response::from_string(r#"{"code":"NOT_FOUND"}"#).with_status_code(404))
+                    .unwrap();
                 server
             });
             let output = cli()
@@ -167,15 +166,106 @@ fn stale_or_missing_remote_never_falls_back_to_create_or_rebases_local_edits() {
             assert!(!output.status.success());
             assert!(server.try_recv().unwrap().is_none());
             let err = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                err.contains(if status == 404 {
-                    "404"
-                } else {
-                    "r7, 서재 r8"
-                }),
-                "{err}"
-            );
+            assert!(err.contains("404"), "{err}");
             assert_eq!(fs::read(path).unwrap(), original);
+        }
+
+        // 2) Ahead remote (r8 while local link had r7): explicit --expected-revision 7 rejects,
+        //    while default frictionless push updates cleanly on top of r8 -> r9.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            init_workspace(dir, kind, "Local").unwrap();
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr());
+            link(dir, url.clone(), resource);
+            let path = dir.join(".uifumi/uimori-link.json");
+            let original = fs::read(&path).unwrap();
+            let worker = thread::spawn(move || {
+                // First CLI call (--expected-revision 7): session + GET (stops before save)
+                let req = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.url(), "/api/session");
+                req.respond(tiny_http::Response::from_string(r#"{"required":false}"#))
+                    .unwrap();
+                let req = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.url(), format!("/api/resources/{resource}/original"));
+                let item = json!({
+                    "id": "original",
+                    "revision": 8,
+                    "kind": "bot",
+                    "role": "main",
+                    "package": { "version": 2, "nativeRisu": { "version": 1, "card": {}, "assets": [] } },
+                    "program": { "version": 1, "nativeRisuPreset": { "version": 1, "preset": {} } },
+                    "values": {}
+                });
+                req.respond(tiny_http::Response::from_string(item.to_string()))
+                    .unwrap();
+
+                // Second CLI call (default frictionless): session + GET + POST /api/resources/save
+                let req = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.url(), "/api/session");
+                req.respond(tiny_http::Response::from_string(r#"{"required":false}"#))
+                    .unwrap();
+                let req = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.url(), format!("/api/resources/{resource}/original"));
+                req.respond(tiny_http::Response::from_string(item.to_string()))
+                    .unwrap();
+                let mut save_req = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(save_req.url(), "/api/resources/save");
+                let mut body = Vec::new();
+                let _ = save_req.as_reader().read_to_end(&mut body);
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(parsed["expectedRevision"], 8);
+                save_req
+                    .respond(tiny_http::Response::from_string(
+                        r#"{"saved":{"id":"original","revision":9},"created":false}"#,
+                    ))
+                    .unwrap();
+                server
+            });
+
+            let cas_blocked = cli()
+                .arg("push-uimori")
+                .arg(dir)
+                .args(["--url", &url, "--expected-revision", "7"])
+                .output()
+                .unwrap();
+            assert!(!cas_blocked.status.success());
+            let err = String::from_utf8_lossy(&cas_blocked.stderr);
+            assert!(err.contains("r7, 서재 r8"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), original);
+
+            let frictionless_ok = cli()
+                .arg("push-uimori")
+                .arg(dir)
+                .args(["--url", &url])
+                .output()
+                .unwrap();
+            let server = worker.join().unwrap();
+            assert!(
+                frictionless_ok.status.success(),
+                "{}",
+                String::from_utf8_lossy(&frictionless_ok.stderr)
+            );
+            assert!(server.try_recv().unwrap().is_none());
+            let out: Value = serde_json::from_slice(&frictionless_ok.stdout).unwrap();
+            assert_eq!(out["synced_in_place"], true);
+            assert_eq!(out["revision"], 9);
         }
     }
 }

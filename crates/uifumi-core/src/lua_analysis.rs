@@ -302,27 +302,30 @@ fn is_risu_callback_name(name: &str) -> bool {
 fn is_blocked_uimori_global(name: &str) -> bool {
     matches!(
         name,
-        "sleep"
-            | "request"
+        "request"
             | "generateImage"
             | "similarity"
-            | "getCharacterImage"
-            | "getPersonaImage"
             | "setName"
             | "setDescription"
             | "setCharacterFirstMessage"
             | "setBackgroundEmbedding"
-            | "loadLoreBooks"
-            | "upsertLocalLoreBook"
-            | "log"
-            | "logMain"
     )
 }
 
 fn is_promise_api(name: &str) -> bool {
     matches!(
         name,
-        "alertInput" | "alertSelect" | "alertConfirm" | "getTokens" | "hash" | "simpleLLM"
+        "alertInput"
+            | "alertSelect"
+            | "alertConfirm"
+            | "getTokens"
+            | "hash"
+            | "simpleLLM"
+            | "loadLoreBooks"
+            | "upsertLocalLoreBook"
+            | "getCharacterImage"
+            | "getPersonaImage"
+            | "sleep"
     )
 }
 
@@ -339,6 +342,12 @@ fn is_editdisplay_forbidden_api(name: &str) -> bool {
             | "LLM"
             | "axLLM"
             | "simpleLLM"
+            | "upsertLocalLoreBook"
+            | "alertNormal"
+            | "alertError"
+            | "alertInput"
+            | "alertSelect"
+            | "alertConfirm"
     )
 }
 
@@ -1307,34 +1316,38 @@ local json = require("json")
 local clock, date = os.time, os.date
 local year = os.date("%Y", clock())
 math.randomseed(os.time())
-local function log(msg)
-  return msg
-end
-log("safe local shadow")
+log("supported uimori noop log")
+logMain("supported uimori noop logMain")
 local prev_out = _G.onOutput
 function onOutput(id)
   if prev_out then prev_out(id) end
+  sleep(id, 50):await()
+  local books = loadLoreBooks(id, 0):await()
+  upsertLocalLoreBook(id, "memo", "saved"):await()
+  local img = getCharacterImage(id):await()
+  local pimg = getPersonaImage(id):await()
   local ok = alertConfirm(
     id,
     "Proceed?"
   ):await()
-  return ok
+  return ok or books or img or pimg
 end
 "#;
         let clean_rep = analyze_lua_detailed(shadowed_clean).unwrap();
         assert!(
             clean_rep.lints.is_empty(),
-            "expected zero lints for clean chained/shadowed Lua, got: {:?}",
+            "expected zero lints for clean chained/Uimori-supported Lua, got: {:?}",
             clean_rep.lints
         );
 
         let buggy = r#"
 local http = require("http")
-log("blocked")
+request("https://evil.example")
 print("missing")
 function onStart(id)
   local r = LLM(id, build_prompt(id)):await()
   alertConfirm(id, "no await")
+  loadLoreBooks(id, 0)
   return r
 end
 local function named_display(id, text)
@@ -1344,6 +1357,7 @@ end
 listenEdit("editDisplay", named_display)
 listenEdit("editDisplay", async(function(id, text)
   addChat(id, "assistant", "bad")
+  alertNormal(id, "bad display interaction")
   return text
 end))
 "#;
@@ -1352,7 +1366,7 @@ end))
         assert_eq!(
             codes.iter().filter(|&&c| c == "lua.blocked-uimori-api").count(),
             2,
-            "require(http), log(): {:?}",
+            "require(http), request(): {:?}",
             rep.lints
         );
         assert_eq!(
@@ -1375,14 +1389,14 @@ end))
         );
         assert_eq!(
             codes.iter().filter(|&&c| c == "lua.missing-await-promise").count(),
-            1,
-            "alertConfirm without :await(): {:?}",
+            2,
+            "alertConfirm + loadLoreBooks without :await(): {:?}",
             rep.lints
         );
         assert_eq!(
             codes.iter().filter(|&&c| c == "lua.editdisplay-mutation").count(),
-            2,
-            "named + inline async editDisplay mutation: {:?}",
+            3,
+            "named + inline async editDisplay mutation + alertNormal: {:?}",
             rep.lints
         );
     }

@@ -633,12 +633,12 @@ fn expand_js_replacement<'t, C: CapturesAccess<'t>>(
     out
 }
 
-const MAX_REGEX_REPLACE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REGEX_REPLACE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 fn max_replace_budget(input_len: usize) -> usize {
     input_len
         .saturating_mul(16)
-        .clamp(MAX_REGEX_REPLACE_OUTPUT_BYTES, 16 * 1024 * 1024)
+        .clamp(MAX_REGEX_REPLACE_OUTPUT_BYTES, 64 * 1024 * 1024)
 }
 
 fn replace_js_style_fast(
@@ -1447,6 +1447,7 @@ pub(crate) fn simulate_turn(
                     user_message: &req.message,
                     input_text: &before_text,
                     user_name: &req.user_name,
+                    persona,
                     chat_history: &req.chat_history,
                 },
                 vars,

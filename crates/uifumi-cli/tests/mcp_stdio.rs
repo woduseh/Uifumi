@@ -318,6 +318,45 @@ fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
     assert_eq!(pack_sc["items"][0]["ok"], json!(true));
     assert_eq!(pack_sc["items"][1]["ok"], json!(false));
 
+    // 6b. Pack dry_run + unpack workspace_dir alias ergonomics
+    let dry_out = root.join("dry-run.charx");
+    let pack_dry = mcp.call_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 131,
+        "method": "tools/call",
+        "params": {
+            "name": "risu_pack",
+            "arguments": {
+                "action": "pack",
+                "workspace_dir": ws.to_string_lossy(),
+                "output_path": dry_out.to_string_lossy(),
+                "dry_run": true
+            }
+        }
+    }));
+    assert_eq!(pack_dry["result"]["structuredContent"]["dry_run"], json!(true));
+    assert!(!dry_out.exists(), "dry_run pack must not write output archive");
+
+    let unpack_alias_dir = root.join("unpacked-via-workspace-dir-alias");
+    let unpack_alias = mcp.call_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 132,
+        "method": "tools/call",
+        "params": {
+            "name": "risu_unpack",
+            "arguments": {
+                "action": "unpack",
+                "source_path": root.join("ok.charx").to_string_lossy(),
+                "workspace_dir": unpack_alias_dir.to_string_lossy()
+            }
+        }
+    }));
+    assert_eq!(
+        unpack_alias["result"]["structuredContent"]["name"],
+        json!("StdioBot")
+    );
+    assert!(unpack_alias_dir.join("uifumi.yaml").is_file());
+
     // 7. Protocol errors: unknown tool (-32602), unknown arg field (isError), malformed JSON (-32700)
     let unknown_tool = mcp.call_raw(&json!({
         "jsonrpc": "2.0",

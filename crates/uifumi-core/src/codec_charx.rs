@@ -20,11 +20,11 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const ZIP_LOCAL_HEADER: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-const MAX_CHARX_ENTRIES: usize = 10_000;
+const MAX_CHARX_ENTRIES: usize = 65_536;
 const MAX_CHARX_JSON_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CHARX_RISUM_BYTES: usize = 128 * 1024 * 1024;
-const MAX_CHARX_ASSET_BYTES: usize = 128 * 1024 * 1024;
-const MAX_CHARX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_CHARX_RISUM_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CHARX_ASSET_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CHARX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_PREALLOC_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]

@@ -26,12 +26,12 @@ use crate::{
     store::notify_studio_workspace_changed,
     test_runner::{discover_test_suites, run_workspace_tests, TestScenario},
     uimori::{
-        get_uimori_link, list_uimori_library, pull_from_uimori, push_to_uimori, UimoriPullRequest,
-        UimoriPushRequest,
+        get_uimori_link, list_uimori_library, preview_push_to_uimori, pull_from_uimori,
+        push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
     workspace::{
-        init_workspace, load_workspace, pack_from_dir, summarize,
-        unpack_to_dir, ArtifactKind, RegexItem,
+        init_workspace, load_workspace, pack_from_dir, pack_to_bytes, summarize, unpack_to_dir,
+        ArtifactKind, RegexItem,
     },
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -434,6 +434,8 @@ pub struct UnpackOpRequest {
     pub resource_kind: Option<String>,
     #[serde(default)]
     pub target_id: Option<String>,
+    #[serde(default)]
+    pub uimori_id: Option<String>,
 }
 
 pub fn execute_unpack_op<F>(req: UnpackOpRequest, resolve_auth: F) -> Result<Value, String>
@@ -443,7 +445,13 @@ where
     match req.action.as_str() {
         "unpack" => {
             let src = Path::new(require_non_empty(req.source_path.as_deref(), "source_path")?);
-            let dst = Path::new(require_non_empty(req.target_dir.as_deref(), "target_dir")?);
+            let dst_str = req
+                .target_dir
+                .as_deref()
+                .or(req.workspace_dir.as_deref())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "필수 인자가 누락되었습니다: target_dir".to_string())?;
+            let dst = Path::new(dst_str);
             if !src.is_file() {
                 return Err(format!(
                     "원본 아카이브 파일을 찾을 수 없습니다: {}",
@@ -537,7 +545,13 @@ where
                 .or(req.workspace_dir.as_deref())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "필수 인자가 누락되었습니다: target_dir".to_string())?;
-            let target_id = require_non_empty(req.target_id.as_deref(), "target_id")?.to_string();
+            let target_id = req
+                .target_id
+                .as_deref()
+                .or(req.uimori_id.as_deref())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "필수 인자가 누락되었습니다: target_id".to_string())?
+                .to_string();
             let resource_kind = req
                 .resource_kind
                 .unwrap_or_else(|| "content".to_string());
@@ -608,11 +622,21 @@ pub struct PackOpRequest {
     #[serde(default)]
     pub create_chat: bool,
     #[serde(default)]
+    pub create_new: bool,
+    #[serde(default)]
     pub force_rehash: bool,
     #[serde(default)]
     pub keep_remote_assets: bool,
     #[serde(default)]
+    pub allow_empty_assets: bool,
+    #[serde(default)]
     pub content_kind: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 pub fn execute_pack_op<F>(req: PackOpRequest, resolve_auth: F) -> Result<Value, String>
@@ -639,6 +663,32 @@ where
                 let mut succeeded = 0usize;
                 let mut failed = 0usize;
                 for (ws, dst) in pairs {
+                    if req.dry_run {
+                        match pack_to_bytes(&ws) {
+                            Ok((_, kind, bytes)) => {
+                                succeeded += 1;
+                                results.push(json!({
+                                    "ok": true,
+                                    "dry_run": true,
+                                    "kind": kind,
+                                    "workspace_dir": ws.display().to_string(),
+                                    "output_path": dst.display().to_string(),
+                                    "byte_size": bytes.len()
+                                }));
+                            }
+                            Err(err) => {
+                                failed += 1;
+                                results.push(json!({
+                                    "ok": false,
+                                    "dry_run": true,
+                                    "workspace_dir": ws.display().to_string(),
+                                    "output_path": dst.display().to_string(),
+                                    "error": err.to_string()
+                                }));
+                            }
+                        }
+                        continue;
+                    }
                     match pack_from_dir(&ws, &dst) {
                         Ok(report) => {
                             succeeded += 1;
@@ -662,6 +712,7 @@ where
                 }
                 Ok(json!({
                     "ok": failed == 0,
+                    "dry_run": req.dry_run,
                     "count": results.len(),
                     "succeeded": succeeded,
                     "failed": failed,
@@ -670,6 +721,16 @@ where
             } else {
                 let ws = Path::new(require_non_empty(req.workspace_dir.as_deref(), "workspace_dir")?);
                 let dst = Path::new(require_non_empty(req.output_path.as_deref(), "output_path")?);
+                if req.dry_run {
+                    let (_, kind, bytes) = pack_to_bytes(ws).map_err(|e| e.to_string())?;
+                    return Ok(json!({
+                        "dry_run": true,
+                        "kind": kind,
+                        "workspace_dir": ws.display().to_string(),
+                        "output_path": dst.display().to_string(),
+                        "byte_size": bytes.len()
+                    }));
+                }
                 let out = pack_from_dir(ws, dst).map_err(|e| e.to_string())?;
                 serde_json::to_value(out).map_err(|e| e.to_string())
             }
@@ -684,9 +745,13 @@ where
                 base_url,
                 access_token,
                 create_chat: req.create_chat,
+                create_new: req.create_new,
                 force_rehash: req.force_rehash,
                 keep_remote_assets: req.keep_remote_assets,
+                allow_empty_assets: req.allow_empty_assets,
                 content_kind: req.content_kind,
+                target_id: req.target_id,
+                expected_revision: req.expected_revision,
             };
             let batch_dirs: Vec<&str> = req
                 .workspace_dirs
@@ -695,13 +760,48 @@ where
                 .filter(|s| !s.is_empty())
                 .collect();
             if !batch_dirs.is_empty() {
+                if push_req
+                    .target_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && batch_dirs.len() > 1
+                {
+                    return Err("배치 uimori_push(2개 이상 공방)에는 단일 target_id를 함께 지정할 수 없습니다.".into());
+                }
                 let mut results = Vec::with_capacity(batch_dirs.len());
                 let mut succeeded = 0usize;
                 let mut failed = 0usize;
                 for dir_str in batch_dirs {
-                    match push_to_uimori(Path::new(dir_str), &push_req) {
+                    let ws = Path::new(dir_str);
+                    if req.dry_run {
+                        match preview_push_to_uimori(ws, &push_req) {
+                            Ok(mut val) => {
+                                succeeded += 1;
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert("ok".into(), Value::Bool(true));
+                                    obj.insert("workspace_dir".into(), json!(dir_str));
+                                }
+                                results.push(val);
+                            }
+                            Err(err) => {
+                                failed += 1;
+                                results.push(json!({
+                                    "ok": false,
+                                    "dry_run": true,
+                                    "workspace_dir": dir_str,
+                                    "error": err.to_string()
+                                }));
+                            }
+                        }
+                        continue;
+                    }
+                    match push_to_uimori(ws, &push_req) {
                         Ok(report) => {
                             succeeded += 1;
+                            notify_studio_workspace_changed(
+                                ws,
+                                &[".uifumi/uimori-link.json".to_string()],
+                            );
                             let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
                             if let Some(obj) = val.as_object_mut() {
                                 obj.insert("ok".into(), Value::Bool(true));
@@ -721,6 +821,7 @@ where
                 }
                 Ok(json!({
                     "ok": failed == 0,
+                    "dry_run": req.dry_run,
                     "count": results.len(),
                     "succeeded": succeeded,
                     "failed": failed,
@@ -728,7 +829,11 @@ where
                 }))
             } else {
                 let ws = Path::new(require_non_empty(req.workspace_dir.as_deref(), "workspace_dir")?);
+                if req.dry_run {
+                    return preview_push_to_uimori(ws, &push_req).map_err(|e| e.to_string());
+                }
                 let out = push_to_uimori(ws, &push_req).map_err(|e| e.to_string())?;
+                notify_studio_workspace_changed(ws, &[".uifumi/uimori-link.json".to_string()]);
                 serde_json::to_value(out).map_err(|e| e.to_string())
             }
         }

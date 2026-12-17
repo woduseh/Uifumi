@@ -247,7 +247,9 @@ fn sync_content_assets_in_place(
 
     for entry in existing_native_assets {
         if is_embedded_module_uri(&entry.uri) {
-            preserved_embedded.push(entry);
+            if !doc.assets.is_empty() {
+                preserved_embedded.push(entry);
+            }
             continue;
         }
         if let Some(local_path) = resolve_local_asset_path(&entry.uri) {
@@ -385,7 +387,7 @@ fn sync_content_assets_in_place(
                                 match resp
                                     .into_body()
                                     .with_config()
-                                    .limit(64 * 1024 * 1024)
+                                    .limit(128 * 1024 * 1024)
                                     .read_to_vec()
                                 {
                                     Ok(body) => {
@@ -838,6 +840,8 @@ pub(super) fn sync_content_in_place(
     current_hashes: &BTreeMap<String, String>,
     current_stats: &BTreeMap<String, AssetStatEntry>,
     keep_remote_assets: bool,
+    allow_empty_assets: bool,
+    expected_revision: Option<i64>,
 ) -> Result<Option<UimoriPushResult>> {
     if link.resource_kind != "content" {
         return Ok(None);
@@ -847,7 +851,7 @@ pub(super) fn sync_content_in_place(
     if super::is_native_work_content(&existing) {
         return Err(super::native_work_unsupported_error(&link.target_id));
     }
-    let revision = super::checked_revision(link, &existing)?;
+    let revision = super::resolve_sync_revision(&link.target_id, expected_revision, &existing)?;
     let content_kind = existing
         .get("kind")
         .and_then(|v| v.as_str())
@@ -885,14 +889,15 @@ pub(super) fn sync_content_in_place(
                 .map(Vec::len)
                 .unwrap_or(0),
         );
-    if !keep_remote_assets && doc.assets.is_empty() && remote_asset_count > 0 {
+    if !keep_remote_assets && !allow_empty_assets && doc.assets.is_empty() && remote_asset_count > 0 {
         return Err(UifumiError::Format(format!(
-            "로컬 assets/ 폴더가 비어 있는데 원격 서재 항목({})에 에셋 {}개가 있습니다. 원격 에셋을 유지하고 코드·텍스트만 반영하려면 --keep-remote-assets 옵션을 사용하세요.",
+            "로컬 assets/ 폴더가 비어 있는데 원격 서재 항목({})에 에셋 {}개가 있습니다. 원격 에셋을 유지하려면 --keep-remote-assets(keep_remote_assets: true), 원격 에셋을 모두 비우려면 --allow-empty-assets(allow_empty_assets: true)를 사용하세요.",
             link.target_id, remote_asset_count
         )));
     }
 
-    let assets_changed = !keep_remote_assets && current_hashes != &link.asset_hashes;
+    let assets_changed =
+        !keep_remote_assets && (allow_empty_assets || current_hashes != &link.asset_hashes);
 
     if doc.kind == ArtifactKind::Charx {
         let (mut card_full, mod_full) = build_charx_doc_values(doc, raw);
@@ -908,7 +913,9 @@ pub(super) fn sync_content_in_place(
             .cloned()
             .unwrap_or_else(|| json!({}));
         if let Some(obj) = next_mod_inner.as_object_mut() {
-            if let Some(assets_val) = existing_mod_assets {
+            if allow_empty_assets && doc.assets.is_empty() {
+                obj.insert("assets".into(), json!([]));
+            } else if let Some(assets_val) = existing_mod_assets {
                 obj.insert("assets".into(), assets_val);
             } else if keep_remote_assets {
                 obj.insert("assets".into(), json!([]));
@@ -1035,9 +1042,9 @@ pub(super) fn sync_content_in_place(
     }
 
     let description_summary = if doc.kind == ArtifactKind::Charx {
-        doc.creator_notes.clone()
+        truncate_chars(&doc.creator_notes, 4000)
     } else {
-        doc.description.clone()
+        truncate_chars(&doc.description, 4000)
     };
 
     let save_payload = json!({
