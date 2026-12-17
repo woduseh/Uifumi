@@ -72,6 +72,7 @@ my-bot/
 
 - `init`, `unpack`, `pull-uimori`는 비어 있는 폴더나 새 경로를 받습니다. 기존 공방을 의도적으로 교체할 때만 `--overwrite`(MCP의 `overwrite: true`)를 사용하세요. 같은 상위 폴더의 `backup_dir`에 기존 공방 전체가 남습니다. 새 작품에 이전 서재 연결이나 에셋을 물려주지 않습니다.
 - `push-uimori`는 마지막 동기화 이후 서재가 바뀌거나 연결된 항목이 사라졌거나, 로컬 `assets/`가 비어 있는데 원격 항목에 에셋이 남아 있으면 중단합니다. 다른 폴더로 내려받아 `diff`로 비교한 뒤 최신 연결이 있는 쪽에 편집을 반영하세요. 에셋 원본이 없는 환경에서 기존 원격 에셋을 유지한 채 텍스트·스크립트·로어북·스타일만 인플레이스 반영하려면 `--keep-remote-assets`(MCP `keep_remote_assets: true`)를 사용하고, 별도 항목으로 등록하고 현재 공방을 그 항목에 연결할 때만 `--create-new`를 사용하세요.
+- Uimori v0.58+의 네이티브 작품(`format: "native-work-v1"`)과 네이티브 창작 프리셋(`programKind: "native-semantic"`)은 Risu 아카이브(`.charx`/`.risum`/`.risup`)가 아니므로 `list-uimori`·`audit --all-uimori`·Studio 서재 목록에서 자동 제외되며, 명시적인 `pull-uimori`·인플레이스 `push-uimori` 시 안내 오류와 함께 안전하게 차단됩니다. 해당 항목은 Uimori 스튜디오 또는 `uikobo` 네이티브 파이프라인에서 편집하세요.
 - `simulate --seed`는 Lua와 CBS에 재현 가능한 난수를 사용하고 시각을 2000-01-01 00시 UTC로 고정합니다. `simulate .\my-bot --cases-stdin --json`은 표준 입력의 JSON 배열(예: `[{"message":"도서관"},{"message":"정원"}]`)을 공방 한 번 로드로 처리합니다. 독립 사례별 결과를 입력 순서로 반환합니다. 상태가 이어지는 시나리오는 `test`를 사용하세요.
 
 [코드 구조와 회귀 테스트](REPO-MAP.md)
