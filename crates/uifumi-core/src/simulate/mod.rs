@@ -115,6 +115,9 @@ pub struct SimulateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable, type = "number"))]
     pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub llm_mock: Option<String>,
 }
 
 impl Default for SimulateRequest {
@@ -135,6 +138,7 @@ impl Default for SimulateRequest {
             scan_depth: None,
             enable_recursion: false,
             seed: None,
+            llm_mock: None,
         }
     }
 }
@@ -210,6 +214,8 @@ pub struct SimulateCaseOverride {
     pub enable_recursion: Option<bool>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub llm_mock: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -847,6 +853,7 @@ pub fn simulate_document_batch(
                 scan_depth: c.scan_depth.or(base_req.scan_depth),
                 enable_recursion: c.enable_recursion.unwrap_or(base_req.enable_recursion),
                 seed: c.seed.or(base_req.seed),
+                llm_mock: c.llm_mock.clone().or_else(|| base_req.llm_mock.clone()),
             };
             let label = if c.label.trim().is_empty() {
                 format!("case_{}", idx + 1)
@@ -1449,6 +1456,7 @@ pub(crate) fn simulate_turn(
                     user_name: &req.user_name,
                     persona,
                     chat_history: &req.chat_history,
+                    llm_mock: req.llm_mock.as_deref(),
                 },
                 vars,
                 &toggles,

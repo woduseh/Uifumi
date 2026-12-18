@@ -1,28 +1,32 @@
--- Uimori server/risu/risu-native-lua.ts uses xorshift64 and a UTC-only clock.
-local seed, state, now = ...
-local function nonzero(x)
-  return x == 0 and 0x9e3779b97f4a7c15 or x
+-- Uimori server/risu/risu-native-lua.ts delegates PRNG to Lua 5.4 and uses a UTC-only clock.
+local _seed, state, now = ...
+local raw_random, raw_randomseed = math.random, math.randomseed
+local rng_seeded = false
+
+local function init_rng(value)
+  if value == nil then value = state end
+  raw_randomseed(math.tointeger(value) or math.floor(tonumber(value) or 1))
+  rng_seeded = true
 end
 
-state = nonzero(state)
 function math.randomseed(value)
-  if value == nil then value = seed end
-  state = nonzero(math.tointeger(value) or math.floor(tonumber(value) or 1))
+  init_rng(value)
 end
 
 function math.random(first, last)
-  state = state ~ (state << 13)
-  state = state ~ (state >> 7)
-  state = state ~ (state << 17)
-  local u = (state >> 11) / 9007199254740992
-  if first == nil and last == nil then return u end
-  local lo, hi = 1, tonumber(first)
-  if last ~= nil then lo, hi = tonumber(first), tonumber(last) end
-  if not lo or not hi or lo ~= math.floor(lo) or hi ~= math.floor(hi)
-     or hi < lo or hi - lo > 281474976710656 then
+  if not rng_seeded then init_rng(state) end
+  if first == nil and last == nil then return raw_random() end
+  local lo, hi
+  if last == nil then
+    lo, hi = 1, math.tointeger(first)
+  else
+    lo, hi = math.tointeger(first), math.tointeger(last)
+  end
+  -- A signed subtraction can wrap for endpoints on opposite sides of zero.
+  if not lo or not hi or hi < lo or hi - lo < 0 or hi - lo > 281474976710656 then
     error("RISU_NATIVE_RANDOM_ARGUMENT", 0)
   end
-  return lo + math.floor(u * (hi - lo + 1))
+  return raw_random(lo, hi)
 end
 
 local function days(y, m, d)
@@ -72,4 +76,9 @@ os = {
   end,
 }
 
-return function() return state end
+return function()
+  if rng_seeded then
+    return raw_random(0, 0x7fffffffffffffff)
+  end
+  return state
+end

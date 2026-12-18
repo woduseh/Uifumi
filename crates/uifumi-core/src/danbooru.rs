@@ -240,7 +240,7 @@ fn fuzzy_token_hits<'a>(
 pub fn search_tags(query: &str, category: Option<&str>, limit: usize) -> Vec<DanbooruTag> {
     let raw_lower = query.trim().to_ascii_lowercase().replace(' ', "_");
     let q = raw_lower.replace('-', "_");
-    let cap = limit.clamp(1, 100);
+    let cap = limit.clamp(1, 1000);
     let idx = index();
 
     let matches_cat = |tag: &TagEntry| -> bool {

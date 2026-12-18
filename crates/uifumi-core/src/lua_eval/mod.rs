@@ -20,10 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const LUA_MEMORY_LIMIT_BYTES: usize = 192 * 1024 * 1024;
 const LUA_INSTRUCTION_STEP: u32 = 10_000;
-const LUA_MAX_INSTRUCTIONS: usize = 10_000_000;
-const LUA_WALL_TIMEOUT: Duration = Duration::from_secs(10);
+const LUA_MAX_INSTRUCTIONS: usize = 50_000_000;
+const LUA_WALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -53,6 +53,7 @@ pub(super) struct LuaHostState {
     pub toggles: BTreeMap<String, String>,
     pub messages: Vec<(String, String)>,
     pub logs: Vec<String>,
+    pub llm_mock: Option<String>,
     pub aborted: Arc<AtomicBool>,
 }
 
@@ -387,6 +388,7 @@ pub fn run_sandboxed_lua_with_history(
             user_name,
             persona: "",
             chat_history,
+            llm_mock: None,
         },
         vars,
         toggles,
@@ -401,6 +403,7 @@ pub(crate) struct LuaTurn<'a> {
     pub user_name: &'a str,
     pub persona: &'a str,
     pub chat_history: &'a [SimChatMessage],
+    pub llm_mock: Option<&'a str>,
 }
 
 pub(crate) fn run_lua_turn(
@@ -417,6 +420,7 @@ pub(crate) fn run_lua_turn(
         user_name,
         persona,
         chat_history,
+        llm_mock,
     } = turn;
     let mut messages = Vec::new();
     if !chat_history.is_empty() {
@@ -518,6 +522,7 @@ pub(crate) fn run_lua_turn(
         toggles: toggles.clone(),
         messages,
         logs: Vec::new(),
+        llm_mock: llm_mock.map(str::to_string),
         aborted: Arc::new(AtomicBool::new(false)),
     };
 
@@ -610,13 +615,13 @@ fn execute_vm_inner(
             if count > LUA_MAX_INSTRUCTIONS {
                 abort_clone.store(true, Ordering::Relaxed);
                 return Err(mlua::Error::RuntimeError(
-                    "Lua 실행 제한(10,000,000 명령어)을 초과했습니다 (무한 루프 의심)".into(),
+                    "Lua 실행 제한(50,000,000 명령어)을 초과했습니다 (무한 루프 의심)".into(),
                 ));
             }
             if started.elapsed() > LUA_WALL_TIMEOUT {
                 abort_clone.store(true, Ordering::Relaxed);
                 return Err(mlua::Error::RuntimeError(
-                    "Lua 실행 시간 제한(10초)을 초과했습니다.".into(),
+                    "Lua 실행 시간 제한(30초)을 초과했습니다.".into(),
                 ));
             }
             Ok(VmState::Continue)
@@ -755,8 +760,21 @@ function listenEdit(ev, fn)
   end
   table.insert(__callbacks[ev], fn)
 end
+local function __awaitable(v)
+  if type(v) ~= 'table' then return v end
+  return setmetatable(v, { __index = { await = function(self) return self end } })
+end
 local function __promise(v)
   return { await = function() return v end }
+end
+function LLM(id, prompt, multimodal, options)
+  return __awaitable({ success = true, result = __uifumi_model('LLM', prompt) })
+end
+function axLLM(id, prompt, multimodal, options)
+  return __awaitable({ success = true, result = __uifumi_model('axLLM', prompt) })
+end
+function simpleLLM(id, prompt)
+  return __awaitable({ success = true, result = __uifumi_model('simpleLLM', prompt) })
 end
 function sleep(id, ms) return __promise(nil) end
 function getCharacterImage(id) return __promise(__uifumi_charImage()) end
@@ -806,17 +824,26 @@ function setFullChatMain(id, value) setFullChat(id, json.decode(value)) end
 
     if let Some(ref fn_name) = hook_fn_name {
         if let Ok(func) = globals.get::<Function>(fn_name.as_str()) {
-            let arg = if norm_ev.contains("input") {
+            let arg = if norm_ev.contains("input")
+                || (matches!(norm_ev.as_str(), "button" | "form") && !user_message.is_empty())
+            {
                 user_message
             } else {
                 current_text.as_str()
             };
-            if norm_ev == "form" {
+            let ret = if norm_ev == "form" {
                 func.call::<LuaValue>((trigger_id, arg, "{}"))
-                    .map_err(|e| format!("[{fn_name}] {e}"))?;
+                    .map_err(|e| format!("[{fn_name}] {e}"))?
             } else {
                 func.call::<LuaValue>((trigger_id, arg))
-                    .map_err(|e| format!("[{fn_name}] {e}"))?;
+                    .map_err(|e| format!("[{fn_name}] {e}"))?
+            };
+            if matches!(ret, LuaValue::Boolean(false)) {
+                if let Ok(mut g) = host_api::state_mut(lua) {
+                    if g.logs.len() < 1_000 {
+                        g.logs.push("[effect] stopChat".into());
+                    }
+                }
             }
         }
     }

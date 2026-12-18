@@ -1,10 +1,11 @@
 use crate::{
     assets::{
         analyze_asset_wizard, apply_asset_wizard, delete_workspace_asset,
-        delete_workspace_assets_batch, get_or_create_thumbnail, import_asset_files_with_options,
-        list_workspace_assets, optimize_assets_webp_with_options, preview_optimize_assets_webp,
+        delete_workspace_assets_batch, get_or_create_thumbnail, import_asset_bytes_with_options,
+        import_asset_files_with_options, list_workspace_assets,
+        optimize_assets_webp_with_options, preview_optimize_assets_webp, read_asset_original,
         rename_workspace_asset, rename_workspace_assets_batch, validate_asset_subdir,
-        ASSET_OUTPUT_END, ASSET_OUTPUT_START,
+        UploadedAssetBytes, ASSET_OUTPUT_END, ASSET_OUTPUT_START,
     },
     cbs::Severity,
     codec_charx::sanitize_rel_path,
@@ -436,6 +437,8 @@ pub struct UnpackOpRequest {
     pub target_id: Option<String>,
     #[serde(default)]
     pub uimori_id: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 pub fn execute_unpack_op<F>(req: UnpackOpRequest, resolve_auth: F) -> Result<Value, String>
@@ -530,10 +533,28 @@ where
                 req.access_token.as_deref(),
                 req.token_env.as_deref(),
             );
-            let items =
+            let mut items =
                 list_uimori_library(&base_url, token.as_deref()).map_err(|e| e.to_string())?;
+            let total_count = items.len();
+            if let Some(kind_filter) = req
+                .resource_kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                items.retain(|i| i.resource_kind.eq_ignore_ascii_case(kind_filter));
+            }
+            if let Some(q) = req.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let needle = q.to_ascii_lowercase();
+                items.retain(|i| {
+                    i.title.to_ascii_lowercase().contains(&needle)
+                        || i.id.to_ascii_lowercase().contains(&needle)
+                        || i.subtitle.to_ascii_lowercase().contains(&needle)
+                });
+            }
             Ok(json!({
                 "base_url": base_url,
+                "total_count": total_count,
                 "count": items.len(),
                 "items": items
             }))
@@ -554,7 +575,11 @@ where
                 .to_string();
             let resource_kind = req
                 .resource_kind
-                .unwrap_or_else(|| "content".to_string());
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto")
+                .to_string();
             let (base_url, access_token) = resolve_auth(
                 req.base_url.as_deref(),
                 req.access_token.as_deref(),
@@ -633,6 +658,8 @@ pub struct PackOpRequest {
     pub content_kind: Option<String>,
     #[serde(default)]
     pub target_id: Option<String>,
+    #[serde(default)]
+    pub uimori_id: Option<String>,
     #[serde(default)]
     pub expected_revision: Option<i64>,
     #[serde(default)]
@@ -750,7 +777,7 @@ where
                 keep_remote_assets: req.keep_remote_assets,
                 allow_empty_assets: req.allow_empty_assets,
                 content_kind: req.content_kind,
-                target_id: req.target_id,
+                target_id: req.target_id.or(req.uimori_id),
                 expected_revision: req.expected_revision,
             };
             let batch_dirs: Vec<&str> = req
@@ -994,6 +1021,8 @@ pub struct DiagnoseOpRequest {
     #[serde(default)]
     pub uimori_id: Option<String>,
     #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
     pub resource_kind: Option<String>,
     #[serde(default)]
     pub all_uimori: bool,
@@ -1014,30 +1043,10 @@ fn default_resolve_auth(
     access_token: Option<&str>,
     token_env: Option<&str>,
 ) -> (String, Option<String>) {
-    let url = base_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            std::env::var("UIMORI_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "http://127.0.0.1:4310".to_string());
-    let tok = access_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            let env_name = token_env
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("UIMORI_ACCESS_TOKEN");
-            std::env::var(env_name)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
-    (url, tok)
+    (
+        crate::uimori::resolve_uimori_url(base_url),
+        crate::uimori::resolve_uimori_token(access_token, token_env),
+    )
 }
 
 fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
@@ -1075,6 +1084,18 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
                 "bytes": text.len(),
                 "lines": if text.is_empty() { 0 } else { text.lines().count() }
             }));
+        }
+    }
+    for json_rel in ["illustration-profiles.json", "translation-guide.json"] {
+        let full = dir.join(json_rel);
+        if full.is_file() {
+            if let Ok(raw) = fs::read_to_string(&full) {
+                root_files.push(json!({
+                    "file_path": json_rel,
+                    "bytes": raw.len(),
+                    "lines": if raw.is_empty() { 0 } else { raw.lines().count() }
+                }));
+            }
         }
     }
 
@@ -1148,19 +1169,38 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
         })
         .collect();
 
+    let mut manifest_obj = serde_json::Map::new();
+    manifest_obj.insert("name".into(), json!(doc.manifest.name));
+    manifest_obj.insert("creator".into(), json!(doc.manifest.creator));
+    manifest_obj.insert("version".into(), json!(doc.manifest.version));
+    manifest_obj.insert("format_version".into(), json!(doc.manifest.format_version));
+    manifest_obj.insert("tags".into(), json!(doc.manifest.tags));
+    manifest_obj.insert("uimori_kind".into(), json!(doc.manifest.uimori_kind));
+    manifest_obj.insert("module_id".into(), json!(doc.manifest.module_id));
+    manifest_obj.insert("module_namespace".into(), json!(doc.manifest.module_namespace));
+    if let Some(v) = doc.manifest.low_level_access {
+        manifest_obj.insert("low_level_access".into(), json!(v));
+    }
+    if let Some(v) = doc.manifest.hide_icon {
+        manifest_obj.insert("hide_icon".into(), json!(v));
+    }
+    if let Some(v) = doc.manifest.temperature {
+        manifest_obj.insert("temperature".into(), json!(v));
+    }
+    if let Some(v) = doc.manifest.max_context {
+        manifest_obj.insert("max_context".into(), json!(v));
+    }
+    if let Some(v) = doc.manifest.max_response {
+        manifest_obj.insert("max_response".into(), json!(v));
+    }
+    if let Some(ref v) = doc.manifest.ai_model {
+        manifest_obj.insert("ai_model".into(), json!(v));
+    }
+
     Ok(json!({
         "workspace_dir": doc.workspace_dir,
         "kind": doc.kind,
-        "manifest": {
-            "name": doc.manifest.name,
-            "creator": doc.manifest.creator,
-            "version": doc.manifest.version,
-            "format_version": doc.manifest.format_version,
-            "tags": doc.manifest.tags,
-            "uimori_kind": doc.manifest.uimori_kind,
-            "module_id": doc.manifest.module_id,
-            "module_namespace": doc.manifest.module_namespace
-        },
+        "manifest": Value::Object(manifest_obj),
         "counts": {
             "greetings": doc.greetings.len(),
             "lorebook_entries": doc.lorebook.iter().filter(|l| l.mode != "folder").count(),
@@ -1170,6 +1210,7 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
             "trigger_scripts": doc.trigger_scripts.len(),
             "prompts": doc.prompts.len(),
             "assets": doc.assets.len(),
+            "illustration_profiles": doc.illustration_profiles.as_ref().map(Vec::len).unwrap_or(0),
             "test_suites": test_suites.len()
         },
         "root_files": root_files,
@@ -1556,10 +1597,16 @@ where
         }
         "audit" => {
             let message = req.message.as_deref().unwrap_or("Hello");
-            let warning_limit = req.limit.unwrap_or(20);
+            let warning_limit = req.limit.unwrap_or(usize::MAX);
             let mut temp_guard: Option<tempfile::TempDir> = None;
             let mut audit_targets: Vec<(String, PathBuf)> = Vec::new();
             let mut pull_failures: Vec<Value> = Vec::new();
+            let explicit_uimori_id = req
+                .uimori_id
+                .as_deref()
+                .or(req.target_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
 
             if req.all_uimori {
                 let (base_url, token) = resolve_auth(
@@ -1604,7 +1651,7 @@ where
                     }
                 }
                 temp_guard = Some(stage);
-            } else if let Some(uid) = req.uimori_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            } else if let Some(uid) = explicit_uimori_id {
                 let (base_url, token) = resolve_auth(
                     req.base_url.as_deref(),
                     req.access_token.as_deref(),
@@ -1620,7 +1667,7 @@ where
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("content")
+                    .unwrap_or("auto")
                     .to_string();
                 let pulled = pull_from_uimori(
                     &UimoriPullRequest {
@@ -1738,6 +1785,8 @@ pub struct SimulateCaseInput {
     pub enable_recursion: Option<bool>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub llm_mock: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1794,6 +1843,8 @@ pub struct SimulateOpRequest {
     pub enable_recursion: bool,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub llm_mock: Option<String>,
     #[serde(default)]
     pub include_all_stages: bool,
     #[serde(default)]
@@ -1898,6 +1949,7 @@ pub fn execute_simulate_op(req: SimulateOpRequest) -> Result<Value, String> {
                 scan_depth: req.scan_depth,
                 enable_recursion: req.enable_recursion,
                 seed: req.seed,
+                llm_mock: req.llm_mock,
             };
 
             if let Some(cases_arr) = req.cases {
@@ -1923,6 +1975,7 @@ pub fn execute_simulate_op(req: SimulateOpRequest) -> Result<Value, String> {
                         scan_depth: c.scan_depth,
                         enable_recursion: c.enable_recursion,
                         seed: c.seed,
+                        llm_mock: c.llm_mock,
                     })
                     .collect();
                 let batch = simulate_workspace_batch(ws, &base_req, &parsed_cases)
@@ -1968,7 +2021,11 @@ pub struct AssetsOpRequest {
     #[serde(default)]
     pub source_paths: Vec<String>,
     #[serde(default)]
+    pub items: Option<Vec<UploadedAssetBytes>>,
+    #[serde(default)]
     pub subdir: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
     #[serde(default)]
     pub convert_webp: bool,
     #[serde(default)]
@@ -2057,32 +2114,75 @@ pub fn execute_assets_op_with_media(req: AssetsOpRequest) -> Result<OpCallOutput
             })))
         }
         "preview" => {
-            let rel = require_non_empty(req.rel_path.as_deref(), "rel_path")?;
-            let norm_rel = sanitize_rel_path(rel).map_err(|e| e.to_string())?;
-            if !norm_rel.starts_with("assets/") {
-                return Err(format!("잘못된 에셋 경로입니다: {rel}"));
-            }
-            let full = ws.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let orig_bytes = fs::metadata(&full).map_err(|e| e.to_string())?.len();
-            let (thumb_bytes, mime) =
-                get_or_create_thumbnail(ws, &norm_rel).map_err(|e| e.to_string())?;
-            let is_image = mime.starts_with("image/") && mime != "image/svg+xml";
-            let payload = json!({
-                "path": norm_rel,
-                "mime_type": mime,
-                "original_bytes": orig_bytes,
-                "thumb_bytes": thumb_bytes.len(),
-                "image_attached": is_image
-            });
-            let images = if is_image {
-                vec![OpImageContent {
-                    data_base64: B64.encode(&thumb_bytes),
-                    mime_type: mime.to_string(),
-                }]
-            } else {
-                Vec::new()
+            let mode = match req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None | Some("thumbnail") => "thumbnail",
+                Some("full") => "full",
+                Some(other) => {
+                    return Err(format!(
+                        "지원하지 않는 preview mode입니다: '{other}' (허용: thumbnail, full)"
+                    ));
+                }
             };
-            Ok(OpCallOutput { payload, images })
+            let load_one = |rel: &str| -> Result<(Value, Option<OpImageContent>), String> {
+                let norm_rel = sanitize_rel_path(rel).map_err(|e| e.to_string())?;
+                if !norm_rel.starts_with("assets/") {
+                    return Err(format!("잘못된 에셋 경로입니다: {rel}"));
+                }
+                let full = ws.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let orig_bytes = fs::metadata(&full).map_err(|e| e.to_string())?.len();
+                let (img_bytes, mime) = if mode == "full" {
+                    read_asset_original(ws, &norm_rel).map_err(|e| e.to_string())?
+                } else {
+                    get_or_create_thumbnail(ws, &norm_rel).map_err(|e| e.to_string())?
+                };
+                let is_image = mime.starts_with("image/") && mime != "image/svg+xml";
+                let meta = json!({
+                    "path": norm_rel,
+                    "mode": mode,
+                    "mime_type": mime,
+                    "original_bytes": orig_bytes,
+                    "returned_bytes": img_bytes.len(),
+                    "thumb_bytes": img_bytes.len(),
+                    "image_attached": is_image
+                });
+                let image = is_image.then(|| OpImageContent {
+                    data_base64: B64.encode(&img_bytes),
+                    mime_type: mime.to_string(),
+                });
+                Ok((meta, image))
+            };
+            let batch_paths: Vec<String> = req
+                .rel_paths
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !batch_paths.is_empty() {
+                let mut items = Vec::with_capacity(batch_paths.len());
+                let mut images = Vec::new();
+                for rel in &batch_paths {
+                    let (meta, img) = load_one(rel)?;
+                    items.push(meta);
+                    if let Some(im) = img {
+                        images.push(im);
+                    }
+                }
+                Ok(OpCallOutput {
+                    payload: json!({
+                        "mode": mode,
+                        "count": items.len(),
+                        "items": items
+                    }),
+                    images,
+                })
+            } else {
+                let rel = require_non_empty(req.rel_path.as_deref(), "rel_path")?;
+                let (payload, img) = load_one(rel)?;
+                Ok(OpCallOutput {
+                    payload,
+                    images: img.into_iter().collect(),
+                })
+            }
         }
         "optimize_webp" => {
             if req.dry_run {
@@ -2153,8 +2253,12 @@ pub fn execute_assets_op_with_media(req: AssetsOpRequest) -> Result<OpCallOutput
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            if paths.is_empty() {
-                return Err("import 액션에는 최소 1개 이상의 source_paths가 필요합니다.".into());
+            let byte_items = req.items.unwrap_or_default();
+            if paths.is_empty() && byte_items.is_empty() {
+                return Err(
+                    "import 액션에는 최소 1개 이상의 source_paths 또는 items(filename + data_base64)가 필요합니다."
+                        .into(),
+                );
             }
             let subdir = validate_asset_subdir(req.subdir.as_deref().unwrap_or("other"))
                 .map_err(|e| e.to_string())?;
@@ -2171,29 +2275,55 @@ pub fn execute_assets_op_with_media(req: AssetsOpRequest) -> Result<OpCallOutput
                         missing.join(", ")
                     ));
                 }
+                let item_names: Vec<&str> =
+                    byte_items.iter().map(|i| i.filename.as_str()).collect();
                 return Ok(OpCallOutput::json(json!({
                     "dry_run": true,
                     "subdir": subdir,
-                    "count": paths.len(),
+                    "count": paths.len() + byte_items.len(),
                     "source_paths": paths,
+                    "item_filenames": item_names,
                     "convert_webp": req.convert_webp,
                     "lossless": req.lossless
                 })));
             }
-            let report = import_asset_files_with_options(
-                ws,
-                &paths,
-                subdir,
-                req.convert_webp,
-                req.lossless,
-            )
-            .map_err(|e| e.to_string())?;
-            if !report.imported.is_empty() {
-                notify_studio_workspace_changed(ws, &report.imported);
+            let mut imported = Vec::new();
+            let mut converted_webp = 0usize;
+            let mut saved_bytes = 0u64;
+            if !paths.is_empty() {
+                let rep = import_asset_files_with_options(
+                    ws,
+                    &paths,
+                    &subdir,
+                    req.convert_webp,
+                    req.lossless,
+                )
+                .map_err(|e| e.to_string())?;
+                imported.extend(rep.imported);
+                converted_webp += rep.converted_webp;
+                saved_bytes += rep.saved_bytes;
             }
-            Ok(OpCallOutput::json(
-                serde_json::to_value(report).map_err(|e| e.to_string())?,
-            ))
+            if !byte_items.is_empty() {
+                let rep = import_asset_bytes_with_options(
+                    ws,
+                    &byte_items,
+                    &subdir,
+                    req.convert_webp,
+                    req.lossless,
+                )
+                .map_err(|e| e.to_string())?;
+                imported.extend(rep.imported);
+                converted_webp += rep.converted_webp;
+                saved_bytes += rep.saved_bytes;
+            }
+            if !imported.is_empty() {
+                notify_studio_workspace_changed(ws, &imported);
+            }
+            Ok(OpCallOutput::json(json!({
+                "imported": imported,
+                "converted_webp": converted_webp,
+                "saved_bytes": saved_bytes
+            })))
         }
         "rename" => {
             if let Some(arr) = req.renames {

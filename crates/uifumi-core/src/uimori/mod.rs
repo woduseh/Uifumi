@@ -45,13 +45,13 @@ pub(super) fn is_native_creative_preset(v: &Value) -> bool {
 
 pub(super) fn native_work_unsupported_error(target_id: &str) -> UifumiError {
     UifumiError::Format(format!(
-        "Uimori 네이티브 작품({target_id}, format={NATIVE_WORK_FORMAT})은 Risu .charx/.risum 아카이브가 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch)에서 편집해 주세요."
+        "Uimori 네이티브 작품({target_id}, format={NATIVE_WORK_FORMAT})은 Risu .charx/.risum 아카이브가 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch / resource_save)에서 편집해 주세요."
     ))
 }
 
 pub(super) fn native_preset_unsupported_error(target_id: &str) -> UifumiError {
     UifumiError::Format(format!(
-        "Uimori 네이티브 창작 프리셋({target_id}, programKind={NATIVE_CREATIVE_PROGRAM_KIND})은 Risu .risup 프리셋이 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch)에서 편집해 주세요."
+        "Uimori 네이티브 창작 프리셋({target_id}, programKind={NATIVE_CREATIVE_PROGRAM_KIND})은 Risu .risup 프리셋이 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch / resource_save)에서 편집해 주세요."
     ))
 }
 
@@ -412,14 +412,22 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     let mut client = UimoriClient::new(&req.base_url)?;
     client.ensure_authenticated(req.access_token.as_deref())?;
 
-    let is_preset = req.resource_kind == "prompt-preset";
-    let path = if is_preset {
-        format!("/api/prompt-presets/{}/risu-export", req.target_id)
+    let auto_detect = req.resource_kind.trim().is_empty()
+        || req.resource_kind.trim().eq_ignore_ascii_case("auto");
+    let mut is_preset = req.resource_kind == "prompt-preset";
+    let mut resp = if is_preset {
+        client.get_bytes(&format!("/api/prompt-presets/{}/risu-export", req.target_id))?
     } else {
-        format!("/api/content/{}/risu-export", req.target_id)
+        client.get_bytes(&format!("/api/content/{}/risu-export", req.target_id))?
     };
-
-    let resp = client.get_bytes(&path)?;
+    if auto_detect && resp.status == 404 {
+        let preset_resp =
+            client.get_bytes(&format!("/api/prompt-presets/{}/risu-export", req.target_id))?;
+        if preset_resp.status != 404 {
+            is_preset = true;
+            resp = preset_resp;
+        }
+    }
     if resp.status == 400 || resp.status == 409 {
         check_native_pull_rejection(&mut client, is_preset, &req.target_id, &resp)?;
     }
@@ -429,7 +437,8 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
         .headers
         .get("x-uimori-revision")
         .and_then(|s| s.trim().parse::<i64>().ok());
-    let ext = detect_export_ext(&req.resource_kind, &resp.headers, &resp.body);
+    let resolved_kind = if is_preset { "prompt-preset" } else { "content" };
+    let ext = detect_export_ext(resolved_kind, &resp.headers, &resp.body);
     let byte_size = resp.body.len() as u64;
 
     let summary = unpack_bytes_to_dir(ext, &req.target_id, &resp.body, target_dir)?;
@@ -2729,6 +2738,177 @@ mod tests {
         assert!(single_err.contains("네이티브 작품"), "{single_err}");
         assert!(!single_err.contains("--create-new"), "{single_err}");
 
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn pull_auto_detects_prompt_preset_on_404_and_uimori_list_filters_by_query_and_kind() {
+        let src_stage = tempfile::tempdir().unwrap();
+        init_workspace(src_stage.path(), ArtifactKind::Risup, "AutoPreset").unwrap();
+        let (_, _, risup_bytes) = pack_to_bytes(src_stage.path()).unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let handle = thread::spawn(move || {
+            for _ in 0..8 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock auto-detect server timed out");
+                let resp = match req.url() {
+                    "/api/session" => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    "/api/library?view=summary" => tiny_http::Response::from_string(
+                        json!({
+                            "contents": [
+                                {"id": "bot_alpha", "revision": 1, "kind": "bot", "title": "Dragon Knight", "hasPackage": true},
+                                {"id": "mod_beta", "revision": 2, "kind": "module", "title": "UI Pack", "hasPackage": true}
+                            ],
+                            "promptPresets": [
+                                {"id": "preset_42", "revision": 3, "title": "AutoPreset", "role": "main", "programKind": "risu"}
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    "/api/content/preset_42/risu-export" => {
+                        tiny_http::Response::from_string(r#"{"error":"not found"}"#)
+                            .with_status_code(404)
+                    }
+                    "/api/prompt-presets/preset_42/risu-export" => {
+                        tiny_http::Response::from_data(risup_bytes.clone())
+                            .with_header(
+                                tiny_http::Header::from_bytes(&b"X-Uimori-Revision"[..], &b"3"[..])
+                                    .unwrap(),
+                            )
+                            .with_header(
+                                tiny_http::Header::from_bytes(
+                                    &b"Content-Disposition"[..],
+                                    &b"attachment; filename=\"auto.risup\""[..],
+                                )
+                                .unwrap(),
+                            )
+                    }
+                    other => panic!("Unexpected auto-detect request: {other}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let filtered = crate::ops::execute_unpack_op(
+            crate::ops::UnpackOpRequest {
+                action: "uimori_list".into(),
+                base_url: Some(base_url.clone()),
+                resource_kind: Some("prompt-preset".into()),
+                query: Some("autopreset".into()),
+                ..Default::default()
+            },
+            |u, t, _| (u.unwrap_or_default().to_string(), t.map(str::to_string)),
+        )
+        .unwrap();
+        assert_eq!(filtered["total_count"], 3);
+        assert_eq!(filtered["count"], 1);
+        assert_eq!(filtered["items"][0]["id"], "preset_42");
+
+        let pull_stage = tempfile::tempdir().unwrap();
+        let pulled = crate::ops::execute_unpack_op(
+            crate::ops::UnpackOpRequest {
+                action: "uimori_pull".into(),
+                target_dir: Some(pull_stage.path().to_string_lossy().to_string()),
+                target_id: Some("preset_42".into()),
+                resource_kind: None,
+                base_url: Some(base_url.clone()),
+                ..Default::default()
+            },
+            |u, t, _| (u.unwrap_or_default().to_string(), t.map(str::to_string)),
+        )
+        .unwrap();
+        assert_eq!(pulled["artifact_kind"], "risup");
+        let link = get_uimori_link(pull_stage.path()).unwrap();
+        assert_eq!(link.resource_kind, "prompt-preset");
+        assert_eq!(link.target_id, "preset_42");
+
+        let audit = crate::ops::execute_diagnose_op_with_auth(
+            crate::ops::DiagnoseOpRequest {
+                action: "audit".into(),
+                target_id: Some("preset_42".into()),
+                resource_kind: None,
+                base_url: Some(base_url),
+                ..Default::default()
+            },
+            |u, t, _| (u.unwrap_or_default().to_string(), t.map(str::to_string)),
+        )
+        .unwrap();
+        assert_eq!(audit["ok"], true);
+        assert_eq!(audit["passed"], 1);
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn sync_content_surfaces_actionable_errors_for_unsupported_or_rejected_assets() {
+        let ws = tempfile::tempdir().unwrap();
+        init_workspace(ws.path(), ArtifactKind::Charx, "BadAssetBot").unwrap();
+        let bad_dir = ws.path().join("assets").join("other");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join("mystery.bin"), b"not-an-image").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("mock error server timed out");
+                let resp = match req.url() {
+                    "/api/session" => tiny_http::Response::from_string(
+                        r#"{"required":false,"authenticated":true}"#,
+                    ),
+                    "/api/resources/content/bot_err" => tiny_http::Response::from_string(
+                        json!({
+                            "id": "bot_err",
+                            "revision": 1,
+                            "kind": "bot",
+                            "title": "BadAssetBot",
+                            "description": "",
+                            "text": "",
+                            "package": {
+                                "version": 2,
+                                "images": [],
+                                "nativeRisu": {
+                                    "version": 1,
+                                    "card": { "name": "BadAssetBot", "assets": [] },
+                                    "assets": []
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    other => panic!("Unexpected request: {other}"),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let err = push_to_uimori(
+            ws.path(),
+            &UimoriPushRequest {
+                base_url,
+                target_id: Some("bot_err".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("assets/other/mystery.bin") && err.contains("PNG·JPEG·WebP·GIF·AVIF"),
+            "expected actionable asset error, got: {err}"
+        );
         handle.join().unwrap();
     }
 }

@@ -759,7 +759,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     } else {
                         None
                     };
-                    for item in items.into_iter().take(1_024) {
+                    for item in items.into_iter().take(8_192) {
                         if ctx.steps > MAX_CBS_EVAL_STEPS || out.len() >= MAX_CBS_OUTPUT_BYTES {
                             break;
                         }
@@ -1366,7 +1366,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     let mut items: Vec<String> = Vec::new();
                     if step != 0 {
                         let mut cur = start;
-                        while items.len() < 1024 && ((step > 0 && cur < end) || (step < 0 && cur > end)) {
+                        while items.len() < 8_192 && ((step > 0 && cur < end) || (step < 0 && cur > end)) {
                             items.push(cur.to_string());
                             match cur.checked_add(step) {
                                 Some(next) => cur = next,
@@ -1442,9 +1442,14 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     let name = eval_segment(text, &segments[1], ctx);
                     out.push_str(&format!("{{{{raw::{}}}}}", name.trim()));
                 }
-                "raw" | "img" | "image" | "video" | "audio" | "bgm" | "emotion" => {
+                "raw" | "img" | "image" | "video" | "audio" | "bgm" | "emotion" | "bg"
+                | "path" | "source" => {
                     let name = eval_segment(text, &segments[1], ctx);
                     out.push_str(&format!("{{{{{}::{}}}}}", norm, name.trim()));
+                }
+                "videoimg" => {
+                    let name = eval_segment(text, &segments[1], ctx);
+                    out.push_str(&format!("{{{{video-img::{}}}}}", name.trim()));
                 }
                 _ => out.push_str(span.slice(text)),
             }

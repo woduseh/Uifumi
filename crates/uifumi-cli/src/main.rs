@@ -54,6 +54,7 @@ enum CliRegexMode {
     Editoutput,
     Editinput,
     Editprocess,
+    Edittrans,
 }
 
 impl CliRegexMode {
@@ -63,6 +64,7 @@ impl CliRegexMode {
             CliRegexMode::Editoutput => "editoutput",
             CliRegexMode::Editinput => "editinput",
             CliRegexMode::Editprocess => "editprocess",
+            CliRegexMode::Edittrans => "edittrans",
         }
     }
 }
@@ -267,6 +269,9 @@ enum Commands {
         /// 결정적 난수·주사위·로어북 확률용 시드 (지정 시 시각은 2000-01-01 UTC로 고정)
         #[arg(long)]
         seed: Option<u64>,
+        /// Lua LLM/axLLM/simpleLLM 호출 시 반환할 오프라인 모의 응답 문자열
+        #[arg(long)]
+        llm_mock: Option<String>,
         /// 선행 멀티턴 히스토리 (ROLE:TEXT, 반복 지정 가능, 예: user:안녕)
         #[arg(long = "history", value_name = "ROLE:TEXT")]
         history: Vec<String>,
@@ -370,6 +375,12 @@ enum Commands {
         /// 액세스 토큰을 읽을 환경 변수 이름
         #[arg(long, default_value = "UIMORI_ACCESS_TOKEN")]
         token_env: String,
+        /// 제목·ID·부제목 부분 일치 검색어
+        #[arg(long)]
+        query: Option<String>,
+        /// 리소스 종류 필터 (content | prompt-preset)
+        #[arg(long, value_enum)]
+        kind: Option<CliUimoriKind>,
         #[arg(long, hide = true)]
         json: bool,
     },
@@ -386,9 +397,9 @@ enum Commands {
         /// Uimori 리소스 ID
         #[arg(long)]
         id: String,
-        /// Uimori 리소스 종류
-        #[arg(long, value_enum, default_value_t = CliUimoriKind::Content)]
-        kind: CliUimoriKind,
+        /// Uimori 리소스 종류 (생략 시 content→prompt-preset 자동 판별)
+        #[arg(long, value_enum)]
+        kind: Option<CliUimoriKind>,
         /// Uimori 서버 기본 URL (생략 시 UIMORI_URL / UIMORI_PUBLIC_ORIGIN / http://127.0.0.1:4310)
         #[arg(long)]
         url: Option<String>,
@@ -859,6 +870,7 @@ fn main() -> ExitCode {
             recursion,
             no_recursion,
             seed,
+            llm_mock,
             history,
             lua_event,
             no_lua,
@@ -886,6 +898,7 @@ fn main() -> ExitCode {
                     scan_depth,
                     enable_recursion: recursion && !no_recursion,
                     seed,
+                    llm_mock,
                 };
                 if cases_stdin {
                     let cases: Vec<uifumi_core::simulate::SimulateCaseOverride> =
@@ -1034,12 +1047,31 @@ fn main() -> ExitCode {
                     .and_then(|out| print_json!(&out))
             }
         }
-        Commands::ListUimori { url, token_env, .. } => {
+        Commands::ListUimori {
+            url,
+            token_env,
+            query,
+            kind,
+            ..
+        } => {
             let base_url = uimori_env::resolve_uimori_url(url.as_deref());
             let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
             list_uimori_library(&base_url, token.as_deref())
                 .map_err(|e| e.to_string())
-                .and_then(|items| print_json!(&items))
+                .and_then(|mut items| {
+                    if let Some(k) = kind {
+                        items.retain(|i| i.resource_kind.eq_ignore_ascii_case(k.as_str()));
+                    }
+                    if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let needle = q.to_ascii_lowercase();
+                        items.retain(|i| {
+                            i.title.to_ascii_lowercase().contains(&needle)
+                                || i.id.to_ascii_lowercase().contains(&needle)
+                                || i.subtitle.to_ascii_lowercase().contains(&needle)
+                        });
+                    }
+                    print_json!(&items)
+                })
         }
         Commands::PullUimori {
             overwrite,
@@ -1059,7 +1091,7 @@ fn main() -> ExitCode {
                 write_workspace(UnpackOpRequest {
                     action: "uimori_pull".into(),
                     target_dir: Some(dst.to_string_lossy().into_owned()),
-                    resource_kind: Some(kind.as_str().into()),
+                    resource_kind: kind.map(|k| k.as_str().into()),
                     target_id: Some(id),
                     base_url: url,
                     token_env: Some(token_env),
@@ -1334,6 +1366,53 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("expected audit command"),
+        }
+
+        let sim_v063 = Cli::try_parse_from([
+            "uifumi",
+            "simulate",
+            "./ws",
+            "--mode",
+            "edittrans",
+            "--llm-mock",
+            "mocked",
+        ])
+        .unwrap();
+        match sim_v063.command {
+            Commands::Simulate { mode, llm_mock, .. } => {
+                assert_eq!(mode.as_str(), "edittrans");
+                assert_eq!(llm_mock.as_deref(), Some("mocked"));
+            }
+            _ => panic!("expected simulate command"),
+        }
+
+        let list_filtered = Cli::try_parse_from([
+            "uifumi",
+            "list-uimori",
+            "--query",
+            "hero",
+            "--kind",
+            "content",
+            "--json",
+        ])
+        .unwrap();
+        match list_filtered.command {
+            Commands::ListUimori { query, kind, .. } => {
+                assert_eq!(query.as_deref(), Some("hero"));
+                assert_eq!(kind.map(|k| k.as_str()), Some("content"));
+            }
+            _ => panic!("expected list-uimori command"),
+        }
+
+        let pull_auto =
+            Cli::try_parse_from(["uifumi", "pull-uimori", "--id", "preset_1", "-o", "./out"])
+                .unwrap();
+        match pull_auto.command {
+            Commands::PullUimori { kind, id, .. } => {
+                assert!(kind.is_none());
+                assert_eq!(id, "preset_1");
+            }
+            _ => panic!("expected pull-uimori command"),
         }
     }
 }

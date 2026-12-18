@@ -87,6 +87,27 @@ pub fn mime_for_ext(path: &str) -> &'static str {
     }
 }
 
+/// 공방 에셋 원본 바이트와 MIME 타입을 반환합니다(`preview(mode="full")` 용도).
+pub fn read_asset_original(
+    workspace_dir: &Path,
+    rel_path: &str,
+) -> Result<(Vec<u8>, &'static str)> {
+    let norm_rel = sanitize_rel_path(rel_path)?;
+    if !norm_rel.starts_with("assets/") {
+        return Err(UifumiError::Format(format!(
+            "잘못된 에셋 경로입니다: {rel_path}"
+        )));
+    }
+    let full_path = workspace_dir.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let meta = fs::metadata(&full_path)?;
+    if !meta.is_file() {
+        return Err(UifumiError::Format(format!(
+            "에셋 파일을 찾을 수 없습니다: {norm_rel}"
+        )));
+    }
+    Ok((fs::read(&full_path)?, mime_for_ext(&norm_rel)))
+}
+
 /// 256px WebP 썸네일을 `.uifumi/thumbs/`에 캐싱해 반환합니다.
 /// 애니메이션 GIF·SVG·오디오·비디오 또는 디코딩 불가 파일은 원본 바이트와 MIME을 반환합니다.
 pub fn get_or_create_thumbnail(
@@ -758,15 +779,26 @@ pub struct UploadedAssetBytes {
     pub data_base64: String,
 }
 
-pub fn validate_asset_subdir(subdir: &str) -> Result<&'static str> {
-    match subdir.trim() {
-        "" | "other" => Ok("other"),
-        "icon" => Ok("icon"),
-        "background" => Ok("background"),
-        other => Err(UifumiError::Format(format!(
-            "지원하지 않는 에셋 하위 폴더입니다: '{other}' (허용: icon, background, other)"
-        ))),
+pub fn validate_asset_subdir(subdir: &str) -> Result<String> {
+    let normalized = subdir.trim().replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(UifumiError::Format(format!(
+            "잘못된 에셋 하위 폴더입니다(절대 경로 불가): '{subdir}'"
+        )));
     }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "assets" {
+        return Ok("other".to_string());
+    }
+    let without_root = trimmed.strip_prefix("assets/").unwrap_or(trimmed);
+    if without_root.is_empty() {
+        return Ok("other".to_string());
+    }
+    let safe = sanitize_rel_path(&format!("assets/{without_root}"))?;
+    let rel_sub = safe.strip_prefix("assets/").ok_or_else(|| {
+        UifumiError::Format(format!("잘못된 에셋 하위 폴더입니다: '{subdir}'"))
+    })?;
+    Ok(rel_sub.to_string())
 }
 
 pub fn preview_optimize_assets_webp(workspace_dir: &Path, lossless: bool) -> Result<Vec<String>> {
@@ -914,7 +946,7 @@ pub fn import_asset_files_with_options(
     });
     import_prepared(
         workspace_dir,
-        sub,
+        &sub,
         prepared.into_iter().collect::<Result<_>>()?,
     )
 }
@@ -926,6 +958,18 @@ pub fn import_asset_bytes(
     convert_webp: bool,
 ) -> Result<AssetImportReport> {
     import_asset_bytes_with_options(workspace_dir, items, subdir, convert_webp, false)
+}
+
+fn strip_data_uri_base64(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((meta, payload)) = rest.split_once(',') {
+            if meta.to_ascii_lowercase().contains(";base64") {
+                return payload.trim();
+            }
+        }
+    }
+    trimmed
 }
 
 pub fn import_asset_bytes_with_options(
@@ -940,7 +984,7 @@ pub fn import_asset_bytes_with_options(
         .iter()
         .map(|item| {
             let bytes = B64
-                .decode(item.data_base64.trim())
+                .decode(strip_data_uri_base64(&item.data_base64))
                 .map_err(|e| UifumiError::Format(format!("에셋 Base64 디코딩 실패: {e}")))?;
             Ok(prepare_import(
                 &item.filename,
@@ -950,7 +994,7 @@ pub fn import_asset_bytes_with_options(
             ))
         })
         .collect::<Result<_>>()?;
-    import_prepared(workspace_dir, sub, prepared)
+    import_prepared(workspace_dir, &sub, prepared)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
