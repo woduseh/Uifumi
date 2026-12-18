@@ -5,7 +5,7 @@ use super::{
 use crate::{
     codec_risup::strip_sensitive_keys,
     workspace::{build_risup_doc_value, ArtifactKind, RawSidecar, WorkspaceDocument},
-    Result,
+    Result, UifumiError,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
@@ -102,7 +102,10 @@ pub(super) fn sync_preset_in_place(
     {
         nrp.insert("preset".into(), updated_preset);
     } else {
-        return Ok(None);
+        return Err(UifumiError::Format(format!(
+            "서재 프리셋({})에 Risu 프리셋(program.nativeRisuPreset)이 없어 인플레이스 동기화할 수 없습니다. 네이티브 창작 프리셋은 Uimori MCP(resource_read / resource_patch / resource_save)를 사용해 주세요.",
+            link.target_id
+        )));
     }
 
     let save_payload = json!({

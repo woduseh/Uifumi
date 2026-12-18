@@ -15,9 +15,9 @@ use std::sync::atomic::Ordering;
 const MAX_LUA_LOGS: usize = 1_000;
 const MAX_LUA_LOG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LUA_VARS: usize = 16_384;
-const MAX_LUA_VAR_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LUA_VAR_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LUA_MESSAGES: usize = 10_000;
-const MAX_LUA_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LUA_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_READABLE_LORE_BOOKS: usize = 512;
 const MAX_LOCAL_LORE_BOOKS: usize = 256;
 const LOCAL_LORE_VAR_KEY: &str = "__uimori_local_lore";
@@ -102,7 +102,7 @@ fn set_bounded_var(st: &mut LuaHostState, key: String, val: String) -> mlua::Res
         .saturating_add(val.len());
     if next_total > MAX_LUA_VAR_BYTES {
         return Err(mlua::Error::RuntimeError(
-            "Lua 변수 총 용량 한도(16 MiB)를 초과했습니다.".into(),
+            "Lua 변수 총 용량 한도(32 MiB)를 초과했습니다.".into(),
         ));
     }
     st.vars.insert(key, val);
@@ -122,7 +122,7 @@ fn check_message_budget(st: &LuaHostState, replace_idx: Option<usize>, next_len:
     let cur_total: usize = st.messages.iter().map(|(_, d)| d.len()).sum();
     if cur_total.saturating_sub(prev_len).saturating_add(next_len) > MAX_LUA_MESSAGE_BYTES {
         return Err(mlua::Error::RuntimeError(
-            "Lua 채팅 메시지 총 용량 한도(32 MiB)를 초과했습니다.".into(),
+            "Lua 채팅 메시지 총 용량 한도(64 MiB)를 초과했습니다.".into(),
         ));
     }
     Ok(())
@@ -646,7 +646,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                 total_bytes = total_bytes.saturating_add(data.len());
                 if total_bytes > MAX_LUA_MESSAGE_BYTES {
                     return Err(mlua::Error::RuntimeError(
-                        "Lua 채팅 메시지 총 용량 한도(32 MiB)를 초과했습니다.".into(),
+                        "Lua 채팅 메시지 총 용량 한도(64 MiB)를 초과했습니다.".into(),
                     ));
                 }
                 next_msgs.push((role, data));
@@ -694,6 +694,26 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                 "alertSelect" => Ok(LuaValue::String(lua.create_string("0")?)),
                 _ => Ok(LuaValue::String(lua.create_string("")?)),
             }
+        })?,
+    )?;
+    globals.set(
+        "__uifumi_model",
+        lua.create_function(|lua, (method, prompt): (String, LuaValue)| {
+            let mut g = state_mut(lua)?;
+            ensure_interaction_allowed(&g)?;
+            let summary = match &prompt {
+                LuaValue::String(s) => s
+                    .to_str()
+                    .map(|x| x.chars().take(160).collect::<String>())
+                    .unwrap_or_default(),
+                LuaValue::Table(tbl) => {
+                    let count = tbl.raw_len();
+                    format!("<messages:{count}>")
+                }
+                other => lua_val_to_string(other).chars().take(160).collect(),
+            };
+            push_bounded_log(&mut g, format!("[{method}] {summary}"))?;
+            Ok(g.llm_mock.clone().unwrap_or_default())
         })?,
     )?;
 

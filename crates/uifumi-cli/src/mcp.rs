@@ -18,8 +18,9 @@ const MCP_INSTRUCTIONS: &str = "\
 Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 다룹니다.
 - 자유로운 파일 편집: 공방의 마크다운·YAML·Lua·텍스트 파일은 에이전트 기본 파일 도구로 직접 읽고 수정·추가합니다.
 - 자동 인식과 보존: 새 파일은 `_order.yaml`을 건드리지 않아도 로드되며(순서 지정이나 Lua 이벤트·조건 설정 시에만 편집), `.uifumi/raw.json`은 미지원 확장 필드를 자동 보존하므로 직접 수정할 필요가 없습니다.
-- 7개 도메인 도구: 해체·초기화·풀(`risu_unpack`), 제본·푸시(`risu_pack`), 읽기 전용 탐색·진단·왕복검증·감사·비교(`risu_diagnose`), 전역 변수 리팩터링(`risu_refactor`), 시뮬레이션·정규식·시나리오 테스트(`risu_simulate`), 에셋 조회·썸네일 프리뷰·최적화·변경(`risu_assets`), 태그 조회(`danbooru_tag`)를 목적에 맞게 사용합니다.
-- Uimori v0.62+ 연동: `risu_pack(action=\"uimori_push\")`는 `expected_revision`을 생략하면 서재의 최신 메타데이터를 유지한 채 마찰 없이 즉시 인플레이스 반영하며(`target_id`로 미연결 공방 직접 연결 가능), 명시한 경우에만 리비전 충돌을 검사합니다. 네이티브 작품(`native-work-v1`)과 네이티브 창작 프리셋(`native-semantic`)은 Uimori MCP(`resource_read` / `resource_patch`)로 편집합니다.
+- 7개 도메인 도구: 해체·초기화·풀(`risu_unpack`), 제본·푸시(`risu_pack`), 읽기 전용 탐색·진단·왕복검증·감사·비교(`risu_diagnose`), 전역 변수 리팩터링(`risu_refactor`), 시뮬레이션·정규식·시나리오 테스트(`risu_simulate`), 에셋 조회·프리뷰(썸네일/원본·배치)·입고(경로/base64)·최적화·변경(`risu_assets`), 태그 조회(`danbooru_tag`)를 목적에 맞게 사용합니다.
+- Uimori v0.63+ 연동: `risu_unpack(action=\"uimori_pull\")`과 `risu_diagnose(action=\"audit\")`는 `resource_kind` 생략 시 콘텐츠→프리셋을 자동 판별합니다. `risu_pack(action=\"uimori_push\")`는 `expected_revision`을 생략하면 서재의 최신 메타데이터를 유지한 채 마찰 없이 즉시 인플레이스 반영하며(`target_id`/`uimori_id`로 미연결 공방 직접 연결 가능), 명시한 경우에만 리비전 충돌을 검사합니다. 네이티브 작품(`native-work-v1`)과 네이티브 창작 프리셋(`native-semantic`)은 Uimori MCP(`resource_read` / `resource_patch` / `resource_save`)로 편집합니다.
+- 시뮬레이션: `risu_simulate`는 `edittrans` 정규식 모드와 `llm_mock`(Lua `LLM`/`axLLM`/`simpleLLM` 오프라인 모의 응답)을 지원합니다.
 - 권장 워크플로: 낯선 공방은 `risu_diagnose(action=\"inspect\")`로 구조를 1회에 파악하고, 필요 시 `dry_run: true`로 변경·푸시 영향을 미리 확인할 수 있습니다.
 - 경로: 서버 작업 디렉터리와 무관하게 절대 경로를 사용합니다.";
 
@@ -172,7 +173,7 @@ fn risu_simulate_tool() -> Value {
     });
     let mode_schema = json!({
         "type": "string",
-        "enum": ["editdisplay", "editoutput", "editinput", "editprocess"]
+        "enum": ["editdisplay", "editoutput", "editinput", "editprocess", "edittrans"]
     });
     let cases_schema = json!({
         "type": "array",
@@ -195,7 +196,8 @@ fn risu_simulate_tool() -> Value {
                 "author_note": { "type": "string" },
                 "scan_depth": { "type": "integer" },
                 "enable_recursion": { "type": "boolean" },
-                "seed": { "type": "integer" }
+                "seed": { "type": "integer" },
+                "llm_mock": { "type": "string", "description": "Lua LLM/axLLM/simpleLLM 호출 모의 응답 문자열" }
             }
         }
     });
@@ -227,6 +229,7 @@ fn risu_simulate_tool() -> Value {
             "lua_event": lua_event_schema(None),
             "variables": string_map_schema,
             "toggles": string_map_schema,
+            "llm_mock": { "type": "string" },
             "expect": turn_expect_schema
         }
     });
@@ -244,6 +247,7 @@ fn risu_simulate_tool() -> Value {
                 "scan_depth": { "type": "integer" },
                 "enable_recursion": { "type": "boolean" },
                 "seed": { "type": "integer" },
+                "llm_mock": { "type": "string" },
                 "run_lua": { "type": "boolean" },
                 "variables": string_map_schema,
                 "toggles": string_map_schema,
@@ -290,8 +294,8 @@ fn risu_simulate_tool() -> Value {
                 "message": { "type": "string", "description": "유저 입력 메시지" },
                 "mode": {
                     "type": "string",
-                    "enum": ["editdisplay", "editoutput", "editinput", "editprocess"],
-                    "description": "정규식 모드 (기본 editdisplay)"
+                    "enum": ["editdisplay", "editoutput", "editinput", "editprocess", "edittrans"],
+                    "description": "정규식 모드 (기본 editdisplay; 번역 후처리 edittrans 지원)"
                 },
                 "user_name": { "type": "string", "description": "유저 표시 이름 (기본 User)" },
                 "variables": {
@@ -314,6 +318,7 @@ fn risu_simulate_tool() -> Value {
                 "scan_depth": { "type": "integer", "description": "로어북 키워드 스캔 대화 깊이 (기본 10)" },
                 "enable_recursion": { "type": "boolean", "description": "로어북 재귀 스캔 활성화 여부 (기본 false)" },
                 "seed": { "type": "integer", "description": "결정적 난수·주사위·로어북 확률용 시드 (명시하면 시각을 2000-01-01 UTC로 고정)" },
+                "llm_mock": { "type": "string", "description": "Lua LLM/axLLM/simpleLLM 호출 시 반환할 오프라인 모의 응답 문자열 (생략 시 빈 문자열)" },
                 "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs)까지 모두 포함할지 여부 (기본 false)" },
                 "suite_path": { "type": "string", "description": "action=test 시 특정 스위트 YAML 파일 또는 폴더 경로 (생략 시 .uifumi/tests/*.yaml 자동 탐색)" },
                 "scenarios": scenarios_schema,
@@ -361,10 +366,11 @@ fn risu_diagnose_tool() -> Value {
                     "description": "배치 roundtrip/audit 대상 아카이브 또는 공방 경로 목록"
                 },
                 "uimori_id": { "type": "string", "description": "action=audit 시 Uimori 서재에서 읽기 전용 임시 풀 후 감사할 리소스 ID" },
+                "target_id": { "type": "string", "description": "uimori_id 별칭 (risu_unpack/risu_pack 호환)" },
                 "resource_kind": {
                     "type": "string",
                     "enum": ["content", "prompt-preset"],
-                    "description": "action=audit 시 uimori_id/all_uimori 리소스 종류 필터"
+                    "description": "action=audit 시 리소스 종류 필터 또는 지정 (단건 uimori_id 생략 시 content→prompt-preset 자동 판별)"
                 },
                 "all_uimori": { "type": "boolean", "description": "action=audit 시 Uimori 서재 전체 항목을 임시 폴더에서 일괄 감사할지 여부 (기본 false)" },
                 "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 환경변수·레지스트리 자동 조회)" },
@@ -380,7 +386,7 @@ fn risu_diagnose_tool() -> Value {
                     "description": "diagnose 결과 findings 심각도 필터"
                 },
                 "section": { "type": "string", "description": "diagnose 결과 findings 섹션 필터 (예: cbs, lua, regex, assets, lorebook)" },
-                "limit": { "type": "integer", "description": "diagnose findings(또는 audit warnings) 최대 반환 개수" },
+                "limit": { "type": "integer", "description": "diagnose findings 또는 audit warnings 최대 반환 개수 (audit 생략 시 전체 경고 반환)" },
                 "offset": { "type": "integer", "description": "diagnose findings 페이지네이션 시작 오프셋 (기본 0)" },
                 "summary_only": { "type": "boolean", "description": "diagnose 시 findings 배열을 생략하고 요약 카운트만 반환할지 여부 (기본 false)" },
                 "only_issues": { "type": "boolean", "description": "배치 diagnose/roundtrip/audit에서 이슈가 있는 항목만 상세 반환할지 여부 (기본 false)" },
@@ -470,10 +476,11 @@ fn risu_unpack_tool() -> Value {
                 "resource_kind": {
                     "type": "string",
                     "enum": ["content", "prompt-preset"],
-                    "description": "uimori_pull 리소스 종류 (기본 content)"
+                    "description": "uimori_list 필터 또는 uimori_pull 리소스 종류 (uimori_pull 생략 시 content→prompt-preset 자동 판별)"
                 },
                 "target_id": { "type": "string", "description": "uimori_pull 대상 리소스 ID" },
-                "uimori_id": { "type": "string", "description": "target_id 별칭 (risu_diagnose 호환)" }
+                "uimori_id": { "type": "string", "description": "target_id 별칭 (risu_diagnose 호환)" },
+                "query": { "type": "string", "description": "uimori_list 시 제목·ID·부제목 부분 일치 검색어" }
             }
         }
     })
@@ -527,6 +534,7 @@ fn risu_pack_tool() -> Value {
                 "allow_empty_assets": { "type": "boolean", "description": "uimori_push 인플레이스 갱신 시 로컬 assets/가 비어 있을 때 원격 에셋을 의도적으로 모두 비울지 여부 (기본 false)" },
                 "content_kind": { "type": "string", "enum": ["bot", "persona", "module"], "description": "uimori_push 신규 등록 시 콘텐츠 종류 지정 (생략 시 uifumi.yaml의 uimori_kind 또는 기본값 사용)" },
                 "target_id": { "type": "string", "description": "uimori_push 시 지정한 기존 서재 리소스 ID에 직접 인플레이스 반영하고 연결 파일을 갱신" },
+                "uimori_id": { "type": "string", "description": "target_id 별칭 (risu_diagnose/risu_unpack 호환)" },
                 "expected_revision": { "type": "integer", "description": "uimori_push 인플레이스 갱신 시 선택적 리비전 충돌 검사(생략 시 최신 원격 리비전 위로 즉시 반영, 지정 시 불일치하면 차단)" },
                 "dry_run": { "type": "boolean", "description": "true이면 디스크나 서재에 쓰지 않고 제본 크기·대상 리비전·변경 에셋 수만 사전 점검 (기본 false)" }
             }
@@ -537,7 +545,7 @@ fn risu_pack_tool() -> Value {
 fn risu_assets_tool() -> Value {
     json!({
         "name": McpTool::RisuAssets.name(),
-        "description": "공방 에셋의 조회(list)·썸네일 이미지 프리뷰(preview)·입고(import)·WebP 최적화(optimize_webp)·이름 변경(rename)·삭제(delete)와 이미지 출력 규칙 분석/반영(analyze_wizard/apply_wizard)을 수행합니다.",
+        "description": "공방 에셋의 조회(list)·이미지 프리뷰(preview: 썸네일/원본·배치)·입고(import: 파일 경로/base64)·WebP 최적화(optimize_webp)·이름 변경(rename)·삭제(delete)와 이미지 출력 규칙 분석/반영(analyze_wizard/apply_wizard)을 수행합니다.",
         "annotations": {
             "title": "Manage & Preview Assets",
             "readOnlyHint": false,
@@ -568,10 +576,26 @@ fn risu_assets_tool() -> Value {
                     "items": { "type": "string" },
                     "description": "import할 원본 파일 경로 목록"
                 },
+                "items": {
+                    "type": "array",
+                    "description": "import 시 인라인 바이트 입고 목록 ([{ filename, data_base64 }]) — raw base64 및 data:...;base64,... URI 지원",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "filename": { "type": "string" },
+                            "data_base64": { "type": "string" }
+                        },
+                        "required": ["filename", "data_base64"]
+                    }
+                },
                 "subdir": {
                     "type": "string",
-                    "enum": ["icon", "background", "other"],
-                    "description": "import 저장 또는 list 필터링 대상 하위 폴더 (기본 other)"
+                    "description": "import 저장 또는 list 필터링 대상 하위 폴더 (기본 other; icon/background/other 외 안전한 상대 하위 경로 허용)"
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["thumbnail", "full"],
+                    "description": "preview 이미지 모드 (기본 thumbnail: 256px WebP 썸네일, full: 원본 해상도·포맷 그대로 반환)"
                 },
                 "convert_webp": {
                     "type": "boolean",
@@ -604,7 +628,7 @@ fn risu_assets_tool() -> Value {
                 "rel_paths": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "배치 delete 대상 공방 상대 경로 목록"
+                    "description": "배치 preview 또는 delete 대상 공방 상대 경로 목록"
                 },
                 "query": {
                     "type": "string",
@@ -663,7 +687,7 @@ fn danbooru_tag_tool() -> Value {
                     "enum": ["general", "artist", "copyright", "character", "meta", "rating"],
                     "description": "search 카테고리 필터"
                 },
-                "limit": { "type": "integer", "description": "search 최대 반환 개수 (기본 20)" }
+                "limit": { "type": "integer", "description": "search 최대 반환 개수 (기본 20, 최대 1000)" }
             },
             "required": ["action"]
         }

@@ -357,6 +357,154 @@ fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
     );
     assert!(unpack_alias_dir.join("uifumi.yaml").is_file());
 
+    // 6c. Agent ergonomics: data-URI base64 import to custom nested subdir, traversal rejection,
+    //     full-res & batch preview, edittrans + llm_mock simulate, uncapped audit warnings, danbooru limit > 100
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC";
+    let data_uri_png = format!("data:image/png;base64,{TINY_PNG_B64}");
+    let nested_import = mcp.call_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 133,
+        "method": "tools/call",
+        "params": {
+            "name": "risu_assets",
+            "arguments": {
+                "workspace_dir": ws.to_string_lossy(),
+                "action": "import",
+                "subdir": "other/chars/alice",
+                "items": [{ "filename": "badge.png", "data_base64": data_uri_png }]
+            }
+        }
+    }));
+    let nested_rel = nested_import["result"]["structuredContent"]["imported"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(nested_rel, "assets/other/chars/alice/badge.png");
+
+    let bad_subdir = mcp.call_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 134,
+        "method": "tools/call",
+        "params": {
+            "name": "risu_assets",
+            "arguments": {
+                "workspace_dir": ws.to_string_lossy(),
+                "action": "import",
+                "subdir": "../escape",
+                "items": [{ "filename": "x.png", "data_base64": data_uri_png }]
+            }
+        }
+    }));
+    assert_eq!(bad_subdir["result"]["isError"], json!(true));
+
+    let full_preview = mcp.call_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 135,
+        "method": "tools/call",
+        "params": {
+            "name": "risu_assets",
+            "arguments": {
+                "workspace_dir": ws.to_string_lossy(),
+                "action": "preview",
+                "mode": "full",
+                "rel_paths": [imported_rel, nested_rel]
+            }
+        }
+    }));
+    let full_content = full_preview["result"]["content"].as_array().unwrap();
+    assert_eq!(full_content.len(), 3);
+    assert_eq!(full_content[1]["type"], json!("image"));
+    assert_eq!(full_content[1]["mimeType"], json!("image/png"));
+    assert_eq!(full_content[1]["data"], json!(TINY_PNG_B64));
+    assert_eq!(full_content[2]["type"], json!("image"));
+    assert_eq!(full_content[2]["mimeType"], json!("image/png"));
+    assert_eq!(full_content[2]["data"], json!(TINY_PNG_B64));
+    assert_eq!(full_preview["result"]["structuredContent"]["count"], json!(2));
+    assert_eq!(full_preview["result"]["structuredContent"]["mode"], json!("full"));
+
+    let lua_dir = ws.join("scripts").join("lua");
+    fs::create_dir_all(&lua_dir).unwrap();
+    fs::write(
+        lua_dir.join("probe.lua"),
+        "function onFormSubmit(id, data)\n  local r = LLM(id, data):await()\n  setChatVar(id, 'reply', r.result)\nend\n",
+    )
+    .unwrap();
+    let regex_dir = ws.join("scripts").join("regex");
+    fs::create_dir_all(&regex_dir).unwrap();
+    fs::write(
+        regex_dir.join("trans.yaml"),
+        "comment: trans_rule\ntype: edittrans\nflag: g\nable_flag: true\nin: HELLO\nout: ANNYEONG\n",
+    )
+    .unwrap();
+    let sim_v063 = mcp.call_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 136,
+        "method": "tools/call",
+        "params": {
+            "name": "risu_simulate",
+            "arguments": {
+                "workspace_dir": ws.to_string_lossy(),
+                "mode": "edittrans",
+                "lua_event": "form",
+                "message": "btn=go",
+                "input_text": "HELLO {{getvar::reply}}",
+                "llm_mock": "OK_MOCK"
+            }
+        }
+    }));
+    assert_eq!(
+        sim_v063["result"]["structuredContent"]["after_regex"],
+        json!("ANNYEONG OK_MOCK")
+    );
+
+    // Uncapped audit warnings (>20 warnings must not be silently truncated when limit is omitted)
+    let many_undef = (0..25)
+        .map(|i| format!("{{{{getvar::missing_{i}}}}}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write(ws.join("first-message.md"), &many_undef).unwrap();
+    let full_audit = mcp.call_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 137,
+        "method": "tools/call",
+        "params": {
+            "name": "risu_diagnose",
+            "arguments": {
+                "action": "audit",
+                "workspace_dir": ws.to_string_lossy()
+            }
+        }
+    }));
+    let full_audit_item = &full_audit["result"]["structuredContent"]["items"][0];
+    assert!(
+        full_audit_item["warnings"]
+            .as_array()
+            .is_some_and(|w| w.len() >= 25),
+        "audit without explicit limit must return all warnings, got: {full_audit_item}"
+    );
+    assert!(full_audit_item.get("warnings_truncated").is_none());
+
+    let many_tags = mcp.call_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 138,
+        "method": "tools/call",
+        "params": {
+            "name": "danbooru_tag",
+            "arguments": {
+                "action": "search",
+                "query": "a",
+                "limit": 200
+            }
+        }
+    }));
+    assert!(
+        many_tags["result"]["structuredContent"]["count"]
+            .as_u64()
+            .unwrap()
+            > 100
+    );
+
     // 7. Protocol errors: unknown tool (-32602), unknown arg field (isError), malformed JSON (-32700)
     let unknown_tool = mcp.call_raw(&json!({
         "jsonrpc": "2.0",

@@ -296,7 +296,10 @@ impl Visitor for LuaVarCollector<'_> {
 }
 
 fn is_risu_callback_name(name: &str) -> bool {
-    matches!(name, "onStart" | "onInput" | "onOutput" | "onButtonClick")
+    matches!(
+        name,
+        "onStart" | "onInput" | "onOutput" | "onButtonClick" | "onFormSubmit"
+    )
 }
 
 fn is_blocked_uimori_global(name: &str) -> bool {
@@ -875,11 +878,11 @@ impl<'a> LuaLintAnalyzer<'a> {
                     if matches!(base.as_str(), "LLM" | "axLLM") && has_await_suffix {
                         self.lints.push(LuaLint {
                             code: "lua.double-await-llm",
-                            severity: Severity::Error,
+                            severity: Severity::Warning,
                             line,
                             column: col,
                             message: format!(
-                                "{base}()는 내부적으로 이미 await하므로 ':await()'를 중복 호출하지 마세요."
+                                "Uimori는 {base}() 반환값을 __awaitable로 감싸 ':await()'를 허용하지만, 바닐라 RisuAI의 {base}()는 내부적으로 이미 await하므로 ':await()'를 붙이면 오류가 발생합니다."
                             ),
                         });
                     }
@@ -1273,6 +1276,7 @@ mod tests {
         let commented = "-- function onStart(id) end\nlocal s = \"listenEdit('editDisplay', f)\"\nlocal function onOutput() end\n";
         assert!(!registers_lua_callbacks(commented));
         assert!(registers_lua_callbacks("function onStart(id) end"));
+        assert!(registers_lua_callbacks("function onFormSubmit(id, arg, meta) end"));
         assert!(registers_lua_callbacks("onOutput = async(function(id, t) end)"));
         assert!(registers_lua_callbacks("_G.onInput = function(id) end"));
         assert!(registers_lua_callbacks("listenEdit('editDisplay', function(id, t) return t end)"));

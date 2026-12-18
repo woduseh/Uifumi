@@ -1348,12 +1348,12 @@ fn merge_text_unit(
         acc.findings.push(DiagnosticFinding {
             section: "html".into(),
             code: "html.dompurify-uri-scheme".into(),
-            severity: Severity::Error,
+            severity: Severity::Warning,
             file: file.to_string(),
             line: *line,
             column: 1,
             message: format!(
-                "DOMPurify가 '{attr}=\"{val}\"' 값을 미허용 URI 스킴('{scheme}:')으로 간주해 속성을 제거합니다. 콜론(':') 대신 언더스코어('_')나 파이프('|') 구분자를 사용하세요."
+                "'{attr}=\"{val}\"'에 콜론(':')이 포함되어 있습니다. Uimori는 ADD_URI_SAFE_ATTR로 이를 지원하지만, 바닐라 RisuAI DOMPurify에서는 미허용 URI 스킴('{scheme}:')으로 간주해 제거할 수 있으므로 양쪽 호환이 필요하면 '_' 또는 '|' 구분자를 권장합니다."
             ),
         });
     }
@@ -2230,14 +2230,20 @@ mod tests {
             ..Default::default()
         };
         let rep = diagnose_document(&doc);
-        assert!(!rep.ok);
+        assert!(
+            rep.ok,
+            "Uimori supports colon-separated risu-* attributes via ADD_URI_SAFE_ATTR, so html.dompurify-uri-scheme must warn rather than fail diagnosis: {:?}",
+            rep.findings
+        );
         let uri_hits: Vec<_> = rep
             .findings
             .iter()
             .filter(|f| f.code == "html.dompurify-uri-scheme")
             .collect();
         assert_eq!(uri_hits.len(), 1);
+        assert_eq!(uri_hits[0].severity, Severity::Warning);
         assert!(uri_hits[0].message.contains("mk:lang:kr"));
+        assert!(uri_hits[0].message.contains("Uimori"));
 
         let redos_hits: Vec<_> = rep
             .findings

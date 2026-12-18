@@ -397,6 +397,7 @@ export interface SimulateRequest {
   scan_depth?: number | null;
   enable_recursion?: boolean;
   seed?: number;
+  llm_mock?: string | null;
 }
 
 export interface SimulateResult {

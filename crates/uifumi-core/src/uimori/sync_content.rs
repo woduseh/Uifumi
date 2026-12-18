@@ -286,37 +286,52 @@ fn sync_content_assets_in_place(
         }
         let full = workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
         let bytes = fs::read(&full)?;
+        if bytes.is_empty() {
+            return Err(UifumiError::Format(format!(
+                "에셋 파일이 비어 있어 Uimori에 업로드할 수 없습니다: {}",
+                asset.path
+            )));
+        }
+        if bytes.len() > MAX_UIMORI_IMAGE_BYTES {
+            return Err(UifumiError::Format(format!(
+                "에셋 크기가 Uimori 이미지 업로드 한도(90 MiB)를 초과했습니다: {} ({} bytes)",
+                asset.path,
+                bytes.len()
+            )));
+        }
         if detect_supported_uimori_image_mime(&bytes).is_none() {
-            return Ok(None);
+            return Err(UifumiError::Format(format!(
+                "Uimori 인플레이스 이미지 업로드는 PNG·JPEG·WebP·GIF·AVIF만 지원합니다: {} (원격 에셋을 유지하려면 keep_remote_assets: true, 아카이브 전체 임포트가 필요하면 --create-new를 사용하세요)",
+                asset.path
+            )));
         }
         let sha = sha256_hex(&bytes);
         pending_reads.insert(asset.path.clone(), (sha, bytes));
     }
 
-    let mut unique_uploads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut unique_uploads: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut seen_shas: HashSet<String> = HashSet::new();
-    for (sha, bytes) in pending_reads.values() {
+    for (rel_path, (sha, bytes)) in &pending_reads {
         if seen_shas.insert(sha.clone()) {
-            unique_uploads.push((sha.clone(), bytes.clone()));
+            unique_uploads.push((rel_path.clone(), sha.clone(), bytes.clone()));
         }
     }
 
     let mut uploaded_blobs: HashMap<String, (String, String)> = HashMap::new();
     if unique_uploads.len() <= 1 {
-        for (sha, bytes) in &unique_uploads {
+        for (rel_path, sha, bytes) in &unique_uploads {
             let resp = client.post_json(
                 "/api/package-image-blobs",
                 &json!({ "base64": B64.encode(bytes) }),
             )?;
-            if resp.status == 400 {
-                return Ok(None);
-            }
-            let parsed = parse_json_or_err(&resp, "에셋 이미지 업로드")?;
+            let parsed = parse_json_or_err(&resp, &format!("에셋 이미지 업로드 ({rel_path})"))?;
             let hash = parsed
                 .get("hash")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
-                    UifumiError::Format("Uimori 이미지 업로드 응답에 hash가 없습니다.".into())
+                    UifumiError::Format(format!(
+                        "Uimori 이미지 업로드 응답에 hash가 없습니다 ({rel_path})."
+                    ))
                 })?
                 .to_string();
             let mime = parsed
@@ -330,9 +345,9 @@ fn sync_content_assets_in_place(
         let base_url = client.base.clone();
         let origin = client.origin.clone();
         let cookie_hdr = client.cookie_header();
-        let workers = unique_uploads.len().min(4);
+        let workers = unique_uploads.len().min(8);
         let next_idx = AtomicUsize::new(0);
-        type UploadOutcome = Result<Option<(String, String, String)>>;
+        type UploadOutcome = Result<(String, String, String)>;
         let results: Mutex<Vec<UploadOutcome>> =
             Mutex::new(Vec::with_capacity(unique_uploads.len()));
 
@@ -353,8 +368,8 @@ fn sync_content_assets_in_place(
                         .tls_config(tls_config)
                         .http_status_as_error(false)
                         .max_redirects(0)
-                        .timeout_connect(Some(Duration::from_secs(10)))
-                        .timeout_global(Some(Duration::from_secs(120)))
+                        .timeout_connect(Some(Duration::from_secs(15)))
+                        .timeout_global(Some(Duration::from_secs(300)))
                         .build()
                         .into();
                     let url = format!("{base_url}/api/package-image-blobs");
@@ -363,7 +378,7 @@ fn sync_content_assets_in_place(
                         if i >= uploads_ref.len() {
                             break;
                         }
-                        let (sha, bytes) = &uploads_ref[i];
+                        let (rel_path, sha, bytes) = &uploads_ref[i];
                         let payload = match serde_json::to_vec(&json!({ "base64": B64.encode(bytes) })) {
                             Ok(p) => p,
                             Err(e) => {
@@ -387,7 +402,7 @@ fn sync_content_assets_in_place(
                                 match resp
                                     .into_body()
                                     .with_config()
-                                    .limit(128 * 1024 * 1024)
+                                    .limit(256 * 1024 * 1024)
                                     .read_to_vec()
                                 {
                                     Ok(body) => {
@@ -396,37 +411,35 @@ fn sync_content_assets_in_place(
                                             body,
                                             headers,
                                         };
-                                        if http_resp.status == 400 {
-                                            Ok(None)
-                                        } else {
-                                            parse_json_or_err(&http_resp, "에셋 이미지 업로드")
-                                                .and_then(|parsed| {
-                                                    let hash = parsed
-                                                        .get("hash")
-                                                        .and_then(|v| v.as_str())
-                                                        .ok_or_else(|| {
-                                                            UifumiError::Format(
-                                                                "Uimori 이미지 업로드 응답에 hash가 없습니다."
-                                                                    .into(),
-                                                            )
-                                                        })?
-                                                        .to_string();
-                                                    let mime = parsed
-                                                        .get("mime")
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("image/webp")
-                                                        .to_string();
-                                                    Ok(Some((sha.clone(), hash, mime)))
-                                                })
-                                        }
+                                        parse_json_or_err(
+                                            &http_resp,
+                                            &format!("에셋 이미지 업로드 ({rel_path})"),
+                                        )
+                                        .and_then(|parsed| {
+                                            let hash = parsed
+                                                .get("hash")
+                                                .and_then(|v| v.as_str())
+                                                .ok_or_else(|| {
+                                                    UifumiError::Format(format!(
+                                                        "Uimori 이미지 업로드 응답에 hash가 없습니다 ({rel_path})."
+                                                    ))
+                                                })?
+                                                .to_string();
+                                            let mime = parsed
+                                                .get("mime")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("image/webp")
+                                                .to_string();
+                                            Ok((sha.clone(), hash, mime))
+                                        })
                                     }
                                     Err(e) => Err(UifumiError::Format(format!(
-                                        "Uimori 응답 읽기 실패 ({url}): {e}"
+                                        "Uimori 응답 읽기 실패 ({url}, {rel_path}): {e}"
                                     ))),
                                 }
                             }
                             Err(e) => Err(UifumiError::Format(format!(
-                                "Uimori 서버에 연결하지 못했습니다 ({url}): {e}"
+                                "Uimori 서버에 연결하지 못했습니다 ({url}, {rel_path}): {e}"
                             ))),
                         };
                         if let Ok(mut g) = results_ref.lock() {
@@ -438,12 +451,8 @@ fn sync_content_assets_in_place(
         });
 
         for item in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            match item? {
-                Some((sha, hash, mime)) => {
-                    uploaded_blobs.insert(sha, (hash, mime));
-                }
-                None => return Ok(None),
-            }
+            let (sha, hash, mime) = item?;
+            uploaded_blobs.insert(sha, (hash, mime));
         }
     }
 
@@ -875,7 +884,10 @@ pub(super) fn sync_content_in_place(
     let mut pkg = existing.get("package").cloned().unwrap_or_else(|| json!({}));
 
     if !pkg.get("nativeRisu").is_some_and(Value::is_object) {
-        return Ok(None);
+        return Err(UifumiError::Format(format!(
+            "서재 항목({})에 Risu 패키지(package.nativeRisu)가 없어 인플레이스 동기화할 수 없습니다. 네이티브 작품은 Uimori MCP(resource_read / resource_patch / resource_save)를 사용해 주세요.",
+            link.target_id
+        )));
     }
 
     let remote_asset_count = pkg

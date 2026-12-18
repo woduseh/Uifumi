@@ -90,6 +90,12 @@ fn seeded_lua_matches_uimori_rng_and_utc_clock_in_independent_cases() {
             local leap = os.time({year=2024, month=2, day=29, hour=13})
             assert(os.date('%c %j %w', leap) == '2024-02-29 13:00:00 060 4')
             assert(os.date('!*t', -1).year == 1969)
+            math.randomseed()
+            setChatVar('id', 'replay_a', math.random(1, 1000000))
+            for _, args in ipairs({{0}, {1.5}, {4, 3}, {0, 2^48 + 1}, {math.mininteger, math.maxinteger}}) do
+              local ok, err = pcall(math.random, table.unpack(args))
+              assert(not ok and err == 'RISU_NATIVE_RANDOM_ARGUMENT')
+            end
             math.randomseed(os.time())
             setChatVar('id', 'reset', math.random(1, 1000000))
             "#,
@@ -101,19 +107,20 @@ fn seeded_lua_matches_uimori_rng_and_utc_clock_in_independent_cases() {
         ..Default::default()
     });
     let results = simulate_document_batch(&doc, &SimulateRequest::default(), &cases);
-    // Uimori 405f1ff2, runNativeRisuLua with matching randomSeed and now=946684800000.
+    // Uimori v0.63 (commit 097a2e4c / PR #415): Lua 5.4 unbiased PRNG with matching randomSeed and now=946684800000.
     let expected = [
-        ["859795", "394302", "480588"],
-        ["1", "312644", "573197"],
-        ["1", "437652", "642587"],
-        ["7162", "789910", "171106"],
-        ["1", "312644", "573197"],
+        ["275394", "909833", "391084"],
+        ["39800", "714904", "688402"],
+        ["248945", "350282", "709845"],
+        ["21868", "487138", "317189"],
+        ["39800", "714904", "688402"],
     ];
     assert_eq!(results.len(), expected.len());
     for ((_, res), draws) in results.iter().zip(expected) {
         assert_eq!(res.lua_error, None);
         assert_eq!(res.after_cbs, "946684800");
-        assert_eq!(res.resolved_variables["reset"], "54796");
+        assert_eq!(res.resolved_variables["reset"], "734944");
+        assert_eq!(res.resolved_variables["replay_a"], draws[0]);
         assert_eq!(
             ["a", "b", "c"].map(|k| res.resolved_variables[k].as_str()),
             draws
@@ -162,6 +169,100 @@ fn seeded_scenarios_advance_across_turns_and_restart_on_replay() {
             .iter()
             .map(|turn| &turn.resolved_variables["n"])
             .collect();
-        assert_eq!(draws, ["1", "312644", "573197"]);
+        assert_eq!(draws, ["39800", "109", "86654"]);
     }
+}
+
+#[test]
+fn lua_llm_awaitable_on_form_submit_stop_chat_edittrans_and_cbs_asset_tags_match_uimori_v063() {
+    // 1. LLM / axLLM / simpleLLM work both directly and via :await(), respect llm_mock, and block on display
+    let llm_doc = WorkspaceDocument {
+        first_message: "ok".into(),
+        lua_triggers: vec![LuaTriggerItem {
+            id: "t_llm".into(),
+            trigger_id: "t_llm".into(),
+            name: "llm_probe".into(),
+            event: "start".into(),
+            content: r#"
+                function onFormSubmit(id, data)
+                  local a = LLM(id, { { role = "user", content = data } })
+                  local b = axLLM(id, "aux"):await()
+                  local c = simpleLLM(id, "simple"):await()
+                  setChatVar(id, "received", tostring(data))
+                  setChatVar(id, "direct_ok", tostring(a.success) .. ":" .. a.result)
+                  setChatVar(id, "awaited_ok", tostring(b.success) .. ":" .. b.result .. "|" .. c.result)
+                  return false
+                end
+            "#
+            .into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let form_res = simulate_document(
+        &llm_doc,
+        &SimulateRequest {
+            message: "action=cast&slot=2".into(),
+            lua_event: Some("form".into()),
+            llm_mock: Some("mock-reply".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(form_res.lua_error, None);
+    assert_eq!(form_res.resolved_variables["received"], "action=cast&slot=2");
+    assert_eq!(form_res.resolved_variables["direct_ok"], "true:mock-reply");
+    assert_eq!(
+        form_res.resolved_variables["awaited_ok"],
+        "true:mock-reply|mock-reply"
+    );
+    assert!(form_res.lua_logs.iter().any(|l| l.starts_with("[LLM]")));
+    assert!(form_res.lua_logs.iter().any(|l| l.starts_with("[axLLM]")));
+    assert!(form_res.lua_logs.iter().any(|l| l.starts_with("[simpleLLM]")));
+    assert!(form_res.lua_logs.iter().any(|l| l == "[effect] stopChat"));
+
+    // Display event must block LLM just like Uimori's RISU_NATIVE_INTERACTION_BLOCKED
+    let display_llm_doc = WorkspaceDocument {
+        first_message: "hi".into(),
+        lua_triggers: vec![trigger("LLM('id', 'nope')")],
+        ..Default::default()
+    };
+    let blocked = simulate_document(&display_llm_doc, &SimulateRequest::default());
+    assert!(blocked
+        .lua_error
+        .as_deref()
+        .is_some_and(|e| e.contains("display 이벤트에서는")));
+
+    // 2. edittrans regex mode and Uimori asset CBS tags ({{bg}}, {{path}}, {{source}}, {{video-img}})
+    let asset_doc = WorkspaceDocument {
+        first_message: "{{bg::{{getvar::scene}}}}|{{path::{{getvar::scene}}}}|{{source::{{getvar::scene}}}}|{{video-img::{{getvar::clip}}}}|RAW_TAG".into(),
+        regex_scripts: vec![RegexItem {
+            id: "rx_trans".into(),
+            comment: "Translate post-process".into(),
+            regex_type: "edittrans".into(),
+            flag: "g".into(),
+            able_flag: true,
+            in_pattern: "RAW_TAG".into(),
+            out_pattern: "TRANSLATED".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let trans_res = simulate_document(
+        &asset_doc,
+        &SimulateRequest {
+            mode: "edittrans".into(),
+            variables: BTreeMap::from([
+                ("scene".into(), "night_castle".into()),
+                ("clip".into(), "intro_loop".into()),
+            ]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(trans_res.lua_error, None);
+    assert_eq!(
+        trans_res.after_regex,
+        "{{bg::night_castle}}|{{path::night_castle}}|{{source::night_castle}}|{{video-img::intro_loop}}|TRANSLATED"
+    );
+    assert_eq!(trans_res.applied_regex, vec!["Translate post-process"]);
 }

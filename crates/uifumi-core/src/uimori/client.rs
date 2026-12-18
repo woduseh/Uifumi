@@ -73,8 +73,8 @@ impl UimoriClient {
             .tls_config(tls_config)
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(120)))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(300)))
             .build();
         Ok(Self {
             agent: config.into(),
@@ -140,7 +140,7 @@ impl UimoriClient {
         let body = resp
             .into_body()
             .with_config()
-            .limit(256 * 1024 * 1024)
+            .limit(1024 * 1024 * 1024)
             .read_to_vec()
             .map_err(|e| UifumiError::Format(format!("Uimori 응답 읽기 실패 ({url}): {e}")))?;
         Ok(HttpBytesResponse {
@@ -174,7 +174,7 @@ impl UimoriClient {
         let body = resp
             .into_body()
             .with_config()
-            .limit(128 * 1024 * 1024)
+            .limit(256 * 1024 * 1024)
             .read_to_vec()
             .map_err(|e| UifumiError::Format(format!("Uimori 응답 읽기 실패 ({url}): {e}")))?;
         Ok(HttpBytesResponse {

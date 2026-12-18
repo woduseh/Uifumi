@@ -74,6 +74,8 @@ pub struct TestTurn {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lua_event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_mock: Option<String>,
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
     pub variables: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
@@ -103,6 +105,8 @@ pub struct TestScenario {
     pub seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_lua: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_mock: Option<String>,
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
     pub variables: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
@@ -289,6 +293,10 @@ fn run_single_scenario(
             scan_depth: scenario.scan_depth,
             enable_recursion: base_recursion,
             seed: scenario.seed,
+            llm_mock: turn
+                .llm_mock
+                .clone()
+                .or_else(|| scenario.llm_mock.clone()),
         };
 
         let res = simulate_turn(doc, &sim_req, &mut state);
