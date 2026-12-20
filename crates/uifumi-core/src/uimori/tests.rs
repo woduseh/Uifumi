@@ -1241,6 +1241,7 @@ fn list_uimori_library_excludes_native_works_and_native_presets() {
                             {"id": "pr_legacy", "revision": 1, "title": "Legacy Preset", "role": "translation"},
                             {"id": "pr_native_summary", "revision": 2, "title": "Pheme Native", "role": "main", "programKind": "native-semantic"},
                             {"id": "pr_native_full", "revision": 2, "title": "Native Full", "role": "main", "program": {"kind": "native-semantic", "version": 1}},
+                            {"id": "pr_native_trans", "revision": 2, "title": "Hermeneia Native", "role": "translation", "programKind": "native-translation-v1"},
                             {"id": "pr_unknown", "revision": 1, "title": "Future Preset", "role": "main", "programKind": "future-v2"}
                         ]
                     })
@@ -1488,21 +1489,23 @@ fn explicit_pull_and_sync_reject_native_work_and_native_preset_without_create_ne
 }
 
 #[test]
-fn explicit_pull_and_sync_reject_native_persona_and_module_formats() {
+fn explicit_pull_and_sync_reject_native_persona_module_and_translation_formats() {
     let stage = tempfile::tempdir().unwrap();
     let ws = stage.path().join("linked_mod");
+    let preset_ws = stage.path().join("linked_preset");
     init_workspace(&ws, ArtifactKind::Risum, "LinkedMod").unwrap();
+    init_workspace(&preset_ws, ArtifactKind::Risup, "LinkedTransPreset").unwrap();
 
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
     let base_url = format!("http://{addr}");
 
     let handle = thread::spawn(move || {
-        for _ in 0..8 {
+        for _ in 0..13 {
             let req = server
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
-                .expect("mock native persona/module guard server timed out");
+                .expect("mock native persona/module/translation guard server timed out");
             let resp = match (req.method().as_str(), req.url()) {
                 ("GET", "/api/session") => tiny_http::Response::from_string(
                     r#"{"required":false,"authenticated":true}"#,
@@ -1527,6 +1530,17 @@ fn explicit_pull_and_sync_reject_native_persona_and_module_formats() {
                 ("GET", "/api/resources/content/module_native_1") => {
                     tiny_http::Response::from_string(
                         r#"{"id":"module_native_1","revision":3,"kind":"module","format":"native-module-v1","title":"Native Module","module":{}}"#,
+                    )
+                }
+                ("GET", "/api/prompt-presets/preset_trans_1/risu-export") => {
+                    tiny_http::Response::from_string(
+                        r#"{"code":"RISU_EXPORT_MODULE_UNSUPPORTED"}"#,
+                    )
+                    .with_status_code(409)
+                }
+                ("GET", "/api/resources/prompt-preset/preset_trans_1") => {
+                    tiny_http::Response::from_string(
+                        r#"{"id":"preset_trans_1","revision":2,"title":"Hermeneia Native","role":"translation","program":{"kind":"native-translation-v1","version":1}}"#,
                     )
                 }
                 other => panic!("Unexpected request: {other:?}"),
@@ -1566,7 +1580,7 @@ fn explicit_pull_and_sync_reject_native_persona_and_module_formats() {
     let sync_module_err = push_to_uimori(
         &ws,
         &UimoriPushRequest {
-            base_url,
+            base_url: base_url.clone(),
             access_token: None,
             create_chat: false,
             target_id: Some("module_native_1".into()),
@@ -1577,6 +1591,35 @@ fn explicit_pull_and_sync_reject_native_persona_and_module_formats() {
     .to_string();
     assert!(sync_module_err.contains("네이티브 모듈"), "{sync_module_err}");
     assert!(sync_module_err.contains("native-module-v1"), "{sync_module_err}");
+
+    let pull_trans_err = pull_from_uimori(
+        &UimoriPullRequest {
+            base_url: base_url.clone(),
+            access_token: None,
+            resource_kind: "prompt-preset".into(),
+            target_id: "preset_trans_1".into(),
+        },
+        &stage.path().join("pull_trans"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(pull_trans_err.contains("네이티브 번역 프리셋"), "{pull_trans_err}");
+    assert!(pull_trans_err.contains("native-translation-v1"), "{pull_trans_err}");
+
+    let sync_trans_err = push_to_uimori(
+        &preset_ws,
+        &UimoriPushRequest {
+            base_url,
+            access_token: None,
+            create_chat: false,
+            target_id: Some("preset_trans_1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(sync_trans_err.contains("네이티브 번역 프리셋"), "{sync_trans_err}");
+    assert!(sync_trans_err.contains("native-translation-v1"), "{sync_trans_err}");
 
     handle.join().unwrap();
 }

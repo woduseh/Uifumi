@@ -725,7 +725,7 @@ pub(super) fn sync_content_in_place(
 
     if !pkg.get("nativeRisu").is_some_and(Value::is_object) {
         return Err(UifumiError::Format(format!(
-            "서재 항목({})에 Risu 패키지(package.nativeRisu)가 없어 인플레이스 동기화할 수 없습니다. 네이티브 작품은 Uimori MCP(resource_read / resource_patch / resource_save)를 사용해 주세요.",
+            "서재 항목({})에 Risu 패키지(package.nativeRisu)가 없어 인플레이스 동기화할 수 없습니다. 네이티브 콘텐츠는 Uimori MCP(resource_read / resource_patch / resource_save)를 사용해 주세요.",
             link.target_id
         )));
     }

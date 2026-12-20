@@ -43,16 +43,11 @@ const CATEGORY_LABELS: Record<string, string> = {
   assets: '에셋',
   variables: '변수',
   toggles: '토글',
-  ui: 'UI/HTML',
-  meta: '설정·확장',
+  html: 'HTML',
 };
 
 function matchesDiagnosticCategory(section: string, category: string): boolean {
   if (category === 'all') return true;
-  if (category === 'ui') return section === 'ui' || section === 'html';
-  if (category === 'meta') {
-    return section === 'manifest' || section === 'module';
-  }
   return section === category;
 }
 

@@ -11,7 +11,7 @@ interface OnboardingViewProps {
 
 const FOLDER_TREE = `my-bot/
 ├── uifumi.yaml              # 포맷 v2 매니페스트: 작품 이름, 포맷 종류, 태그, 프리셋 파라미터
-├── description.md           # 캐릭터/모듈 설명 (.risup은 main-prompt.md / jailbreak.md / prompts/)
+├── description.md           # 캐릭터/모듈 설명 (.risup은 main-prompt.md / jailbreak.md)
 ├── first-message.md         # 첫 메시지 (.charx)
 ├── personality.md           # 캐릭터 성격 (.charx, 비어 있지 않을 때만 생성)
 ├── scenario.md              # 시나리오 (.charx, 비어 있지 않을 때만 생성)
@@ -22,6 +22,7 @@ const FOLDER_TREE = `my-bot/
 ├── toggles.txt              # 커스텀 토글 정의
 ├── greetings/               # 대체 인사말 (.md) + _order.yaml
 ├── lorebook/                # 폴더 = OS 하위 디렉터리, 항목 = YAML 프론트매터 .md + _order.yaml
+├── prompts/                 # 프롬프트 템플릿 블록 (.risup) + _order.yaml
 ├── scripts/
 │   ├── lua/                 # Lua 트리거 (.lua) + _order.yaml
 │   ├── regex/               # 정규식 규칙 (.yaml) + _order.yaml
@@ -113,8 +114,9 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
             <div className="flow-step">
               <span className="flow-step-title">실시간 진단 후 원본 규격 제본</span>
               <span className="flow-step-desc">
-                편집기 밑줄과 우측 인스펙터(또는 F6 전체화면 진단실)로 CBS·Lua·에셋 참조를 점검한 뒤
-                Ctrl+E로 원본 확장 필드가 보존된 아카이브를 생성합니다.
+                편집기 밑줄과 우측 인스펙터(또는 F6 전체화면 진단실)로
+                CBS·Lua·정규식·로어북·HTML·에셋 참조를 점검한 뒤 Ctrl+E로 원본 확장 필드가 보존된
+                아카이브를 생성합니다.
               </span>
             </div>
           </div>
@@ -164,8 +166,9 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
               <tr>
                 <td className="mono-cell">risu_diagnose</td>
                 <td>
-                  읽기 전용 공방 구조 요약(inspect), 정적 진단(CBS·Lua·정규식·에셋·변수), 무손실
-                  왕복 검증, 통합 감사, 구조 비교
+                  읽기 전용 공방 구조 요약(inspect), 정적
+                  진단(CBS·Lua·정규식·로어북·HTML·에셋·변수·토글), 무손실 왕복 검증, 통합 감사, 구조
+                  비교
                 </td>
               </tr>
               <tr>
@@ -185,8 +188,8 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
               <tr>
                 <td className="mono-cell">risu_assets</td>
                 <td>
-                  에셋 조회·썸네일 이미지 프리뷰·입고·WebP 최적화·이름 변경(본문 참조 자동
-                  갱신)·삭제
+                  에셋 조회·이미지 프리뷰(썸네일/원본·배치)·입고(경로/base64)·WebP 최적화·이름
+                  변경(본문 참조 자동 갱신)·삭제
                 </td>
               </tr>
             </tbody>
@@ -214,6 +217,10 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
               <tr>
                 <td className="mono-cell">Ctrl + E</td>
                 <td>현재 공방을 .charx / .risum / .risup 아카이브로 제본</td>
+              </tr>
+              <tr>
+                <td className="mono-cell">Ctrl + Shift + E</td>
+                <td>Uimori 연결 설정 열기 및 서재에 반영</td>
               </tr>
               <tr>
                 <td className="mono-cell">F5</td>

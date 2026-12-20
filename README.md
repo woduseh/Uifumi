@@ -17,8 +17,8 @@ Uifumi is a Windows-native authoring studio, lightweight CLI, and MCP server for
 ```text
 my-bot/
 ├── uifumi.yaml                 # Format v2 manifest: artifact name, version, tags, preset parameters
-├── description.md              # Character or module description
-├── first-message.md            # First message (.charx)
+├── description.md              # Character or module description (.risup uses main-prompt.md)
+├── first-message.md            # First message (.charx; .risup uses jailbreak.md)
 ├── personality.md              # Character personality (.charx, written only when non-empty)
 ├── scenario.md                 # Scenario (.charx, written only when non-empty)
 ├── global-note.md              # Global note
@@ -59,7 +59,7 @@ Run `uifumi.exe --help` for full options.
 # Simulate locally, run multi-turn YAML test suites, rename variables, or optimize images
 .\target\release\uifumi.exe simulate .\my-bot --message "Entered the library" --mode editdisplay --var hp=100
 .\target\release\uifumi.exe test .\my-bot
-.\target\release\uifumi.exe rename-var .\my-bot hp health
+.\target\release\uifumi.exe rename-var .\my-bot hp health --scope chat
 .\target\release\uifumi.exe optimize-webp .\my-bot
 
 # Sync with a local or HTTPS Uimori server (reads UIMORI_ACCESS_TOKEN by default; override with --token-env)
@@ -75,9 +75,9 @@ Run `uifumi.exe --help` for full options.
 ### Working with existing projects
 
 - Use a new or empty destination for `init`, `unpack`, and `pull-uimori`. To replace an existing workspace explicitly, pass `--overwrite` (MCP `overwrite: true`). The previous folder stays in a sibling directory reported as `backup_dir`. Its library link and assets do not carry over.
-- A linked `push-uimori` syncs in place directly over the current remote revision by default (optional CAS) and stops if the linked target disappeared (HTTP 404) or if local `assets/` is empty while the remote item still holds assets. Pass `--expected-revision <N>` (MCP `expected_revision`) only when you want strict optimistic-concurrency rejection on remote changes, `--target-id <ID>` (MCP `target_id`/`uimori_id`) to link and sync an existing remote item directly without an extra pull, `--keep-remote-assets` (`keep_remote_assets: true`) to preserve remote assets on asset-less hosts, `--allow-empty-assets` (`allow_empty_assets: true`) to clear remote assets intentionally, `--create-new` (`create_new: true`) to import as a separate item and relink, or MCP `dry_run: true` on `risu_pack` to preview the pack/push plan without writing files or mutating Uimori. Omitting `--kind` (`resource_kind`) on `pull-uimori` / `audit --uimori-id` automatically tries `content` first and falls back to `prompt-preset` on HTTP 404.
-- Uimori Native content (`format: "native-work-v1" | "native-persona-v1" | "native-module-v1"`) and Native Creative Presets (`programKind: "native-semantic"`) are not Risu archives (`.charx`/`.risum`/`.risup`), so they are automatically excluded from `list-uimori`, `audit --all-uimori`, and the Studio library picker, and safely rejected with a clear guidance error on explicit `pull-uimori` or in-place `push-uimori`. Edit them in Uimori Studio or via Uimori MCP (`resource_read` / `resource_patch` / `resource_save`) instead.
-- An explicit `simulate --seed` makes Lua 5.4 and CBS randomness reproducible and fixes the clock at midnight UTC on 2000-01-01. `--mode edittrans` tests translation post-processing regex rules, and `--llm-mock <TEXT>` (MCP `llm_mock`) stubs offline Lua `LLM`/`axLLM`/`simpleLLM` calls. `simulate .\my-bot --cases-stdin --json` reads a JSON array such as `[{"message":"library"},{"message":"garden"}]`, loads the workspace once, and returns independent results in order. Use `test` for stateful scenarios.
+- A linked `push-uimori` syncs in place directly over the current remote revision by default (optional CAS), transparently preserves remote-only Uimori extension fields, uploads changed PNG/JPEG/WebP/GIF/AVIF assets (up to 90 MiB each) incrementally, and stops if the linked target disappeared (HTTP 404) or if local `assets/` is empty while the remote item still holds assets. Pass `--expected-revision <N>` (MCP `expected_revision`) only when you want strict optimistic-concurrency rejection on remote changes, `--target-id <ID>` (MCP `target_id`/`uimori_id`) to link and sync an existing remote item directly without an extra pull, `--keep-remote-assets` (`keep_remote_assets: true`) to preserve remote assets on asset-less hosts, `--allow-empty-assets` (`allow_empty_assets: true`) to clear remote assets intentionally, `--create-new` (`create_new: true`) to import as a separate item and relink, or MCP `dry_run: true` on `risu_pack` to preview the pack/push plan without writing files or mutating Uimori. Omitting `--kind` (`resource_kind`) on `pull-uimori` / `audit --uimori-id` automatically tries `content` first and falls back to `prompt-preset` on HTTP 404.
+- Uimori Native content (`format: "native-work-v1" | "native-persona-v1" | "native-module-v1"`) and Native Presets (`programKind: "native-semantic" | "native-translation-v1"`) are not Risu archives (`.charx`/`.risum`/`.risup`), so they are automatically excluded from `list-uimori`, `audit --all-uimori`, and the Studio library picker, and safely rejected with a clear guidance error on explicit `pull-uimori` or in-place `push-uimori`. Edit them in Uimori Studio or via Uimori MCP (`resource_read` / `resource_patch` / `resource_save`) instead.
+- An explicit `simulate --seed` makes Lua 5.4 and CBS randomness reproducible and fixes the clock at midnight UTC on 2000-01-01. The simulator supports regex meta-flags (`<order N>`, `<move_top>`, `<move_bottom>`, `<cbs>`), `@@indicator`, `{{rollp}}`, dynamic `upsertLocalLoreBook`, `--mode edittrans` for translation post-processing regex rules, and `--llm-mock <TEXT>` (MCP `llm_mock`) to stub offline Lua `LLM`/`axLLM`/`simpleLLM` calls. `simulate .\my-bot --cases-stdin --json` reads a JSON array such as `[{"message":"library"},{"message":"garden"}]`, loads the workspace once, and returns independent results in order. Use `test` for stateful scenarios.
 
 [Code and regression test map (Korean)](REPO-MAP.md)
 
