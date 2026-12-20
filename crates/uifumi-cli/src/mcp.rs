@@ -15,13 +15,10 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_MCP_LINE_BYTES: usize = 64 * 1024 * 1024;
 const MCP_INSTRUCTIONS: &str = "\
 Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 다룹니다.
-- 자유로운 파일 편집: 공방의 마크다운·YAML·Lua·텍스트 파일은 에이전트 기본 파일 도구로 직접 읽고 수정·추가합니다.
-- 자동 인식과 보존: 새 파일은 `_order.yaml`을 건드리지 않아도 로드되며(순서 지정이나 Lua 이벤트·조건 설정 시에만 편집), `.uifumi/raw.json`은 미지원 확장 필드를 자동 보존하므로 직접 수정할 필요가 없습니다.
-- 6개 도메인 도구: 해체·초기화·풀(`risu_unpack`), 제본·푸시(`risu_pack`), 읽기 전용 탐색·진단·왕복검증·감사·비교(`risu_diagnose`), 전역 변수 리팩터링(`risu_refactor`), 시뮬레이션·정규식·시나리오 테스트(`risu_simulate`), 에셋 조회·프리뷰(썸네일/원본·배치)·입고(경로/base64)·최적화·변경(`risu_assets`)을 목적에 맞게 사용합니다.
-- Uimori v0.63+ 연동: `risu_unpack(action=\"uimori_pull\")`과 `risu_diagnose(action=\"audit\")`는 `resource_kind` 생략 시 콘텐츠→프리셋을 자동 판별합니다. `risu_pack(action=\"uimori_push\")`는 `expected_revision`을 생략하면 서재의 최신 메타데이터를 유지한 채 마찰 없이 즉시 인플레이스 반영하며(`target_id`/`uimori_id`로 미연결 공방 직접 연결 가능), 명시한 경우에만 리비전 충돌을 검사합니다. 네이티브 작품(`native-work-v1`)과 네이티브 창작 프리셋(`native-semantic`)은 Uimori MCP(`resource_read` / `resource_patch` / `resource_save`)로 편집합니다.
-- 시뮬레이션: `risu_simulate`는 `edittrans` 정규식 모드와 `llm_mock`(Lua `LLM`/`axLLM`/`simpleLLM` 오프라인 모의 응답)을 지원합니다.
-- 권장 워크플로: 낯선 공방은 `risu_diagnose(action=\"inspect\")`로 구조를 1회에 파악하고, 필요 시 `dry_run: true`로 변경·푸시 영향을 미리 확인할 수 있습니다.
-- 경로: 서버 작업 디렉터리와 무관하게 절대 경로를 사용합니다.";
+- 공방의 마크다운·YAML·Lua·텍스트 파일은 기본 파일 도구로 직접 읽고 수정·추가합니다.
+- 새 파일은 `_order.yaml`을 편집하지 않아도 자동 로드됩니다(순서나 Lua 이벤트·조건 지정 시에만 편집). `.uifumi/raw.json`은 미승격 확장 필드를 자동 보존하므로 직접 수정할 필요가 없습니다.
+- Risu 아카이브 전용이며, Uimori 네이티브 포맷(`native-work-v1`·`native-persona-v1`·`native-module-v1`·`native-semantic`)은 Uimori MCP로 편집합니다.
+- 모든 경로 인자는 서버 작업 디렉터리와 무관하게 절대 경로를 사용합니다.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum McpTool {
@@ -326,7 +323,7 @@ fn risu_simulate_tool() -> Value {
 fn risu_diagnose_tool() -> Value {
     json!({
         "name": McpTool::Diagnose.name(),
-        "description": "공방·아카이브의 읽기 전용 구조 요약(inspect), 정적 오류 진단(diagnose), 무손실 왕복 검증(roundtrip), 원샷 통합 감사(audit), 구조 비교(diff)를 수행합니다. 변수명 변경은 risu_refactor를 사용하세요.",
+        "description": "공방·아카이브의 읽기 전용 구조 요약(inspect), 정적 오류 진단(diagnose), 무손실 왕복 검증(roundtrip), 원샷 통합 감사(audit), 구조 비교(diff)를 수행합니다.",
         "annotations": {
             "title": "Diagnose & Inspect Workspace",
             "readOnlyHint": true,
@@ -364,7 +361,7 @@ fn risu_diagnose_tool() -> Value {
                 },
                 "all_uimori": { "type": "boolean", "description": "action=audit 시 Uimori 서재 전체 항목을 임시 폴더에서 일괄 감사할지 여부 (기본 false)" },
                 "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 환경변수·레지스트리 자동 조회)" },
-                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 가급적 token_env 환경변수 조회 권장)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 생략 시 token_env 환경변수 사용)" },
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "message": { "type": "string", "description": "action=audit 시뮬레이션 입력 메시지 (기본 Hello)" },
                 "run_lua": { "type": "boolean", "description": "action=audit 시 Lua 트리거 실행 여부 (기본 true)" },
@@ -466,7 +463,7 @@ fn risu_unpack_tool() -> Value {
                 },
                 "name": { "type": "string", "description": "init 시 작품 표시 이름 (기본 '새 작품')" },
                 "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
-                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 가급적 token_env 환경변수 조회 권장)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 생략 시 token_env 환경변수 사용)" },
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "resource_kind": {
                     "type": "string",
@@ -520,7 +517,7 @@ fn risu_pack_tool() -> Value {
                     "description": "배치 uimori_push 대상 공방 폴더 경로 목록"
                 },
                 "base_url": { "type": "string", "description": "Uimori 서버 URL (생략 시 UIMORI_URL, UIMORI_PUBLIC_ORIGIN 또는 http://127.0.0.1:4310)" },
-                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 가급적 token_env 환경변수 조회 권장)" },
+                "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 생략 시 token_env 환경변수 사용)" },
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
                 "create_new": { "type": "boolean", "description": "uimori_push 시 기존 서재 연결을 무시하고 새 항목으로 별도 등록한 뒤 현재 공방을 연결 (기본 false)" },

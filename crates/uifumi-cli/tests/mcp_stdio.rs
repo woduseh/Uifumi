@@ -80,7 +80,7 @@ fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
     assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
     assert!(init["result"]["instructions"]
         .as_str()
-        .is_some_and(|s| s.contains("risu_refactor")));
+        .is_some_and(|s| s.contains("_order.yaml") && s.contains(".uifumi/raw.json")));
     mcp.send_raw(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
 
     // 2. tools/list: 6 tools with MCP annotations
