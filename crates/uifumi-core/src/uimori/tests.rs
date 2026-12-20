@@ -1232,6 +1232,8 @@ fn list_uimori_library_excludes_native_works_and_native_presets() {
                             {"id": "mod_risu", "revision": 2, "kind": "module", "title": "RisuMod", "hasPackage": true},
                             {"id": "work_native_clean", "revision": 1, "kind": "bot", "format": "native-work-v1", "title": "NativeWork"},
                             {"id": "work_native_with_pkg", "revision": 1, "kind": "bot", "format": "native-work-v1", "title": "NativeWorkPkg", "hasPackage": true},
+                            {"id": "persona_native", "revision": 1, "kind": "persona", "format": "native-persona-v1", "title": "NativePersona", "hasPackage": true},
+                            {"id": "module_native", "revision": 1, "kind": "module", "format": "native-module-v1", "title": "NativeModule", "hasPackage": true},
                             {"id": "plain_no_pkg", "revision": 1, "kind": "bot", "title": "PlainDoc", "hasPackage": false}
                         ],
                         "promptPresets": [
@@ -1481,6 +1483,100 @@ fn explicit_pull_and_sync_reject_native_work_and_native_preset_without_create_ne
     assert!(sync_preset_err.contains("Uimori 스튜디오"), "{sync_preset_err}");
     assert!(sync_preset_err.contains("resource_patch"), "{sync_preset_err}");
     assert!(!sync_preset_err.contains("--create-new"), "{sync_preset_err}");
+
+    handle.join().unwrap();
+}
+
+#[test]
+fn explicit_pull_and_sync_reject_native_persona_and_module_formats() {
+    let stage = tempfile::tempdir().unwrap();
+    let ws = stage.path().join("linked_mod");
+    init_workspace(&ws, ArtifactKind::Risum, "LinkedMod").unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let handle = thread::spawn(move || {
+        for _ in 0..8 {
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("mock native persona/module guard server timed out");
+            let resp = match (req.method().as_str(), req.url()) {
+                ("GET", "/api/session") => tiny_http::Response::from_string(
+                    r#"{"required":false,"authenticated":true}"#,
+                ),
+                ("GET", "/api/content/persona_native_1/risu-export") => {
+                    tiny_http::Response::from_string(
+                        r#"{"code":"RISU_EXPORT_MODULE_UNSUPPORTED"}"#,
+                    )
+                    .with_status_code(409)
+                }
+                ("GET", "/api/resources/content/persona_native_1") => {
+                    tiny_http::Response::from_string(
+                        r#"{"id":"persona_native_1","revision":2,"kind":"persona","format":"native-persona-v1","title":"Native Persona","persona":{}}"#,
+                    )
+                }
+                ("GET", "/api/content/module_native_1/risu-export") => {
+                    tiny_http::Response::from_string(
+                        r#"{"code":"RISU_EXPORT_MODULE_UNSUPPORTED"}"#,
+                    )
+                    .with_status_code(409)
+                }
+                ("GET", "/api/resources/content/module_native_1") => {
+                    tiny_http::Response::from_string(
+                        r#"{"id":"module_native_1","revision":3,"kind":"module","format":"native-module-v1","title":"Native Module","module":{}}"#,
+                    )
+                }
+                other => panic!("Unexpected request: {other:?}"),
+            };
+            let _ = req.respond(resp);
+        }
+    });
+
+    let pull_persona_err = pull_from_uimori(
+        &UimoriPullRequest {
+            base_url: base_url.clone(),
+            access_token: None,
+            resource_kind: "content".into(),
+            target_id: "persona_native_1".into(),
+        },
+        &stage.path().join("pull_persona"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(pull_persona_err.contains("네이티브 페르소나"), "{pull_persona_err}");
+    assert!(pull_persona_err.contains("native-persona-v1"), "{pull_persona_err}");
+
+    let pull_module_err = pull_from_uimori(
+        &UimoriPullRequest {
+            base_url: base_url.clone(),
+            access_token: None,
+            resource_kind: "content".into(),
+            target_id: "module_native_1".into(),
+        },
+        &stage.path().join("pull_module"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(pull_module_err.contains("네이티브 모듈"), "{pull_module_err}");
+    assert!(pull_module_err.contains("native-module-v1"), "{pull_module_err}");
+
+    let sync_module_err = push_to_uimori(
+        &ws,
+        &UimoriPushRequest {
+            base_url,
+            access_token: None,
+            create_chat: false,
+            target_id: Some("module_native_1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(sync_module_err.contains("네이티브 모듈"), "{sync_module_err}");
+    assert!(sync_module_err.contains("native-module-v1"), "{sync_module_err}");
 
     handle.join().unwrap();
 }

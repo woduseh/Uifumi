@@ -26,12 +26,18 @@ use uuid::Uuid;
 
 const MAX_UIMORI_IMAGE_BYTES: usize = 90 * 1024 * 1024;
 const NATIVE_WORK_FORMAT: &str = "native-work-v1";
+const NATIVE_PERSONA_FORMAT: &str = "native-persona-v1";
+const NATIVE_MODULE_FORMAT: &str = "native-module-v1";
 const NATIVE_CREATIVE_PROGRAM_KIND: &str = "native-semantic";
 
-pub(super) fn is_native_work_content(v: &Value) -> bool {
+pub(super) fn native_content_format(v: &Value) -> Option<&str> {
     v.get("format")
         .and_then(Value::as_str)
-        .is_some_and(|f| f == NATIVE_WORK_FORMAT)
+        .filter(|f| matches!(*f, NATIVE_WORK_FORMAT | NATIVE_PERSONA_FORMAT | NATIVE_MODULE_FORMAT))
+}
+
+pub(super) fn is_native_content(v: &Value) -> bool {
+    native_content_format(v).is_some()
 }
 
 pub(super) fn is_native_creative_preset(v: &Value) -> bool {
@@ -43,9 +49,14 @@ pub(super) fn is_native_creative_preset(v: &Value) -> bool {
             .is_some_and(|k| k == NATIVE_CREATIVE_PROGRAM_KIND)
 }
 
-pub(super) fn native_work_unsupported_error(target_id: &str) -> UifumiError {
+pub(super) fn native_content_unsupported_error(target_id: &str, format: &str) -> UifumiError {
+    let label = match format {
+        NATIVE_PERSONA_FORMAT => "네이티브 페르소나",
+        NATIVE_MODULE_FORMAT => "네이티브 모듈",
+        _ => "네이티브 작품",
+    };
     UifumiError::Format(format!(
-        "Uimori 네이티브 작품({target_id}, format={NATIVE_WORK_FORMAT})은 Risu .charx/.risum 아카이브가 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch / resource_save)에서 편집해 주세요."
+        "Uimori {label}({target_id}, format={format})은 Risu .charx/.risum 아카이브가 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch / resource_save)에서 편집해 주세요."
     ))
 }
 
@@ -93,13 +104,16 @@ fn check_native_pull_rejection(
             err_code.as_deref(),
             Some("NATIVE_WORK_RISU_UNSUPPORTED" | "NATIVE_WORK_EXPORT_UNSUPPORTED")
         ) {
-            return Err(native_work_unsupported_error(target_id));
+            return Err(native_content_unsupported_error(
+                target_id,
+                NATIVE_WORK_FORMAT,
+            ));
         }
         if let Ok(meta_resp) = client.get_bytes(&format!("/api/resources/content/{target_id}")) {
             if (200..300).contains(&meta_resp.status) {
                 if let Ok(meta) = serde_json::from_slice::<Value>(&meta_resp.body) {
-                    if is_native_work_content(&meta) {
-                        return Err(native_work_unsupported_error(target_id));
+                    if let Some(fmt) = native_content_format(&meta) {
+                        return Err(native_content_unsupported_error(target_id, fmt));
                     }
                 }
             }
@@ -301,7 +315,7 @@ pub fn list_uimori_library(
 
     if let Some(contents) = json.get("contents").and_then(|v| v.as_array()) {
         for c in contents {
-            if is_native_work_content(c) {
+            if is_native_content(c) {
                 continue;
             }
             let has_pkg = c
@@ -675,8 +689,8 @@ pub fn preview_push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> 
             }));
         }
 
-        if is_native_work_content(&existing) {
-            return Err(native_work_unsupported_error(&link.target_id));
+        if let Some(fmt) = native_content_format(&existing) {
+            return Err(native_content_unsupported_error(&link.target_id, fmt));
         }
         let current_rev =
             resolve_sync_revision(&link.target_id, req.expected_revision, &existing)?;
