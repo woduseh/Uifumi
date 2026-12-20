@@ -4,10 +4,9 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 use uifumi_core::ops::{
-    execute_assets_op_with_media, execute_danbooru_op, execute_diagnose_op_with_auth,
-    execute_pack_op, execute_refactor_op, execute_simulate_op, execute_unpack_op, AssetsOpRequest,
-    DanbooruOpRequest, DiagnoseOpRequest, OpCallOutput, PackOpRequest, RefactorOpRequest,
-    SimulateOpRequest, UnpackOpRequest,
+    execute_assets_op_with_media, execute_diagnose_op, execute_pack_op, execute_refactor_op,
+    execute_simulate_op, execute_unpack_op, AssetsOpRequest, DiagnoseOpRequest, OpCallOutput,
+    PackOpRequest, RefactorOpRequest, SimulateOpRequest, UnpackOpRequest,
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -18,7 +17,7 @@ const MCP_INSTRUCTIONS: &str = "\
 Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 다룹니다.
 - 자유로운 파일 편집: 공방의 마크다운·YAML·Lua·텍스트 파일은 에이전트 기본 파일 도구로 직접 읽고 수정·추가합니다.
 - 자동 인식과 보존: 새 파일은 `_order.yaml`을 건드리지 않아도 로드되며(순서 지정이나 Lua 이벤트·조건 설정 시에만 편집), `.uifumi/raw.json`은 미지원 확장 필드를 자동 보존하므로 직접 수정할 필요가 없습니다.
-- 7개 도메인 도구: 해체·초기화·풀(`risu_unpack`), 제본·푸시(`risu_pack`), 읽기 전용 탐색·진단·왕복검증·감사·비교(`risu_diagnose`), 전역 변수 리팩터링(`risu_refactor`), 시뮬레이션·정규식·시나리오 테스트(`risu_simulate`), 에셋 조회·프리뷰(썸네일/원본·배치)·입고(경로/base64)·최적화·변경(`risu_assets`), 태그 조회(`danbooru_tag`)를 목적에 맞게 사용합니다.
+- 6개 도메인 도구: 해체·초기화·풀(`risu_unpack`), 제본·푸시(`risu_pack`), 읽기 전용 탐색·진단·왕복검증·감사·비교(`risu_diagnose`), 전역 변수 리팩터링(`risu_refactor`), 시뮬레이션·정규식·시나리오 테스트(`risu_simulate`), 에셋 조회·프리뷰(썸네일/원본·배치)·입고(경로/base64)·최적화·변경(`risu_assets`)을 목적에 맞게 사용합니다.
 - Uimori v0.63+ 연동: `risu_unpack(action=\"uimori_pull\")`과 `risu_diagnose(action=\"audit\")`는 `resource_kind` 생략 시 콘텐츠→프리셋을 자동 판별합니다. `risu_pack(action=\"uimori_push\")`는 `expected_revision`을 생략하면 서재의 최신 메타데이터를 유지한 채 마찰 없이 즉시 인플레이스 반영하며(`target_id`/`uimori_id`로 미연결 공방 직접 연결 가능), 명시한 경우에만 리비전 충돌을 검사합니다. 네이티브 작품(`native-work-v1`)과 네이티브 창작 프리셋(`native-semantic`)은 Uimori MCP(`resource_read` / `resource_patch` / `resource_save`)로 편집합니다.
 - 시뮬레이션: `risu_simulate`는 `edittrans` 정규식 모드와 `llm_mock`(Lua `LLM`/`axLLM`/`simpleLLM` 오프라인 모의 응답)을 지원합니다.
 - 권장 워크플로: 낯선 공방은 `risu_diagnose(action=\"inspect\")`로 구조를 1회에 파악하고, 필요 시 `dry_run: true`로 변경·푸시 영향을 미리 확인할 수 있습니다.
@@ -26,35 +25,32 @@ Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 �
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum McpTool {
-    RisuUnpack,
-    RisuPack,
-    RisuDiagnose,
-    RisuRefactor,
-    RisuSimulate,
-    RisuAssets,
-    DanbooruTag,
+    Unpack,
+    Pack,
+    Diagnose,
+    Refactor,
+    Simulate,
+    Assets,
 }
 
 impl McpTool {
-    const ALL: [Self; 7] = [
-        Self::RisuUnpack,
-        Self::RisuPack,
-        Self::RisuDiagnose,
-        Self::RisuRefactor,
-        Self::RisuSimulate,
-        Self::RisuAssets,
-        Self::DanbooruTag,
+    const ALL: [Self; 6] = [
+        Self::Unpack,
+        Self::Pack,
+        Self::Diagnose,
+        Self::Refactor,
+        Self::Simulate,
+        Self::Assets,
     ];
 
     const fn name(self) -> &'static str {
         match self {
-            Self::RisuUnpack => "risu_unpack",
-            Self::RisuPack => "risu_pack",
-            Self::RisuDiagnose => "risu_diagnose",
-            Self::RisuRefactor => "risu_refactor",
-            Self::RisuSimulate => "risu_simulate",
-            Self::RisuAssets => "risu_assets",
-            Self::DanbooruTag => "danbooru_tag",
+            Self::Unpack => "risu_unpack",
+            Self::Pack => "risu_pack",
+            Self::Diagnose => "risu_diagnose",
+            Self::Refactor => "risu_refactor",
+            Self::Simulate => "risu_simulate",
+            Self::Assets => "risu_assets",
         }
     }
 
@@ -64,13 +60,12 @@ impl McpTool {
 
     fn definition(self) -> Value {
         match self {
-            Self::RisuUnpack => risu_unpack_tool(),
-            Self::RisuPack => risu_pack_tool(),
-            Self::RisuDiagnose => risu_diagnose_tool(),
-            Self::RisuRefactor => risu_refactor_tool(),
-            Self::RisuSimulate => risu_simulate_tool(),
-            Self::RisuAssets => risu_assets_tool(),
-            Self::DanbooruTag => danbooru_tag_tool(),
+            Self::Unpack => risu_unpack_tool(),
+            Self::Pack => risu_pack_tool(),
+            Self::Diagnose => risu_diagnose_tool(),
+            Self::Refactor => risu_refactor_tool(),
+            Self::Simulate => risu_simulate_tool(),
+            Self::Assets => risu_assets_tool(),
         }
     }
 
@@ -78,37 +73,32 @@ impl McpTool {
         let name = self.name();
         let parse_err = |e: serde_json::Error| format!("도구 인자 파싱 오류({name}): {e}");
         match self {
-            Self::RisuUnpack => {
+            Self::Unpack => {
                 let req: UnpackOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_unpack_op(req, resolve_uimori_auth).map(OpCallOutput::json)
+                execute_unpack_op(req).map(OpCallOutput::json)
             }
-            Self::RisuPack => {
+            Self::Pack => {
                 let req: PackOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_pack_op(req, resolve_uimori_auth).map(OpCallOutput::json)
+                execute_pack_op(req).map(OpCallOutput::json)
             }
-            Self::RisuDiagnose => {
+            Self::Diagnose => {
                 let req: DiagnoseOpRequest =
                     serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_diagnose_op_with_auth(req, resolve_uimori_auth).map(OpCallOutput::json)
+                execute_diagnose_op(req).map(OpCallOutput::json)
             }
-            Self::RisuRefactor => {
+            Self::Refactor => {
                 let req: RefactorOpRequest =
                     serde_json::from_value(args.clone()).map_err(parse_err)?;
                 execute_refactor_op(req).map(OpCallOutput::json)
             }
-            Self::RisuSimulate => {
+            Self::Simulate => {
                 let req: SimulateOpRequest =
                     serde_json::from_value(args.clone()).map_err(parse_err)?;
                 execute_simulate_op(req).map(OpCallOutput::json)
             }
-            Self::RisuAssets => {
+            Self::Assets => {
                 let req: AssetsOpRequest = serde_json::from_value(args.clone()).map_err(parse_err)?;
                 execute_assets_op_with_media(req)
-            }
-            Self::DanbooruTag => {
-                let req: DanbooruOpRequest =
-                    serde_json::from_value(args.clone()).map_err(parse_err)?;
-                execute_danbooru_op(req).map(OpCallOutput::json)
             }
         }
     }
@@ -273,7 +263,7 @@ fn risu_simulate_tool() -> Value {
         "required": ["in"]
     });
     json!({
-        "name": McpTool::RisuSimulate.name(),
+        "name": McpTool::Simulate.name(),
         "description": "공방(.charx/.risum/.risup)의 Lua 트리거, 멀티턴 로어북(스캔 깊이·확률·재귀), 역할별 프롬프트 조립, 1·2차 CBS, 정규식 결과를 단건/배치(cases)로 확인하거나 단일 정규식(regex) 및 선언형 멀티턴 시나리오 테스트(test)를 실행합니다. action: run(기본) | regex | test",
         "annotations": {
             "title": "Simulate & Test Workspace",
@@ -335,7 +325,7 @@ fn risu_simulate_tool() -> Value {
 
 fn risu_diagnose_tool() -> Value {
     json!({
-        "name": McpTool::RisuDiagnose.name(),
+        "name": McpTool::Diagnose.name(),
         "description": "공방·아카이브의 읽기 전용 구조 요약(inspect), 정적 오류 진단(diagnose), 무손실 왕복 검증(roundtrip), 원샷 통합 감사(audit), 구조 비교(diff)를 수행합니다. 변수명 변경은 risu_refactor를 사용하세요.",
         "annotations": {
             "title": "Diagnose & Inspect Workspace",
@@ -411,7 +401,7 @@ fn risu_refactor_tool() -> Value {
         }
     });
     json!({
-        "name": McpTool::RisuRefactor.name(),
+        "name": McpTool::Refactor.name(),
         "description": "공방 전체(variables.txt, toggles.txt, CBS, 정규식, Lua AST, 트리거 조건)의 변수명을 안전하게 일괄 변경합니다. dry_run: true로 디스크 수정 없이 영향 파일과 건수를 미리 확인할 수 있습니다.",
         "annotations": {
             "title": "Refactor Workspace Variables",
@@ -432,6 +422,11 @@ fn risu_refactor_tool() -> Value {
                 "old_name": { "type": "string", "description": "단건 변경 시 기존 변수명" },
                 "new_name": { "type": "string", "description": "단건 변경 시 새 변수명" },
                 "renames": renames_schema,
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "chat", "temp", "toggle"],
+                    "description": "변경 대상 변수 스코프 (기본 all; chat: 채팅 변수, temp: 임시 변수, toggle: 토글·전역 변수)"
+                },
                 "dry_run": { "type": "boolean", "description": "true이면 디스크에 저장하지 않고 변경될 파일과 치환 건수만 미리 계산 (기본 false)" }
             },
             "required": ["workspace_dir"]
@@ -441,7 +436,7 @@ fn risu_refactor_tool() -> Value {
 
 fn risu_unpack_tool() -> Value {
     json!({
-        "name": McpTool::RisuUnpack.name(),
+        "name": McpTool::Unpack.name(),
         "description": "아카이브(.charx/.risum/.risup/PNG/JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. 기존 비어 있지 않은 폴더 덮어쓰기는 overwrite: true가 필요합니다. action: unpack | init | uimori_list | uimori_pull",
         "annotations": {
             "title": "Unpack, Init & Pull Workspace",
@@ -488,7 +483,7 @@ fn risu_unpack_tool() -> Value {
 
 fn risu_pack_tool() -> Value {
     json!({
-        "name": McpTool::RisuPack.name(),
+        "name": McpTool::Pack.name(),
         "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. uimori_push는 expected_revision을 생략하면 서재의 최신 메타데이터를 유지한 채 즉시 인플레이스 반영하며(target_id로 직접 연결 가능), 배치 작업은 항목별 영수증을 반환합니다. action: pack | uimori_push",
         "annotations": {
             "title": "Pack Archive & Push to Uimori",
@@ -532,7 +527,7 @@ fn risu_pack_tool() -> Value {
                 "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" },
                 "keep_remote_assets": { "type": "boolean", "description": "uimori_push 인플레이스 갱신 시 로컬 assets/를 건너뛰고 원격 서재의 기존 에셋을 그대로 유지할지 여부 (기본 false)" },
                 "allow_empty_assets": { "type": "boolean", "description": "uimori_push 인플레이스 갱신 시 로컬 assets/가 비어 있을 때 원격 에셋을 의도적으로 모두 비울지 여부 (기본 false)" },
-                "content_kind": { "type": "string", "enum": ["bot", "persona", "module"], "description": "uimori_push 신규 등록 시 콘텐츠 종류 지정 (생략 시 uifumi.yaml의 uimori_kind 또는 기본값 사용)" },
+                "content_kind": { "type": "string", "enum": ["bot", "persona", "module"], "description": "uimori_push 신규 등록 시 콘텐츠 종류 지정 (생략 시 uimori-link.json 또는 기본값 사용)" },
                 "target_id": { "type": "string", "description": "uimori_push 시 지정한 기존 서재 리소스 ID에 직접 인플레이스 반영하고 연결 파일을 갱신" },
                 "uimori_id": { "type": "string", "description": "target_id 별칭 (risu_diagnose/risu_unpack 호환)" },
                 "expected_revision": { "type": "integer", "description": "uimori_push 인플레이스 갱신 시 선택적 리비전 충돌 검사(생략 시 최신 원격 리비전 위로 즉시 반영, 지정 시 불일치하면 차단)" },
@@ -544,8 +539,8 @@ fn risu_pack_tool() -> Value {
 
 fn risu_assets_tool() -> Value {
     json!({
-        "name": McpTool::RisuAssets.name(),
-        "description": "공방 에셋의 조회(list)·이미지 프리뷰(preview: 썸네일/원본·배치)·입고(import: 파일 경로/base64)·WebP 최적화(optimize_webp)·이름 변경(rename)·삭제(delete)와 이미지 출력 규칙 분석/반영(analyze_wizard/apply_wizard)을 수행합니다.",
+        "name": McpTool::Assets.name(),
+        "description": "공방 에셋의 조회(list)·이미지 프리뷰(preview: 썸네일/원본·배치)·입고(import: 파일 경로/base64)·WebP 최적화(optimize_webp)·이름 변경(rename)·삭제(delete)를 수행합니다.",
         "annotations": {
             "title": "Manage & Preview Assets",
             "readOnlyHint": false,
@@ -559,17 +554,8 @@ fn risu_assets_tool() -> Value {
                 "workspace_dir": { "type": "string", "description": "공방 폴더 경로" },
                 "action": {
                     "type": "string",
-                    "enum": ["list", "preview", "optimize_webp", "analyze_wizard", "apply_wizard", "import", "rename", "delete"],
+                    "enum": ["list", "preview", "optimize_webp", "import", "rename", "delete"],
                     "description": "수행할 에셋 작업"
-                },
-                "target": {
-                    "type": "string",
-                    "enum": ["global_note", "lorebook"],
-                    "description": "apply_wizard 삽입 대상 (기본 global_note)"
-                },
-                "custom_block": {
-                    "type": "string",
-                    "description": "apply_wizard 시 자동 분석 블록 대신 삽입할 커스텀 마크다운 블록(선택 — `<!-- uifumi:asset-output:start -->` 마커가 없으면 자동 감쌈)"
                 },
                 "source_paths": {
                     "type": "array",
@@ -644,7 +630,7 @@ fn risu_assets_tool() -> Value {
                 },
                 "dry_run": {
                     "type": "boolean",
-                    "description": "true이면 optimize_webp/apply_wizard/import/rename/delete 실행 전 영향 대상만 미리 계산 (기본 false)"
+                    "description": "true이면 optimize_webp/import/rename/delete 실행 전 영향 대상만 미리 계산 (기본 false)"
                 }
             },
             "required": ["workspace_dir", "action"]
@@ -652,61 +638,8 @@ fn risu_assets_tool() -> Value {
     })
 }
 
-fn danbooru_tag_tool() -> Value {
-    json!({
-        "name": McpTool::DanbooruTag.name(),
-        "description": "오프라인 Danbooru 태그 사전에서 태그를 검색하거나 유효성 및 유사 태그를 검증합니다. action: search(query 또는 queries, category?, limit?) | validate(tags)",
-        "annotations": {
-            "title": "Search & Validate Danbooru Tags",
-            "readOnlyHint": true,
-            "destructiveHint": false,
-            "idempotentHint": true,
-            "openWorldHint": false
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["search", "validate"],
-                    "description": "수행할 작업 (search: 태그 검색, validate: 태그 유효성 검증)"
-                },
-                "query": { "type": "string", "description": "단건 search 검색어" },
-                "queries": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "배치 search 검색어 목록"
-                },
-                "tags": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "validate 검증할 태그 목록"
-                },
-                "category": {
-                    "type": "string",
-                    "enum": ["general", "artist", "copyright", "character", "meta", "rating"],
-                    "description": "search 카테고리 필터"
-                },
-                "limit": { "type": "integer", "description": "search 최대 반환 개수 (기본 20, 최대 1000)" }
-            },
-            "required": ["action"]
-        }
-    })
-}
-
 fn tool_definitions() -> Value {
     Value::Array(McpTool::ALL.into_iter().map(McpTool::definition).collect())
-}
-
-fn resolve_uimori_auth(
-    base_url: Option<&str>,
-    access_token: Option<&str>,
-    token_env: Option<&str>,
-) -> (String, Option<String>) {
-    (
-        crate::uimori_env::resolve_uimori_url(base_url),
-        crate::uimori_env::resolve_uimori_token(access_token, token_env),
-    )
 }
 
 #[cfg(test)]
@@ -1039,7 +972,7 @@ mod tests {
         assert_eq!(unknown_tool["error"]["code"], json!(-32602));
 
         let bad_args = handle_jsonrpc_line(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"danbooru_tag","arguments":"nope"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"risu_diagnose","arguments":"nope"}}"#,
             &mut ver,
         )
         .unwrap()
@@ -1074,6 +1007,15 @@ mod tests {
 
     #[test]
     fn protocol_version_negotiation_controls_object_structured_content() {
+        let stage = tempfile::tempdir().unwrap();
+        let ws = stage.path().join("proto-ws");
+        let init_args = json!({
+            "action": "init",
+            "target_dir": ws.to_string_lossy(),
+            "kind": "charx",
+            "name": "ProtoBot",
+            "dry_run": true
+        });
         let mut ver = DEFAULT_PROTOCOL_VERSION.to_string();
         let init_old = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
@@ -1085,12 +1027,15 @@ mod tests {
         assert!(init_old["result"]["instructions"]
             .as_str()
             .is_some_and(|s| !s.trim().is_empty()));
-        let call_old = handle_jsonrpc_line(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"danbooru_tag","arguments":{"action":"search","query":"smile","limit":1}}}"#,
-            &mut ver,
-        )
-        .unwrap()
-        .unwrap();
+        let req_old = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "risu_unpack", "arguments": init_args }
+        });
+        let call_old = handle_jsonrpc_line(&serde_json::to_string(&req_old).unwrap(), &mut ver)
+            .unwrap()
+            .unwrap();
         assert!(call_old["result"].get("structuredContent").is_none());
         let compact_text = call_old["result"]["content"][0]["text"].as_str().unwrap();
         assert!(!compact_text.contains('\n'));
@@ -1102,14 +1047,17 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(init_new["result"]["protocolVersion"], json!("2025-06-18"));
-        let call_new = handle_jsonrpc_line(
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"danbooru_tag","arguments":{"action":"search","query":"smile","limit":1}}}"#,
-            &mut ver,
-        )
-        .unwrap()
-        .unwrap();
+        let req_new = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "risu_unpack", "arguments": init_args }
+        });
+        let call_new = handle_jsonrpc_line(&serde_json::to_string(&req_new).unwrap(), &mut ver)
+            .unwrap()
+            .unwrap();
         assert!(call_new["result"]["structuredContent"].is_object());
-        assert_eq!(call_new["result"]["structuredContent"]["count"], json!(1));
+        assert_eq!(call_new["result"]["structuredContent"]["dry_run"], json!(true));
     }
 
     #[test]
@@ -1153,26 +1101,23 @@ mod tests {
             }
             let sample_val = Value::Object(full_obj);
             match tool {
-                McpTool::RisuUnpack => {
+                McpTool::Unpack => {
                     serde_json::from_value::<UnpackOpRequest>(sample_val).unwrap();
                 }
-                McpTool::RisuPack => {
+                McpTool::Pack => {
                     serde_json::from_value::<PackOpRequest>(sample_val).unwrap();
                 }
-                McpTool::RisuDiagnose => {
+                McpTool::Diagnose => {
                     serde_json::from_value::<DiagnoseOpRequest>(sample_val).unwrap();
                 }
-                McpTool::RisuRefactor => {
+                McpTool::Refactor => {
                     serde_json::from_value::<RefactorOpRequest>(sample_val).unwrap();
                 }
-                McpTool::RisuSimulate => {
+                McpTool::Simulate => {
                     serde_json::from_value::<SimulateOpRequest>(sample_val).unwrap();
                 }
-                McpTool::RisuAssets => {
+                McpTool::Assets => {
                     serde_json::from_value::<AssetsOpRequest>(sample_val).unwrap();
-                }
-                McpTool::DanbooruTag => {
-                    serde_json::from_value::<DanbooruOpRequest>(sample_val).unwrap();
                 }
             }
 
@@ -1188,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_schemas_expose_seven_annotated_tools_and_support_extended_workflows() {
+    fn tool_schemas_expose_six_annotated_tools_and_support_extended_workflows() {
         let tools = tool_definitions();
         let list = tools.as_array().unwrap();
         let actual_names: Vec<&str> = list
@@ -1198,7 +1143,7 @@ mod tests {
         let expected_names: Vec<&str> = McpTool::ALL.into_iter().map(McpTool::name).collect();
         assert_eq!(
             actual_names, expected_names,
-            "Uifumi MCP must expose exactly the 7 domain tools"
+            "Uifumi MCP must expose exactly the 6 domain tools"
         );
         for tool in McpTool::ALL {
             assert_eq!(McpTool::from_name(tool.name()), Some(tool));
@@ -1336,14 +1281,5 @@ mod tests {
         .unwrap();
         assert!(assets_list.is_object());
         assert_eq!(assets_list["count"], json!(0));
-
-        // danbooru_tag validate & search must be JSON objects
-        let val_res = call_tool(
-            "danbooru_tag",
-            &json!({ "action": "validate", "tags": ["smile"] }),
-        )
-        .unwrap();
-        assert!(val_res.is_object());
-        assert_eq!(val_res["count"], json!(1));
     }
 }

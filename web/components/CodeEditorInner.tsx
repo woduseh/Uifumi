@@ -14,11 +14,12 @@ import { EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view';
 import { classHighlighter } from '@lezer/highlight';
 import { AlertCircle, AlertTriangle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { cbsHighlightExtension, extractCbsVariables } from '../lib/cbs-lang';
+import { cbsHighlightExtension } from '../lib/cbs-lang';
 import {
   createInlineDiagnosticsExtension,
   scrollEditorToLine,
   setDiagnosticsEffect,
+  varsForFile,
 } from '../lib/cm-diagnostics';
 import { estimateTokensClient } from '../lib/format';
 import { luaLanguage } from '../lib/lua-lang';
@@ -32,6 +33,7 @@ export interface CodeEditorProps {
   prose?: boolean;
   bordered?: boolean;
   placeholderText?: string;
+  filePath?: string;
   varReferences?: Record<string, VarLocation[]>;
   diagnostics?: DiagnosticFinding[];
   focusLine?: { line: number; nonce: number } | null;
@@ -218,6 +220,7 @@ export function CodeEditorInner({
   prose = false,
   bordered = false,
   placeholderText,
+  filePath,
   varReferences,
   diagnostics,
   focusLine,
@@ -226,22 +229,16 @@ export function CodeEditorInner({
   const viewRef = useRef<EditorView | null>(null);
   const [selectedVar, setSelectedVar] = useState<string | null>(null);
   const [diagCursor, setDiagCursor] = useState(0);
-  const [detectedVars, setDetectedVars] = useState<string[]>(() =>
-    language === 'lua' || !varReferences ? [] : extractCbsVariables(value),
-  );
 
   const supportsCbs = language === 'markdown' || language === 'html';
 
-  useEffect(() => {
-    if (language === 'lua' || !varReferences) {
-      setDetectedVars([]);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setDetectedVars(extractCbsVariables(value));
-    }, 240);
-    return () => window.clearTimeout(timer);
-  }, [language, value, varReferences]);
+  const detectedVars = useMemo(() => {
+    if (!varReferences) return [];
+    if (filePath) return varsForFile(varReferences, filePath);
+    return Object.keys(varReferences)
+      .filter((name) => value.includes(name))
+      .sort((a, b) => a.localeCompare(b));
+  }, [filePath, value, varReferences]);
 
   const activeRefs = selectedVar && varReferences ? (varReferences[selectedVar] ?? []) : [];
 

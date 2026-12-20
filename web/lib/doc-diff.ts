@@ -36,6 +36,10 @@ export function rootFieldPath(kind: ArtifactKind, field: RootTextField): string 
       return kind === 'risup' ? 'main-prompt.md' : 'description.md';
     case 'first_message':
       return kind === 'risup' ? 'jailbreak.md' : 'first-message.md';
+    case 'scenario':
+      return 'scenario.md';
+    case 'personality':
+      return 'personality.md';
     case 'global_note':
       return 'global-note.md';
     case 'creator_notes':
@@ -70,6 +74,8 @@ type StringDocKey = {
 export const ROOT_FIELD_KEYS = {
   description: 'description',
   first_message: 'first_message',
+  scenario: 'scenario',
+  personality: 'personality',
   global_note: 'global_note',
   creator_notes: 'creator_notes',
   example_message: 'example_message',
@@ -101,18 +107,6 @@ export function computeWorkspacePatches(
       { op: 'set_trigger_scripts', trigger_scripts: next.trigger_scripts },
       { op: 'set_prompts', prompts: next.prompts },
     );
-    if (next.illustration_profiles !== undefined) {
-      full.push({
-        op: 'set_illustration_profiles',
-        illustration_profiles: next.illustration_profiles,
-      });
-    }
-    if (next.translation_guide !== undefined) {
-      full.push({
-        op: 'set_translation_guide',
-        translation_guide: next.translation_guide,
-      });
-    }
     return full;
   }
 
@@ -175,20 +169,6 @@ export function computeWorkspacePatches(
     } else {
       patches.push({ op: 'set_prompts', prompts: next.prompts });
     }
-  }
-
-  if (prev.illustration_profiles !== next.illustration_profiles) {
-    patches.push({
-      op: 'set_illustration_profiles',
-      illustration_profiles: next.illustration_profiles,
-    });
-  }
-
-  if (prev.translation_guide !== next.translation_guide) {
-    patches.push({
-      op: 'set_translation_guide',
-      translation_guide: next.translation_guide,
-    });
   }
 
   return patches;
@@ -308,12 +288,6 @@ export function computeDirtyPaths(
   }
   if (!deepEq(base.trigger_scripts, curr.trigger_scripts)) {
     out.add('scripts/triggers.json');
-  }
-  if (!deepEq(base.illustration_profiles, curr.illustration_profiles)) {
-    out.add('illustration-profiles.json');
-  }
-  if (!deepEq(base.translation_guide, curr.translation_guide)) {
-    out.add('translation-guide.json');
   }
 
   collectDirtyArrayPaths(

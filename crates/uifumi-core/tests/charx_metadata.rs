@@ -9,7 +9,7 @@ use uifumi_core::{
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
 
-fn fixture(path: &Path, scenario: &str, name: &str) -> Value {
+fn fixture_with_sys(path: &Path, scenario: &str, system_prompt: &str, name: &str) -> Value {
     let assets = json!([
         {"type": "x-risu-asset", "uri": "embeded://assets/other/file_17.png",
             "name": name, "ext": "png", "x-vendor": {"variant": 2}},
@@ -22,7 +22,7 @@ fn fixture(path: &Path, scenario: &str, name: &str) -> Value {
         "spec": "chara_card_v3", "spec_version": "3.0",
         "data": {
             "name": "test", "description": "", "first_mes": "{{img::smile}}",
-            "scenario": scenario, "assets": assets,
+            "scenario": scenario, "system_prompt": system_prompt, "assets": assets,
             "character_book": {"entries": [], "name": "custom", "extensions": {"vendor": 12}}
         }
     });
@@ -42,6 +42,10 @@ fn fixture(path: &Path, scenario: &str, name: &str) -> Value {
     }
     zip.finish().unwrap();
     card
+}
+
+fn fixture(path: &Path, scenario: &str, name: &str) -> Value {
+    fixture_with_sys(path, scenario, "default-sys", name)
 }
 
 #[test]
@@ -95,15 +99,16 @@ fn diff_includes_residual_card_fields_and_asset_bindings_without_binary_payloads
     let left = tmp.path().join("before.charx");
     let right = tmp.path().join("after.charx");
     fixture(&left, "station", "smile");
-    for (scenario, name, changed) in [
-        ("theater", "smile", "theater"),
-        ("station", "wave", "wave"),
+    for (scenario, sys, name, expected_path, changed) in [
+        ("theater", "default-sys", "smile", "scenario.md", "theater"),
+        ("station", "custom-sys", "smile", ".uifumi/raw.json", "custom-sys"),
+        ("station", "default-sys", "wave", ".uifumi/raw.json", "wave"),
     ] {
-        fixture(&right, scenario, name);
+        fixture_with_sys(&right, scenario, sys, name);
         let report = diff_targets(&left, &right).unwrap();
         assert_eq!(report.files.len(), 1, "{report:?}");
         let file = &report.files[0];
-        assert_eq!(file.path, ".uifumi/raw.json");
+        assert_eq!(file.path, expected_path);
         assert_eq!(file.status, DiffStatus::Modified);
         let ud = file.unified_diff.as_deref().unwrap();
         assert!(ud.contains(changed));

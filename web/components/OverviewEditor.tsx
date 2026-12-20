@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { filterFindingsForFile } from '../lib/cm-diagnostics';
 import { reorderList } from '../lib/reorder';
 import type { DiagnosticFinding, FocusRequest, VarLocation, WorkspaceDocument } from '../lib/types';
@@ -51,50 +51,14 @@ export function OverviewEditor({
   const isRisup = doc.kind === 'risup';
   const descFile = isRisup ? 'main-prompt.md' : 'description.md';
   const [slotDraft, setSlotDraft] = useState<string>('main');
-  const [showProfilesJson, setShowProfilesJson] = useState(
-    () => doc.illustration_profiles !== undefined,
-  );
-  const [profilesDraft, setProfilesDraft] = useState(() =>
-    doc.illustration_profiles !== undefined
-      ? JSON.stringify(doc.illustration_profiles, null, 2)
-      : '',
-  );
-  const [profilesErr, setProfilesErr] = useState<string | null>(null);
-  const [showGuideJson, setShowGuideJson] = useState(() => doc.translation_guide !== undefined);
-  const [guideDraft, setGuideDraft] = useState(() =>
-    doc.translation_guide !== undefined ? JSON.stringify(doc.translation_guide, null, 2) : '',
-  );
-  const [guideErr, setGuideErr] = useState<string | null>(null);
-
-  const profilesSyncKey = `${doc.workspace_dir}\0${doc.illustration_profiles !== undefined ? JSON.stringify(doc.illustration_profiles, null, 2) : ''}`;
-  const guideSyncKey = `${doc.workspace_dir}\0${doc.translation_guide !== undefined ? JSON.stringify(doc.translation_guide, null, 2) : ''}`;
-
-  useEffect(() => {
-    const sep = profilesSyncKey.indexOf('\0');
-    const serialized = sep >= 0 ? profilesSyncKey.slice(sep + 1) : '';
-    setProfilesDraft(serialized);
-    setProfilesErr(null);
-    setShowProfilesJson(serialized.length > 0);
-  }, [profilesSyncKey]);
-
-  useEffect(() => {
-    const sep = guideSyncKey.indexOf('\0');
-    const serialized = sep >= 0 ? guideSyncKey.slice(sep + 1) : '';
-    setGuideDraft(serialized);
-    setGuideErr(null);
-    setShowGuideJson(serialized.length > 0);
-  }, [guideSyncKey]);
-
-  useEffect(() => {
-    if (focusRequest?.file === 'illustration-profiles.json') {
-      setShowProfilesJson(true);
-    } else if (focusRequest?.file === 'translation-guide.json') {
-      setShowGuideJson(true);
-    }
-  }, [focusRequest]);
 
   const descDiags = useMemo(() => filterFindingsForFile(findings, descFile), [findings, descFile]);
   const jailbreakDiags = useMemo(() => filterFindingsForFile(findings, 'jailbreak.md'), [findings]);
+  const personalityDiags = useMemo(
+    () => filterFindingsForFile(findings, 'personality.md'),
+    [findings],
+  );
+  const scenarioDiags = useMemo(() => filterFindingsForFile(findings, 'scenario.md'), [findings]);
   const globalNoteDiags = useMemo(
     () => filterFindingsForFile(findings, 'global-note.md'),
     [findings],
@@ -166,7 +130,7 @@ export function OverviewEditor({
                   }
                 />
               </div>
-              <div className="field-row">
+              <div className="field-row" style={{ gridColumn: '1 / -1' }}>
                 <label htmlFor="ov-tags">태그 (쉼표 구분)</label>
                 <DraftListInput
                   id="ov-tags"
@@ -175,25 +139,6 @@ export function OverviewEditor({
                     onChange((p) => ({
                       ...p,
                       manifest: { ...p.manifest, tags },
-                    }))
-                  }
-                />
-              </div>
-              <div className="field-row">
-                <label htmlFor="ov-uimori-kind">Uimori 서재 종류 (uimori_kind)</label>
-                <Select
-                  id="ov-uimori-kind"
-                  value={doc.manifest.uimori_kind ?? ''}
-                  options={[
-                    { value: '', label: '자동 (기본값)' },
-                    { value: 'bot', label: '봇 (bot)' },
-                    { value: 'persona', label: '페르소나 (persona)' },
-                    { value: 'module', label: '모듈 (module)' },
-                  ]}
-                  onChange={(val) =>
-                    onChange((p) => ({
-                      ...p,
-                      manifest: { ...p.manifest, uimori_kind: val || undefined },
                     }))
                   }
                 />
@@ -483,12 +428,57 @@ export function OverviewEditor({
               onChange={(val) => onChange((p) => ({ ...p, description: val }))}
               prose
               bordered
+              filePath={descFile}
               varReferences={varReferences}
               diagnostics={descDiags}
               focusLine={lineFor(descFile)}
               onJumpFile={onJumpFile}
             />
           </div>
+
+          {doc.kind === 'charx' && (
+            <>
+              <div className="field-row">
+                <div className="field-label-row">
+                  <label>성격 (선택)</label>
+                  <span className="field-filename">personality.md</span>
+                </div>
+                <CodeEditor
+                  docKey={`${doc.workspace_dir}:personality`}
+                  value={doc.personality}
+                  onChange={(val) => onChange((p) => ({ ...p, personality: val }))}
+                  prose
+                  bordered
+                  filePath="personality.md"
+                  varReferences={varReferences}
+                  diagnostics={personalityDiags}
+                  focusLine={lineFor('personality.md')}
+                  onJumpFile={onJumpFile}
+                  placeholderText="비워 두면 디스크에 personality.md 파일을 생성하지 않습니다."
+                />
+              </div>
+
+              <div className="field-row">
+                <div className="field-label-row">
+                  <label>시나리오 (선택)</label>
+                  <span className="field-filename">scenario.md</span>
+                </div>
+                <CodeEditor
+                  docKey={`${doc.workspace_dir}:scenario`}
+                  value={doc.scenario}
+                  onChange={(val) => onChange((p) => ({ ...p, scenario: val }))}
+                  prose
+                  bordered
+                  filePath="scenario.md"
+                  varReferences={varReferences}
+                  diagnostics={scenarioDiags}
+                  focusLine={lineFor('scenario.md')}
+                  onJumpFile={onJumpFile}
+                  placeholderText="비워 두면 디스크에 scenario.md 파일을 생성하지 않습니다."
+                />
+              </div>
+            </>
+          )}
 
           {isRisup && (
             <div className="field-row">
@@ -502,6 +492,7 @@ export function OverviewEditor({
                 onChange={(val) => onChange((p) => ({ ...p, first_message: val }))}
                 prose
                 bordered
+                filePath="jailbreak.md"
                 varReferences={varReferences}
                 diagnostics={jailbreakDiags}
                 focusLine={lineFor('jailbreak.md')}
@@ -522,6 +513,7 @@ export function OverviewEditor({
                 onChange={(val) => onChange((p) => ({ ...p, global_note: val }))}
                 prose
                 bordered
+                filePath="global-note.md"
                 varReferences={varReferences}
                 diagnostics={globalNoteDiags}
                 focusLine={lineFor('global-note.md')}
@@ -544,6 +536,7 @@ export function OverviewEditor({
                 onChange={(val) => onChange((p) => ({ ...p, variables: val }))}
                 language="plain"
                 bordered
+                filePath="variables.txt"
                 diagnostics={variablesDiags}
                 focusLine={lineFor('variables.txt')}
                 onJumpFile={onJumpFile}
@@ -564,6 +557,7 @@ export function OverviewEditor({
                     onChange={(val) => onChange((p) => ({ ...p, example_message: val }))}
                     prose
                     bordered
+                    filePath="example-message.md"
                     varReferences={varReferences}
                     diagnostics={exampleMsgDiags}
                     focusLine={lineFor('example-message.md')}
@@ -583,6 +577,7 @@ export function OverviewEditor({
                     onChange={(val) => onChange((p) => ({ ...p, creator_notes: val }))}
                     prose
                     bordered
+                    filePath="creator-notes.md"
                     diagnostics={creatorNotesDiags}
                     focusLine={lineFor('creator-notes.md')}
                     onJumpFile={onJumpFile}
@@ -592,185 +587,6 @@ export function OverviewEditor({
             )}
           </section>
         )}
-
-        <section className="sheet-section">
-          <h2>Uimori 확장 메타데이터</h2>
-
-          <div className="field-row">
-            <div className="field-label-row">
-              <label htmlFor="ov-translation-guide">번역 가이드 (translation-guide.json)</label>
-              <div className="header-cluster">
-                {!showGuideJson ? (
-                  <button
-                    type="button"
-                    className="btn-subtle btn-compact"
-                    onClick={() => {
-                      const initVal = { instructions: '', terms: [] };
-                      setShowGuideJson(true);
-                      setGuideDraft(JSON.stringify(initVal, null, 2));
-                      setGuideErr(null);
-                      onChange((p) => ({ ...p, translation_guide: initVal }));
-                    }}
-                  >
-                    <Plus size={13} />
-                    <span>번역 가이드 추가</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn-ghost btn-compact"
-                    onClick={() => {
-                      setShowGuideJson(false);
-                      setGuideDraft('');
-                      setGuideErr(null);
-                      onChange((p) => ({ ...p, translation_guide: undefined }));
-                    }}
-                  >
-                    <Trash2 size={13} />
-                    <span>제거</span>
-                  </button>
-                )}
-              </div>
-            </div>
-            {showGuideJson && (
-              <>
-                <textarea
-                  id="ov-translation-guide"
-                  className="text-input mono"
-                  rows={8}
-                  style={{ height: 'auto', padding: '8px 10px', resize: 'vertical' }}
-                  value={guideDraft}
-                  onChange={(e) => {
-                    const nextRaw = e.target.value;
-                    setGuideDraft(nextRaw);
-                    if (!nextRaw.trim()) {
-                      setGuideErr(null);
-                      onChange((p) => ({ ...p, translation_guide: undefined }));
-                      return;
-                    }
-                    try {
-                      const parsed = JSON.parse(nextRaw) as unknown;
-                      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                        setGuideErr('translation-guide.json은 JSON 객체여야 합니다.');
-                        return;
-                      }
-                      setGuideErr(null);
-                      onChange((p) => ({
-                        ...p,
-                        translation_guide: parsed as Record<string, unknown>,
-                      }));
-                    } catch (err) {
-                      setGuideErr(err instanceof Error ? err.message : 'JSON 파싱 오류');
-                    }
-                  }}
-                  placeholder={
-                    '{\n  "instructions": "",\n  "terms": [{ "source": "", "target": "" }]\n}'
-                  }
-                />
-                {guideErr && (
-                  <span
-                    className="diag-sev-error"
-                    role="alert"
-                    style={{ fontSize: 'var(--text-sm)' }}
-                  >
-                    JSON 오류: {guideErr}
-                  </span>
-                )}
-              </>
-            )}
-          </div>
-
-          {doc.kind === 'charx' && (
-            <div className="field-row">
-              <div className="field-label-row">
-                <label htmlFor="ov-illustration-profiles">
-                  삽화 프로필 (illustration-profiles.json)
-                </label>
-                <div className="header-cluster">
-                  {!showProfilesJson ? (
-                    <button
-                      type="button"
-                      className="btn-subtle btn-compact"
-                      onClick={() => {
-                        const initVal = [
-                          {
-                            id: 'main',
-                            name: doc.manifest.name || 'Character',
-                            baseAppearance: '',
-                          },
-                        ];
-                        setShowProfilesJson(true);
-                        setProfilesDraft(JSON.stringify(initVal, null, 2));
-                        setProfilesErr(null);
-                        onChange((p) => ({ ...p, illustration_profiles: initVal }));
-                      }}
-                    >
-                      <Plus size={13} />
-                      <span>삽화 프로필 추가</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn-ghost btn-compact"
-                      onClick={() => {
-                        setShowProfilesJson(false);
-                        setProfilesDraft('');
-                        setProfilesErr(null);
-                        onChange((p) => ({ ...p, illustration_profiles: undefined }));
-                      }}
-                    >
-                      <Trash2 size={13} />
-                      <span>제거</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-              {showProfilesJson && (
-                <>
-                  <textarea
-                    id="ov-illustration-profiles"
-                    className="text-input mono"
-                    rows={8}
-                    style={{ height: 'auto', padding: '8px 10px', resize: 'vertical' }}
-                    value={profilesDraft}
-                    onChange={(e) => {
-                      const nextRaw = e.target.value;
-                      setProfilesDraft(nextRaw);
-                      if (!nextRaw.trim()) {
-                        setProfilesErr(null);
-                        onChange((p) => ({ ...p, illustration_profiles: undefined }));
-                        return;
-                      }
-                      try {
-                        const parsed = JSON.parse(nextRaw) as unknown;
-                        if (!Array.isArray(parsed)) {
-                          setProfilesErr('illustration-profiles.json은 JSON 배열이어야 합니다.');
-                          return;
-                        }
-                        setProfilesErr(null);
-                        onChange((p) => ({ ...p, illustration_profiles: parsed }));
-                      } catch (err) {
-                        setProfilesErr(err instanceof Error ? err.message : 'JSON 파싱 오류');
-                      }
-                    }}
-                    placeholder={
-                      '[\n  {\n    "id": "main",\n    "name": "Character",\n    "baseAppearance": ""\n  }\n]'
-                    }
-                  />
-                  {profilesErr && (
-                    <span
-                      className="diag-sev-error"
-                      role="alert"
-                      style={{ fontSize: 'var(--text-sm)' }}
-                    >
-                      JSON 오류: {profilesErr}
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-        </section>
       </div>
     </div>
   );

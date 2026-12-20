@@ -77,9 +77,6 @@ pub struct WorkspaceManifest {
     pub format_version: Option<u32>,
     #[cfg_attr(test, ts(optional = nullable))]
     pub kind: Option<ArtifactKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub uimori_kind: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -132,8 +129,6 @@ pub(crate) struct ManifestFile {
     pub format_version: Option<u32>,
     #[serde(default)]
     pub kind: Option<ArtifactKind>,
-    #[serde(default)]
-    pub uimori_kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -171,7 +166,6 @@ impl From<ManifestFile> for WorkspaceManifest {
         Self {
             format_version: m.format_version,
             kind: m.kind,
-            uimori_kind: m.uimori_kind,
             name: m.name,
             version: m.version,
             creator: m.creator,
@@ -289,11 +283,17 @@ pub(crate) struct LoreFrontmatterRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_probability: Option<bool>,
     #[serde(skip_serializing_if = "Map::is_empty")]
-    pub extra: &'a Map<String, Value>,
+    pub extra: Map<String, Value>,
 }
 
 impl LorebookItem {
     pub(crate) fn as_frontmatter_ref(&self) -> LoreFrontmatterRef<'_> {
+        let extra = self
+            .extra
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__uifumi_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         LoreFrontmatterRef {
             id: &self.id,
             comment: &self.comment,
@@ -311,7 +311,7 @@ impl LorebookItem {
             enabled: self.enabled,
             selective_logic: self.selective_logic,
             use_probability: self.use_probability,
-            extra: &self.extra,
+            extra,
         }
     }
 }
@@ -847,17 +847,15 @@ pub struct AssetEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct WorkspaceDocument {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[cfg_attr(test, ts(optional, type = "string"))]
-    pub scenario: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[cfg_attr(test, ts(optional, type = "string"))]
-    pub personality: String,
     pub workspace_dir: String,
     pub kind: ArtifactKind,
     pub manifest: WorkspaceManifest,
     pub description: String,
     pub first_message: String,
+    #[serde(default)]
+    pub scenario: String,
+    #[serde(default)]
+    pub personality: String,
     pub global_note: String,
     pub creator_notes: String,
     pub example_message: String,
@@ -872,12 +870,6 @@ pub struct WorkspaceDocument {
     pub trigger_scripts: Vec<Value>,
     pub prompts: Vec<PromptBlockItem>,
     pub assets: Vec<AssetEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional, type = "unknown[]"))]
-    pub illustration_profiles: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional, type = "Record<string, unknown>"))]
-    pub translation_guide: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -929,6 +921,8 @@ pub struct RawSidecar {
     pub risum_asset_map: Vec<RisumAssetRecord>,
     #[serde(default)]
     pub charx_risum_assets_b64: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lore_hints: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -958,6 +952,8 @@ pub struct SaveConflict {
 pub enum RootTextField {
     Description,
     FirstMessage,
+    Scenario,
+    Personality,
     GlobalNote,
     CreatorNotes,
     ExampleMessage,
@@ -1016,16 +1012,6 @@ pub enum WorkspacePatch {
         index: usize,
         item: PromptBlockItem,
     },
-    SetIllustrationProfiles {
-        #[serde(default)]
-        #[cfg_attr(test, ts(optional = nullable, type = "unknown[]"))]
-        illustration_profiles: Option<Vec<Value>>,
-    },
-    SetTranslationGuide {
-        #[serde(default)]
-        #[cfg_attr(test, ts(optional = nullable, type = "Record<string, unknown>"))]
-        translation_guide: Option<Value>,
-    },
 }
 
 impl WorkspacePatch {
@@ -1035,6 +1021,8 @@ impl WorkspacePatch {
             WorkspacePatch::SetRootField { field, value } => match field {
                 RootTextField::Description => doc.description = value,
                 RootTextField::FirstMessage => doc.first_message = value,
+                RootTextField::Scenario => doc.scenario = value,
+                RootTextField::Personality => doc.personality = value,
                 RootTextField::GlobalNote => doc.global_note = value,
                 RootTextField::CreatorNotes => doc.creator_notes = value,
                 RootTextField::ExampleMessage => doc.example_message = value,
@@ -1084,12 +1072,6 @@ impl WorkspacePatch {
                 } else {
                     doc.prompts.push(item);
                 }
-            }
-            WorkspacePatch::SetIllustrationProfiles {
-                illustration_profiles,
-            } => doc.illustration_profiles = illustration_profiles,
-            WorkspacePatch::SetTranslationGuide { translation_guide } => {
-                doc.translation_guide = translation_guide
             }
         }
     }

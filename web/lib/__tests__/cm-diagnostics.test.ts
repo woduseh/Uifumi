@@ -5,6 +5,7 @@ import {
   createInlineDiagnosticsExtension,
   filterFindingsForFile,
   setDiagnosticsEffect,
+  varsForFile,
 } from '../cm-diagnostics';
 import type { DiagnosticFinding } from '../types';
 
@@ -22,7 +23,7 @@ function makeFinding(overrides: Partial<DiagnosticFinding>): DiagnosticFinding {
 }
 
 describe('cm-diagnostics', () => {
-  it('filters findings normalizing Windows and POSIX path separators', () => {
+  it('filters findings and variable references normalizing Windows and POSIX path separators', () => {
     const findings: DiagnosticFinding[] = [
       makeFinding({ file: 'lorebook\\Alpha.md' }),
       makeFinding({ file: 'lorebook/Beta.md' }),
@@ -32,9 +33,16 @@ describe('cm-diagnostics', () => {
     expect(filterFindingsForFile(findings, 'lorebook/Alpha.md')).toHaveLength(1);
     expect(filterFindingsForFile(findings, 'lorebook\\Alpha.md')).toHaveLength(1);
     expect(filterFindingsForFile(findings, undefined)).toEqual([]);
+
+    const refs = {
+      hp: [{ file: 'lorebook\\Alpha.md', line: 1, access: 'read', scope: 'chat' }],
+      mp: [{ file: 'lorebook/Beta.md', line: 2, access: 'write', scope: 'chat' }],
+      affection: [{ file: 'lorebook/Alpha.md', line: 4, access: 'read', scope: 'chat' }],
+    };
+    expect(varsForFile(refs, 'lorebook/Alpha.md')).toEqual(['affection', 'hp']);
   });
 
-  it('creates CodeMirror range decorations for quoted CBS variables and column spans', () => {
+  it('creates CodeMirror range decorations from explicit end_line/end_column spans and fallbacks', () => {
     const docText = 'HP is {{getvar::missing_hp}} today\n{{#when::var::ok}}';
     const state = EditorState.create({
       doc: docText,
@@ -48,7 +56,9 @@ describe('cm-diagnostics', () => {
           code: 'vars.undefined-read',
           severity: 'warning',
           line: 1,
-          column: 1,
+          column: 7,
+          end_line: 1,
+          end_column: 29,
           message: "변수 'missing_hp'은(는) 읽기만 있습니다.",
         }),
         makeFinding({

@@ -45,12 +45,7 @@ function matchesDockCategory(section: string, category: string): boolean {
   if (category === 'all') return true;
   if (category === 'ui') return section === 'ui' || section === 'html';
   if (category === 'meta') {
-    return (
-      section === 'manifest' ||
-      section === 'module' ||
-      section === 'illustration_profiles' ||
-      section === 'translation_guide'
-    );
+    return section === 'manifest' || section === 'module';
   }
   return section === category;
 }

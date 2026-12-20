@@ -14,6 +14,7 @@ import { doctorTarget, renameVariable, runWorkspaceTests, simulateWorkspace } fr
 import type {
   DiagnosisReport,
   DiagnosticSeverity,
+  RenameScope,
   RoundtripReport,
   SimulateResult,
   TestSuiteReport,
@@ -50,12 +51,7 @@ function matchesDiagnosticCategory(section: string, category: string): boolean {
   if (category === 'all') return true;
   if (category === 'ui') return section === 'ui' || section === 'html';
   if (category === 'meta') {
-    return (
-      section === 'manifest' ||
-      section === 'module' ||
-      section === 'illustration_profiles' ||
-      section === 'translation_guide'
-    );
+    return section === 'manifest' || section === 'module';
   }
   return section === category;
 }
@@ -93,6 +89,7 @@ export function DiagnosticsWorkspace({
 
   const [renamingVar, setRenamingVar] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [renameScope, setRenameScope] = useState<RenameScope>('all');
   const [renameBusy, setRenameBusy] = useState(false);
 
   const findings = diagnosis?.findings ?? [];
@@ -191,7 +188,7 @@ export function DiagnosticsWorkspace({
         );
         return;
       }
-      const rep = await renameVariable(doc.workspace_dir, oldName, next);
+      const rep = await renameVariable(doc.workspace_dir, oldName, next, renameScope);
       await onSyncDocument(rep.document);
       setRenamingVar(null);
       onNotify(
@@ -468,7 +465,19 @@ export function DiagnosticsWorkspace({
 
           <div className="diag-panel-vars">
             <div className="diag-section-head">
-              <h3>변수 교차 참조 및 전역 이름 변경 ({varEntries.length})</h3>
+              <h3>변수 교차 참조 및 이름 변경 ({varEntries.length})</h3>
+              <Select
+                ariaLabel="변수 이름 변경 범위"
+                style={{ width: 'auto', minWidth: 136 }}
+                value={renameScope}
+                options={[
+                  { value: 'all', label: '전체 범위 (all)' },
+                  { value: 'chat', label: '영구 변수 (chat)' },
+                  { value: 'temp', label: '임시 변수 (temp)' },
+                  { value: 'toggle', label: '토글 (toggle)' },
+                ]}
+                onChange={(val) => setRenameScope(val as RenameScope)}
+              />
             </div>
             {varEntries.length === 0 ? (
               <div className="diag-list-wrap">
@@ -595,6 +604,7 @@ export function DiagnosticsWorkspace({
                   { value: 'editoutput', label: 'AI 출력 (editoutput)' },
                   { value: 'editinput', label: '유저 입력 (editinput)' },
                   { value: 'editprocess', label: '요청 전처리 (editprocess)' },
+                  { value: 'edittrans', label: '번역 후처리 (edittrans)' },
                 ]}
                 onChange={setSimMode}
               />

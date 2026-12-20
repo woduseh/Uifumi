@@ -4,13 +4,12 @@ import type {
   ArtifactKind,
   AssetImportReport,
   AssetRenameReport,
-  AssetWizardAnalysis,
-  DanbooruTagHit,
   DiagnosisReport,
   DiffReport,
   PackReport,
   PatchWorkspaceResponse,
   RegexItem,
+  RenameScope,
   RoundtripReport,
   RpcRequest,
   SaveConflict,
@@ -224,11 +223,17 @@ export function doctorTarget(targetPath: string) {
   return callRpc<'doctor_target', RoundtripReport>('doctor_target', { targetPath });
 }
 
-export function renameVariable(workspaceDir: string, oldName: string, newName: string) {
+export function renameVariable(
+  workspaceDir: string,
+  oldName: string,
+  newName: string,
+  scope?: RenameScope,
+) {
   return callRpc<'rename_variable', VarRenameReport>('rename_variable', {
     workspaceDir,
     oldName,
     newName,
+    ...(scope ? { scope } : {}),
   });
 }
 
@@ -337,29 +342,6 @@ export function optimizeAssetsWebp(workspaceDir: string, lossless = false) {
   });
 }
 
-export function analyzeAssetWizard(workspaceDir: string) {
-  return callRpc<'manage_assets', AssetWizardAnalysis>('manage_assets', {
-    workspaceDir,
-    action: 'analyze_wizard',
-  });
-}
-
-export function applyAssetWizard(
-  workspaceDir: string,
-  target: 'global_note' | 'lorebook',
-  customBlock?: string,
-) {
-  return callRpc<'manage_assets', { block: string; document?: WorkspaceDocument }>(
-    'manage_assets',
-    {
-      workspaceDir,
-      action: 'apply_wizard',
-      target,
-      customBlock,
-    },
-  );
-}
-
 export function importAssetFiles(
   workspaceDir: string,
   sourcePaths: string[],
@@ -409,10 +391,6 @@ export function deleteAsset(workspaceDir: string, relPath: string) {
     action: 'delete',
     relPath,
   });
-}
-
-export function searchDanbooru(query: string, limit = 8) {
-  return callRpc<'search_danbooru', DanbooruTagHit[]>('search_danbooru', { query, limit });
 }
 
 export function openInOs(workspaceDir: string, target: 'explorer' | 'terminal' | 'antigravity') {

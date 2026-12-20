@@ -1,15 +1,13 @@
 use crate::{
     assets::{
-        analyze_asset_wizard, apply_asset_wizard, delete_workspace_asset,
-        delete_workspace_assets_batch, get_or_create_thumbnail, import_asset_bytes_with_options,
-        import_asset_files_with_options, list_workspace_assets,
+        delete_workspace_asset, delete_workspace_assets_batch, get_or_create_thumbnail,
+        import_asset_bytes_with_options, import_asset_files_with_options, list_workspace_assets,
         optimize_assets_webp_with_options, preview_optimize_assets_webp, read_asset_original,
         rename_workspace_asset, rename_workspace_assets_batch, validate_asset_subdir,
-        UploadedAssetBytes, ASSET_OUTPUT_END, ASSET_OUTPUT_START,
+        UploadedAssetBytes,
     },
     cbs::Severity,
     codec_charx::sanitize_rel_path,
-    danbooru::{search_tags, search_tags_batch, validate_tags},
     diagnose::{
         diagnose_workspace, diagnose_workspaces_parallel, discover_workspaces, parallel_map,
         DiagnosisReport,
@@ -19,7 +17,7 @@ use crate::{
         unpack_and_verify_fast, verify_archive_roundtrip, verify_targets_roundtrip_parallel,
         verify_workspace_roundtrip,
     },
-    refactor::rename_variable_in_doc,
+    refactor::{rename_variable_in_doc_scoped, RenameScope},
     simulate::{
         simulate_single_regex, simulate_workspace, simulate_workspace_batch, SimChatMessage,
         SimulateCaseOverride, SimulateRequest, SimulateResult,
@@ -95,10 +93,6 @@ fn default_sim_action() -> String {
 
 fn default_user_name() -> String {
     "User".into()
-}
-
-fn default_danbooru_limit() -> usize {
-    20
 }
 
 fn default_regex_type_str() -> String {
@@ -441,7 +435,11 @@ pub struct UnpackOpRequest {
     pub query: Option<String>,
 }
 
-pub fn execute_unpack_op<F>(req: UnpackOpRequest, resolve_auth: F) -> Result<Value, String>
+pub fn execute_unpack_op(req: UnpackOpRequest) -> Result<Value, String> {
+    execute_unpack_op_with_auth(req, default_resolve_auth)
+}
+
+pub fn execute_unpack_op_with_auth<F>(req: UnpackOpRequest, resolve_auth: F) -> Result<Value, String>
 where
     F: FnOnce(Option<&str>, Option<&str>, Option<&str>) -> (String, Option<String>),
 {
@@ -666,7 +664,11 @@ pub struct PackOpRequest {
     pub dry_run: bool,
 }
 
-pub fn execute_pack_op<F>(req: PackOpRequest, resolve_auth: F) -> Result<Value, String>
+pub fn execute_pack_op(req: PackOpRequest) -> Result<Value, String> {
+    execute_pack_op_with_auth(req, default_resolve_auth)
+}
+
+pub fn execute_pack_op_with_auth<F>(req: PackOpRequest, resolve_auth: F) -> Result<Value, String>
 where
     F: FnOnce(Option<&str>, Option<&str>, Option<&str>) -> (String, Option<String>),
 {
@@ -891,12 +893,15 @@ pub struct RefactorOpRequest {
     #[serde(default)]
     pub renames: Option<Vec<VarRenamePair>>,
     #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
     pub dry_run: bool,
 }
 
 pub fn execute_refactor_op(req: RefactorOpRequest) -> Result<Value, String> {
     match req.action.as_str() {
         "rename_variable" => {
+            let scope = RenameScope::from_str_opt(req.scope.as_deref()).map_err(|e| e.to_string())?;
             let ws = Path::new(require_non_empty(req.workspace_dir.as_deref(), "workspace_dir")?);
             let mut edit = crate::store::WorkspaceEdit::load(ws).map_err(|e| e.to_string())?;
             let doc = &mut edit.document;
@@ -922,7 +927,12 @@ pub fn execute_refactor_op(req: RefactorOpRequest) -> Result<Value, String> {
                         continue;
                     }
                     let mut candidate = doc.clone();
-                    match rename_variable_in_doc(&mut candidate, &item.old_name, &item.new_name) {
+                    match rename_variable_in_doc_scoped(
+                        &mut candidate,
+                        &item.old_name,
+                        &item.new_name,
+                        scope,
+                    ) {
                         Ok(rep) => {
                             *doc = candidate;
                             succeeded += 1;
@@ -966,8 +976,8 @@ pub fn execute_refactor_op(req: RefactorOpRequest) -> Result<Value, String> {
             } else {
                 let old_name = require_non_empty(req.old_name.as_deref(), "old_name")?;
                 let new_name = require_non_empty(req.new_name.as_deref(), "new_name")?;
-                let report =
-                    rename_variable_in_doc(doc, old_name, new_name).map_err(|e| e.to_string())?;
+                let report = rename_variable_in_doc_scoped(doc, old_name, new_name, scope)
+                    .map_err(|e| e.to_string())?;
                 if !req.dry_run && report.occurrences > 0 {
                     edit.save(ws).map_err(|e| e.to_string())?;
                     notify_studio_workspace_changed(ws, &report.updated_files);
@@ -1066,9 +1076,11 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
         ArtifactKind::Risup => ("main-prompt.md", "jailbreak.md"),
         ArtifactKind::Charx | ArtifactKind::Risum => ("description.md", "first-message.md"),
     };
-    let root_candidates: [(&str, &str); 8] = [
+    let root_candidates: [(&str, &str); 10] = [
         (desc_file, &doc.description),
         (fm_file, &doc.first_message),
+        ("scenario.md", &doc.scenario),
+        ("personality.md", &doc.personality),
         ("global-note.md", &doc.global_note),
         ("creator-notes.md", &doc.creator_notes),
         ("example-message.md", &doc.example_message),
@@ -1084,18 +1096,6 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
                 "bytes": text.len(),
                 "lines": if text.is_empty() { 0 } else { text.lines().count() }
             }));
-        }
-    }
-    for json_rel in ["illustration-profiles.json", "translation-guide.json"] {
-        let full = dir.join(json_rel);
-        if full.is_file() {
-            if let Ok(raw) = fs::read_to_string(&full) {
-                root_files.push(json!({
-                    "file_path": json_rel,
-                    "bytes": raw.len(),
-                    "lines": if raw.is_empty() { 0 } else { raw.lines().count() }
-                }));
-            }
         }
     }
 
@@ -1175,7 +1175,6 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
     manifest_obj.insert("version".into(), json!(doc.manifest.version));
     manifest_obj.insert("format_version".into(), json!(doc.manifest.format_version));
     manifest_obj.insert("tags".into(), json!(doc.manifest.tags));
-    manifest_obj.insert("uimori_kind".into(), json!(doc.manifest.uimori_kind));
     manifest_obj.insert("module_id".into(), json!(doc.manifest.module_id));
     manifest_obj.insert("module_namespace".into(), json!(doc.manifest.module_namespace));
     if let Some(v) = doc.manifest.low_level_access {
@@ -1210,7 +1209,6 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
             "trigger_scripts": doc.trigger_scripts.len(),
             "prompts": doc.prompts.len(),
             "assets": doc.assets.len(),
-            "illustration_profiles": doc.illustration_profiles.as_ref().map(Vec::len).unwrap_or(0),
             "test_suites": test_suites.len()
         },
         "root_files": root_files,
@@ -1220,8 +1218,6 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
         "regex_scripts": regex_scripts,
         "prompts": prompts,
         "test_suites": test_suites,
-        "has_illustration_profiles": doc.illustration_profiles.is_some(),
-        "has_translation_guide": doc.translation_guide.is_some(),
         "uimori_link": uimori_link
     }))
 }
@@ -2015,10 +2011,6 @@ pub struct AssetsOpRequest {
     #[serde(default)]
     pub action: Option<String>,
     #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default)]
-    pub custom_block: Option<String>,
-    #[serde(default)]
     pub source_paths: Vec<String>,
     #[serde(default)]
     pub items: Option<Vec<UploadedAssetBytes>>,
@@ -2209,43 +2201,6 @@ pub fn execute_assets_op_with_media(req: AssetsOpRequest) -> Result<OpCallOutput
                 serde_json::to_value(report).map_err(|e| e.to_string())?,
             ))
         }
-        "analyze_wizard" => Ok(OpCallOutput::json(
-            serde_json::to_value(analyze_asset_wizard(ws).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?,
-        )),
-        "apply_wizard" => {
-            let target = req.target.as_deref().unwrap_or("global_note");
-            if !matches!(target, "global_note" | "lorebook") {
-                return Err(format!(
-                    "지원하지 않는 apply_wizard 대상입니다: '{target}' (허용: global_note, lorebook)"
-                ));
-            }
-            if req.dry_run {
-                let block = if let Some(custom) = req.custom_block.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    if custom.contains(ASSET_OUTPUT_START) && custom.contains(ASSET_OUTPUT_END) {
-                        custom.to_string()
-                    } else {
-                        format!("{ASSET_OUTPUT_START}\n{custom}\n{ASSET_OUTPUT_END}")
-                    }
-                } else {
-                    analyze_asset_wizard(ws)
-                        .map_err(|e| e.to_string())?
-                        .generated_block
-                };
-                return Ok(OpCallOutput::json(json!({
-                    "dry_run": true,
-                    "applied": false,
-                    "target": target,
-                    "block": block
-                })));
-            }
-            let block = apply_asset_wizard(ws, target, req.custom_block.as_deref())
-                .map_err(|e| e.to_string())?;
-            notify_studio_workspace_changed(ws, &[]);
-            Ok(OpCallOutput::json(
-                json!({ "applied": true, "target": target, "block": block }),
-            ))
-        }
         "import" => {
             let paths: Vec<String> = req
                 .source_paths
@@ -2414,58 +2369,5 @@ pub fn execute_assets_op_with_media(req: AssetsOpRequest) -> Result<OpCallOutput
             }
         }
         other => Err(format!("지원하지 않는 에셋 액션입니다: {other}")),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DanbooruOpRequest {
-    #[serde(default)]
-    pub action: Option<String>,
-    #[serde(default)]
-    pub query: String,
-    #[serde(default)]
-    pub queries: Vec<String>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default = "default_danbooru_limit")]
-    pub limit: usize,
-}
-
-pub fn execute_danbooru_op(req: DanbooruOpRequest) -> Result<Value, String> {
-    let action = require_non_empty(req.action.as_deref(), "action")?;
-    match action {
-        "search" => {
-            let queries: Vec<String> = req
-                .queries
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !queries.is_empty() {
-                let batch = search_tags_batch(&queries, req.category.as_deref(), req.limit);
-                Ok(json!({ "count": batch.len(), "results": batch }))
-            } else {
-                let hits = search_tags(&req.query, req.category.as_deref(), req.limit);
-                Ok(json!({
-                    "query": req.query,
-                    "count": hits.len(),
-                    "results": hits
-                }))
-            }
-        }
-        "validate" => {
-            let tags = req
-                .tags
-                .ok_or_else(|| "필수 인자가 누락되었습니다: tags".to_string())?;
-            let results = validate_tags(&tags);
-            Ok(json!({
-                "count": results.len(),
-                "results": results
-            }))
-        }
-        other => Err(format!("지원하지 않는 단부루 액션입니다: {other}")),
     }
 }

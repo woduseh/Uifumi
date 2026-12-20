@@ -8,13 +8,10 @@ import {
   Sparkles,
   Trash2,
   Upload,
-  Wand2,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  analyzeAssetWizard,
-  applyAssetWizard,
   deleteAsset,
   importAssetBytes,
   importAssetFiles,
@@ -24,8 +21,8 @@ import {
   renameAsset,
   thumbUrl,
 } from '../lib/api';
-import type { AssetEntry, AssetWizardAnalysis, WorkspaceDocument } from '../lib/types';
-import { AssetDeleteModal, AssetRenameModal, AssetWizardModal } from './AssetModals';
+import type { AssetEntry, WorkspaceDocument } from '../lib/types';
+import { AssetDeleteModal, AssetRenameModal } from './AssetModals';
 
 interface AssetsStudioProps {
   doc: WorkspaceDocument;
@@ -77,8 +74,6 @@ export function AssetsStudio({
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [busy, setBusy] = useState(false);
   const [dropActive, setDropActive] = useState(false);
-  const [wizard, setWizard] = useState<AssetWizardAnalysis | null>(null);
-  const [wizardTarget, setWizardTarget] = useState<'global_note' | 'lorebook'>('global_note');
   const [renaming, setRenaming] = useState<AssetEntry | null>(null);
   const [deleting, setDeleting] = useState<AssetEntry | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -250,34 +245,6 @@ export function AssetsStudio({
     }
   };
 
-  const handleOpenWizard = async () => {
-    setBusy(true);
-    try {
-      const res = await analyzeAssetWizard(doc.workspace_dir);
-      setWizard(res);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleApplyWizard = async () => {
-    if (!wizard) return;
-    setBusy(true);
-    try {
-      if (!(await ensureSavedBeforeAssetMutation())) return;
-      const rep = await applyAssetWizard(doc.workspace_dir, wizardTarget, wizard.generated_block);
-      await onSyncDocument(rep.document);
-      setWizard(null);
-      onNotify('에셋 출력 규칙 블록을 반영했습니다.');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const allowDomDrop = !isTauriRuntime();
 
   return (
@@ -410,15 +377,6 @@ export function AssetsStudio({
         </div>
 
         <div className="header-cluster" style={{ flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="btn-ghost btn-compact"
-            disabled={busy}
-            onClick={handleOpenWizard}
-          >
-            <Wand2 size={14} />
-            <span>출력식 마법사</span>
-          </button>
           <button
             type="button"
             className="btn-subtle btn-compact"
@@ -649,17 +607,6 @@ export function AssetsStudio({
           busy={busy}
           onConfirm={handleConfirmDelete}
           onClose={() => setDeleting(null)}
-        />
-      )}
-
-      {wizard && (
-        <AssetWizardModal
-          wizard={wizard}
-          target={wizardTarget}
-          busy={busy}
-          onChangeTarget={setWizardTarget}
-          onApply={() => void handleApplyWizard()}
-          onClose={() => setWizard(null)}
         />
       )}
     </div>

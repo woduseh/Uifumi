@@ -10,10 +10,13 @@ describe('toggle-model', () => {
       'empty_sel=빈 선택=select',
       'empty_sel_eq=빈 구분=select=',
       'cot=추론 활성화',
+      'flag_tog=토글 명시=toggle',
+      'flag_chk=체크박스=check',
       'style=문체=text',
       'extra=추가 지침=textarea',
       '=세부=divider',
       '=안내 문구=caption',
+      '=그룹종료=groupEnd',
       '==groupEnd',
       'unstructured raw line',
     ].join('\n');
@@ -26,16 +29,23 @@ describe('toggle-model', () => {
       'select',
       'select',
       'toggle',
+      'toggle',
+      'toggle',
       'text',
       'textarea',
       'divider',
       'caption',
+      'groupEnd',
       'groupEnd',
       'raw',
     ]);
 
     const modeItem = parsed[2];
     expect(modeItem.type === 'select' && modeItem.options).toEqual(['RP', '소설', '요약']);
+    const flagTog = parsed[6];
+    expect(flagTog.type === 'toggle' && flagTog.label).toBe('토글 명시');
+    const flagChk = parsed[7];
+    expect(flagChk.type === 'toggle' && flagChk.label).toBe('체크박스');
     expect(serializeToggleLines(parsed)).toBe(raw);
   });
 

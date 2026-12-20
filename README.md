@@ -6,8 +6,8 @@ Uifumi is a Windows-native authoring studio, lightweight CLI, and MCP server for
 
 - **Unpacked-first editing**: Plain-text Markdown, YAML, Lua, and asset files with stable slugs and `_order.yaml` so reordering preserves paths and Git history.
 - **Zero-loss round-trip**: Preserves unpromoted extension fields, `x_meta`, and `.risup` compression modes in `.uifumi/raw.json`.
-- **Diagnostics, testing & simulation**: Static checks (CBS, Lua AST, regex, assets, variables, illustration profiles), workspace-wide variable rename, 4-stage local simulator, and declarative multi-turn YAML tests.
-- **Uimori live sync & 7-tool MCP**: Pull from and push in-place to local or remote HTTPS Uimori servers, or connect AI coding agents via stdio MCP (`2025-06-18`).
+- **Diagnostics, testing & simulation**: Static checks focused on objective RisuAI runtime breakage (CBS, Lua AST, regex, DOMPurify hazards, assets, variables), scope-safe workspace variable rename (`all`/`chat`/`temp`/`toggle`), RisuAI-faithful local simulator, and declarative multi-turn YAML tests.
+- **Uimori live sync & 6-tool MCP**: Pull from and push in-place to local or remote HTTPS Uimori servers, or connect AI coding agents via stdio MCP (`2025-06-18`).
 
 > [!NOTE]
 > The desktop studio UI and CLI help messages are written in Korean. Unpacked character cards, lorebooks, scripts, and presets support any language.
@@ -19,17 +19,18 @@ my-bot/
 ├── uifumi.yaml                 # Format v2 manifest: artifact name, version, tags, preset parameters
 ├── description.md              # Character or module description
 ├── first-message.md            # First message (.charx)
+├── personality.md              # Character personality (.charx, written only when non-empty)
+├── scenario.md                 # Scenario (.charx, written only when non-empty)
 ├── global-note.md              # Global note
 ├── creator-notes.md            # Creator notes
+├── example-message.md          # Example dialogue (.charx)
 ├── variables.txt               # Default variables (key=value)
 ├── toggles.txt                 # Custom toggle definitions
-├── illustration-profiles.json  # Uimori illustration profiles (.charx, when present)
-├── translation-guide.json      # Uimori translation guide (when present)
 ├── greetings/                  # Alternate greetings (.md) + _order.yaml
 ├── lorebook/                   # OS subfolders = lorebook folders; entries = YAML-frontmatter .md + _order.yaml
 ├── prompts/                    # Prompt template blocks (.risup) + _order.yaml
 ├── scripts/
-│   ├── lua/                    # Lua triggers & sections (.lua) + _order.yaml
+│   ├── lua/                    # Lua triggers (.lua) + _order.yaml
 │   ├── regex/                  # Regex rules (.yaml) + _order.yaml
 │   └── triggers.json           # Non-Lua structured triggers and slot ordering (when present)
 ├── styles/background.html      # Background HTML and CSS
@@ -82,7 +83,7 @@ Run `uifumi.exe --help` for full options.
 
 ## MCP Server Setup (Antigravity / Claude Code / Codex)
 
-Uifumi leaves file reading, writing, and search to the agent's built-in file tools and exposes 7 focused domain tools over stdio MCP (`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_refactor`, `risu_simulate`, `risu_assets`, `danbooru_tag`).
+Uifumi leaves file reading, writing, and search to the agent's built-in file tools and exposes 6 focused domain tools over stdio MCP (`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_refactor`, `risu_simulate`, `risu_assets`).
 
 ```json
 {

@@ -10,12 +10,6 @@ export interface ActivatedLore {
 
 export type ArtifactKind = 'charx' | 'risum' | 'risup';
 
-export interface AssetDimension {
-  index: number;
-  suggested_label: string;
-  values: Array<string>;
-}
-
 export interface AssetEntry {
   aliases?: string[];
   path: string;
@@ -37,33 +31,11 @@ export interface AssetRenameReport {
   occurrences: number;
 }
 
-export interface AssetWizardAnalysis {
-  delimiter: string;
-  segment_count: number;
-  matched_files: Array<string>;
-  excluded_files: Array<string>;
-  dimensions: Array<AssetDimension>;
-  generated_block: string;
-}
-
 export interface CompiledPromptMessage {
   role: string;
   content: string;
   source: string;
   estimated_tokens: number;
-}
-
-export interface DanbooruParams {
-  query: string;
-  category?: string | null;
-  limit?: number;
-}
-
-export interface DanbooruTag {
-  id: number;
-  name: string;
-  category: string;
-  count: number;
 }
 
 export interface DiagnoseParams {
@@ -87,6 +59,8 @@ export interface DiagnosticFinding {
   file: string;
   line: number;
   column: number;
+  end_line?: number;
+  end_column?: number;
   message: string;
 }
 
@@ -182,8 +156,6 @@ export interface LuaTriggerItem {
 export interface ManageAssetsParams {
   workspaceDir: string;
   action: string;
-  target?: string;
-  customBlock?: string;
   sourcePaths?: Array<string>;
   convertWebp?: boolean;
   lossless?: boolean;
@@ -263,10 +235,13 @@ export interface ReloadPathsParams {
   skipBaselinePaths?: Array<string>;
 }
 
+export type RenameScope = 'all' | 'chat' | 'temp' | 'toggle';
+
 export interface RenameVarParams {
   workspaceDir: string;
   oldName: string;
   newName: string;
+  scope?: RenameScope;
 }
 
 export interface ResolvedFilePath {
@@ -278,6 +253,8 @@ export interface ResolvedFilePath {
 export type RootTextField =
   | 'description'
   | 'first_message'
+  | 'scenario'
+  | 'personality'
   | 'global_note'
   | 'creator_notes'
   | 'example_message'
@@ -322,7 +299,6 @@ export type RpcRequest =
   | { cmd: 'simulate_workspace'; params: SimulateParams }
   | { cmd: 'run_workspace_tests'; params: RunTestsParams }
   | { cmd: 'manage_assets'; params: ManageAssetsParams }
-  | { cmd: 'search_danbooru'; params: DanbooruParams }
   | { cmd: 'inspect_dropped_path'; params: InspectPathParams }
   | { cmd: 'open_in_os'; params: OpenInOsParams };
 
@@ -428,14 +404,6 @@ export interface SimulatedPromptBlock {
   estimated_tokens: number;
 }
 
-export interface TagValidation {
-  tag: string;
-  status: string;
-  count: number | null;
-  category: string | null;
-  suggestions: Array<string>;
-}
-
 export interface TestSuiteReport {
   ok: boolean;
   suite_files: Array<string>;
@@ -484,6 +452,7 @@ export interface UimoriLibraryItem {
 export interface UimoriLinkState {
   base_url: string;
   resource_kind: string;
+  content_kind?: string;
   target_id: string;
   title: string;
   last_revision?: number | null;
@@ -583,13 +552,13 @@ export interface WorkspaceDirParams {
 }
 
 export interface WorkspaceDocument {
-  scenario?: string;
-  personality?: string;
   workspace_dir: string;
   kind: ArtifactKind;
   manifest: WorkspaceManifest;
   description: string;
   first_message: string;
+  scenario: string;
+  personality: string;
   global_note: string;
   creator_notes: string;
   example_message: string;
@@ -603,14 +572,11 @@ export interface WorkspaceDocument {
   trigger_scripts: unknown[];
   prompts: Array<PromptBlockItem>;
   assets: Array<AssetEntry>;
-  illustration_profiles?: unknown[];
-  translation_guide?: Record<string, unknown>;
 }
 
 export interface WorkspaceManifest {
   format_version?: number;
   kind?: ArtifactKind | null;
-  uimori_kind?: string;
   name: string;
   version?: string;
   creator?: string;
@@ -641,9 +607,7 @@ export type WorkspacePatch =
   | { op: 'upsert_regex_script'; index: number; item: RegexItem }
   | { op: 'set_trigger_scripts'; trigger_scripts: unknown[] }
   | { op: 'set_prompts'; prompts: Array<PromptBlockItem> }
-  | { op: 'upsert_prompt_block'; index: number; item: PromptBlockItem }
-  | { op: 'set_illustration_profiles'; illustration_profiles?: unknown[] }
-  | { op: 'set_translation_guide'; translation_guide?: Record<string, unknown> };
+  | { op: 'upsert_prompt_block'; index: number; item: PromptBlockItem };
 
 export interface WorkspaceSummary {
   workspace_dir: string;

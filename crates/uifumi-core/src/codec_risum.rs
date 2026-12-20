@@ -25,80 +25,15 @@ pub struct RisumFileLayout {
 }
 
 pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
-    if buf.len() < 6 {
-        return Err(UifumiError::Format("RISUM 데이터가 너무 짧습니다.".into()));
+    let layout = inspect_risum_reader(&mut std::io::Cursor::new(buf), buf.len() as u64)?;
+    let mut assets = Vec::with_capacity(layout.asset_spans.len());
+    for (offset, len) in layout.asset_spans {
+        let start = offset as usize;
+        let end = start + (len as usize);
+        assets.push(rpack::decode(&buf[start..end]));
     }
-    if buf[0] != RISUM_MAGIC {
-        return Err(UifumiError::Format(format!(
-            "유효하지 않은 RISUM 매직 바이트입니다: 0x{:02X}",
-            buf[0]
-        )));
-    }
-    if buf[1] != 0x00 {
-        return Err(UifumiError::Format(format!(
-            "지원하지 않는 RISUM 헤더 버전 바이트입니다: 0x{:02X}",
-            buf[1]
-        )));
-    }
-
-    let mut offset = 2;
-    let main_len = u32::from_le_bytes(
-        buf[offset..offset + 4]
-            .try_into()
-            .map_err(|_| UifumiError::Format("RISUM 본문 길이를 읽을 수 없습니다.".into()))?,
-    ) as usize;
-    if (main_len as u64) > MAX_RISUM_JSON_BYTES {
-        return Err(UifumiError::Format(
-            "RISUM 본문 크기가 허용 한도(128 MiB)를 초과합니다.".into(),
-        ));
-    }
-    offset += 4;
-
-    let main_end = offset
-        .checked_add(main_len)
-        .filter(|&end| end <= buf.len())
-        .ok_or_else(|| UifumiError::Format("RISUM 본문 길이가 파일 크기를 초과합니다.".into()))?;
-
-    let decoded_main = rpack::decode(&buf[offset..main_end]);
-    offset = main_end;
-    let module_json: Value = serde_json::from_slice(&decoded_main)?;
-
-    let mut assets = Vec::new();
-    while offset < buf.len() {
-        let marker = buf[offset];
-        offset += 1;
-        if marker == 0x00 {
-            break;
-        }
-        if marker != 0x01 {
-            return Err(UifumiError::Format(format!(
-                "예상치 못한 RISUM 에셋 마커입니다: 0x{:02X}",
-                marker
-            )));
-        }
-        if offset + 4 > buf.len() {
-            return Err(UifumiError::Format(
-                "RISUM 에셋 길이 헤더가 손상되었습니다.".into(),
-            ));
-        }
-        let asset_len = u32::from_le_bytes(
-            buf[offset..offset + 4]
-                .try_into()
-                .map_err(|_| UifumiError::Format("RISUM 에셋 길이를 읽을 수 없습니다.".into()))?,
-        ) as usize;
-        offset += 4;
-        let asset_end = offset
-            .checked_add(asset_len)
-            .filter(|&end| end <= buf.len())
-            .ok_or_else(|| {
-                UifumiError::Format("RISUM 에셋 데이터가 파일 크기를 초과합니다.".into())
-            })?;
-        assets.push(rpack::decode(&buf[offset..asset_end]));
-        offset = asset_end;
-    }
-
     Ok(RisumArchive {
-        module_json,
+        module_json: layout.module_json,
         assets,
     })
 }
@@ -132,13 +67,10 @@ pub fn build_risum(module_json: &Value, assets: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
-    let file = File::open(path)?;
-    let file_len = file.metadata()?.len();
-    if file_len < 6 {
+fn inspect_risum_reader<R: Read + Seek>(reader: &mut R, total_len: u64) -> Result<RisumFileLayout> {
+    if total_len < 6 {
         return Err(UifumiError::Format("RISUM 데이터가 너무 짧습니다.".into()));
     }
-    let mut reader = BufReader::new(file);
     let mut header = [0u8; 6];
     reader.read_exact(&mut header)?;
     if header[0] != RISUM_MAGIC {
@@ -162,7 +94,7 @@ pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
     }
     let main_end = 6u64
         .checked_add(main_len)
-        .filter(|&end| end <= file_len)
+        .filter(|&end| end <= total_len)
         .ok_or_else(|| UifumiError::Format("RISUM 본문 길이가 파일 크기를 초과합니다.".into()))?;
 
     let mut main_buf = vec![0u8; main_len as usize];
@@ -172,7 +104,7 @@ pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
 
     let mut offset = main_end;
     let mut asset_spans = Vec::new();
-    while offset < file_len {
+    while offset < total_len {
         let mut marker = [0u8; 1];
         reader.read_exact(&mut marker)?;
         offset += 1;
@@ -185,7 +117,7 @@ pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
                 marker[0]
             )));
         }
-        if offset + 4 > file_len {
+        if offset + 4 > total_len {
             return Err(UifumiError::Format(
                 "RISUM 에셋 길이 헤더가 손상되었습니다.".into(),
             ));
@@ -196,7 +128,7 @@ pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
         let asset_len = u32::from_le_bytes(len_bytes);
         let asset_end = offset
             .checked_add(asset_len as u64)
-            .filter(|&end| end <= file_len)
+            .filter(|&end| end <= total_len)
             .ok_or_else(|| {
                 UifumiError::Format("RISUM 에셋 데이터가 파일 크기를 초과합니다.".into())
             })?;
@@ -209,6 +141,13 @@ pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
         module_json,
         asset_spans,
     })
+}
+
+pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    inspect_risum_reader(&mut reader, file_len)
 }
 
 pub fn peek_risum_asset_magic(src_path: &Path, offset: u64, len: u32) -> Result<[u8; 16]> {

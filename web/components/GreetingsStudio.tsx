@@ -316,6 +316,11 @@ export function GreetingsStudio({
             }
           }}
           prose
+          filePath={
+            activeAlt
+              ? activeAlt.file_path || `greetings/${String(safeIdx + 1).padStart(3, '0')}.md`
+              : 'first-message.md'
+          }
           varReferences={varReferences}
           diagnostics={activeDiags}
           focusLine={activeFocusLine}

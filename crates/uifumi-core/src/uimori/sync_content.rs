@@ -1,5 +1,5 @@
 use super::{
-    client::{parse_json_or_err, HttpBytesResponse, UimoriClient},
+    client::{build_uimori_agent, parse_json_or_err, HttpBytesResponse, UimoriClient},
     get_uimori_link, save_uimori_link, AssetStatEntry, UimoriLinkState, UimoriPushResult,
     MAX_UIMORI_IMAGE_BYTES,
 };
@@ -25,11 +25,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-use ureq::{
-    tls::{RootCerts, TlsConfig, TlsProvider},
-    Agent,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -360,18 +356,7 @@ fn sync_content_assets_in_place(
                 let next_ref = &next_idx;
                 let results_ref = &results;
                 s.spawn(move || {
-                    let tls_config = TlsConfig::builder()
-                        .provider(TlsProvider::NativeTls)
-                        .root_certs(RootCerts::PlatformVerifier)
-                        .build();
-                    let agent: Agent = Agent::config_builder()
-                        .tls_config(tls_config)
-                        .http_status_as_error(false)
-                        .max_redirects(0)
-                        .timeout_connect(Some(Duration::from_secs(15)))
-                        .timeout_global(Some(Duration::from_secs(300)))
-                        .build()
-                        .into();
+                    let agent = build_uimori_agent();
                     let url = format!("{base_url}/api/package-image-blobs");
                     loop {
                         let i = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -667,176 +652,31 @@ fn sync_content_assets_in_place(
 }
 
 
-fn norm_profile_key(s: &str) -> String {
-    s.trim().to_lowercase()
-}
-
-fn reconcile_illustration_profiles(existing_container: Option<&Value>, next_container: &mut Value) {
-    let Some(existing_arr) = existing_container
-        .and_then(|c| c.pointer("/extensions/uimori/illustrationProfiles"))
-        .and_then(|v| v.as_array())
-    else {
-        return;
-    };
-    let Some(next_arr) = next_container
-        .pointer_mut("/extensions/uimori/illustrationProfiles")
-        .and_then(|v| v.as_array_mut())
-    else {
-        return;
-    };
-
-    for entry in next_arr.iter_mut() {
-        let Some(next_obj) = entry.as_object_mut() else {
-            continue;
-        };
-        let next_id = next_obj
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let next_name = next_obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(norm_profile_key);
-
-        let matched = next_id
-            .as_deref()
-            .and_then(|id| {
-                existing_arr.iter().find_map(|cand| {
-                    let obj = cand.as_object()?;
-                    (obj.get("id").and_then(|v| v.as_str()) == Some(id)).then_some(obj)
-                })
-            })
-            .or_else(|| {
-                next_name.as_deref().and_then(|n| {
-                    existing_arr.iter().find_map(|cand| {
-                        let obj = cand.as_object()?;
-                        obj.get("name")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|cn| norm_profile_key(cn) == n)
-                            .then_some(obj)
-                    })
-                })
-            });
-        let Some(server_obj) = matched else {
-            continue;
-        };
-
-        for field in ["referenceImageId", "referenceCrop"] {
-            if !next_obj.contains_key(field) {
-                if let Some(val) = server_obj.get(field) {
-                    next_obj.insert(field.into(), val.clone());
-                }
-            }
-        }
-
-        if let (Some(next_outfits), Some(server_outfits)) = (
-            next_obj.get_mut("outfits").and_then(|v| v.as_array_mut()),
-            server_obj.get("outfits").and_then(|v| v.as_array()),
-        ) {
-            for slot in next_outfits.iter_mut() {
-                let Some(next_slot) = slot.as_object_mut() else {
-                    continue;
-                };
-                let slot_id = next_slot
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let slot_label = next_slot
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .map(norm_profile_key);
-
-                let matched_slot = slot_id
-                    .as_deref()
-                    .and_then(|id| {
-                        server_outfits.iter().find_map(|cand| {
-                            let obj = cand.as_object()?;
-                            (obj.get("id").and_then(|v| v.as_str()) == Some(id)).then_some(obj)
-                        })
-                    })
-                    .or_else(|| {
-                        slot_label.as_deref().and_then(|l| {
-                            server_outfits.iter().find_map(|cand| {
-                                let obj = cand.as_object()?;
-                                obj.get("label")
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|cl| norm_profile_key(cl) == l)
-                                    .then_some(obj)
-                            })
-                        })
-                    });
-                let Some(server_slot) = matched_slot else {
-                    continue;
-                };
-
-                for field in ["referenceRef", "referenceImageId", "referenceCrop"] {
-                    if !next_slot.contains_key(field) {
-                        if let Some(val) = server_slot.get(field) {
-                            next_slot.insert(field.into(), val.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn preserve_unmanaged_uimori_extensions(
+fn preserve_server_uimori_extensions(
     existing_container: Option<&Value>,
     next_container: &mut Value,
-    prefix: &str,
-    doc: &WorkspaceDocument,
-    raw: &RawSidecar,
 ) {
     let Some(existing_uimori) = existing_container
         .and_then(|c| c.pointer("/extensions/uimori"))
-        .and_then(|v| v.as_object())
+        .filter(|v| v.is_object())
     else {
         return;
     };
+    if next_container.pointer("/extensions/uimori").is_some() {
+        return;
+    }
     let Some(next_obj) = next_container.as_object_mut() else {
         return;
     };
-
-    let profiles_key = format!("{prefix}.uimori.illustrationProfiles");
-    let guide_key = format!("{prefix}.uimori.translationGuide");
-
-    let keep_profiles = doc.illustration_profiles.is_none()
-        && !raw.present_keys.contains(&profiles_key)
-        && existing_uimori.contains_key("illustrationProfiles");
-    let keep_guide = doc.translation_guide.is_none()
-        && !raw.present_keys.contains(&guide_key)
-        && existing_uimori.contains_key("translationGuide");
-
-    if !keep_profiles && !keep_guide {
-        return;
-    }
-
     let exts = next_obj
         .entry("extensions".to_string())
         .or_insert_with(|| json!({}));
     if !exts.is_object() {
         *exts = json!({});
     }
-    let uimori = exts
-        .as_object_mut()
+    exts.as_object_mut()
         .unwrap()
-        .entry("uimori".to_string())
-        .or_insert_with(|| json!({}));
-    if !uimori.is_object() {
-        *uimori = json!({});
-    }
-    let uimori_obj = uimori.as_object_mut().unwrap();
-    if keep_profiles && !uimori_obj.contains_key("illustrationProfiles") {
-        if let Some(val) = existing_uimori.get("illustrationProfiles") {
-            uimori_obj.insert("illustrationProfiles".into(), val.clone());
-        }
-    }
-    if keep_guide && !uimori_obj.contains_key("translationGuide") {
-        if let Some(val) = existing_uimori.get("translationGuide") {
-            uimori_obj.insert("translationGuide".into(), val.clone());
-        }
-    }
+        .insert("uimori".into(), existing_uimori.clone());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -868,7 +708,7 @@ pub(super) fn sync_content_in_place(
         .to_string();
     if !matches!((doc.kind, content_kind.as_str()),
         (ArtifactKind::Risum, "module") | (ArtifactKind::Charx, "bot" | "persona"))
-        || doc.manifest.uimori_kind.as_ref().is_some_and(|k| k != &content_kind)
+        || link.content_kind.as_ref().is_some_and(|k| k != &content_kind)
     {
         return Err(UifumiError::Format("공방 종류와 연결된 서재 콘텐츠 종류가 다릅니다.".into()));
     }
@@ -975,17 +815,7 @@ pub(super) fn sync_content_in_place(
             .get("data")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        preserve_unmanaged_uimori_extensions(
-            pkg.pointer("/nativeRisu/card"),
-            &mut next_card_data,
-            "card",
-            doc,
-            raw,
-        );
-        reconcile_illustration_profiles(
-            pkg.pointer("/nativeRisu/card"),
-            &mut next_card_data,
-        );
+        preserve_server_uimori_extensions(pkg.pointer("/nativeRisu/card"), &mut next_card_data);
         let keep_module = pkg
             .pointer("/nativeRisu/module")
             .is_some_and(Value::is_object)
@@ -1032,17 +862,7 @@ pub(super) fn sync_content_in_place(
                 obj.insert("assets".into(), json!([]));
             }
         }
-        preserve_unmanaged_uimori_extensions(
-            pkg.pointer("/nativeRisu/module"),
-            &mut next_mod_inner,
-            "risum",
-            doc,
-            raw,
-        );
-        reconcile_illustration_profiles(
-            pkg.pointer("/nativeRisu/module"),
-            &mut next_mod_inner,
-        );
+        preserve_server_uimori_extensions(pkg.pointer("/nativeRisu/module"), &mut next_mod_inner);
         if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
             native.insert("module".into(), next_mod_inner);
         }
@@ -1086,6 +906,7 @@ pub(super) fn sync_content_in_place(
         &UimoriLinkState {
             base_url: client.base.clone(),
             resource_kind: "content".into(),
+            content_kind: Some(content_kind),
             target_id: link.target_id.clone(),
             title: doc.manifest.name.clone(),
             last_revision: next_rev,

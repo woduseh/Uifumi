@@ -61,23 +61,27 @@ pub(super) struct UimoriClient {
     owns_session: bool,
 }
 
+pub(super) fn build_uimori_agent() -> Agent {
+    let tls_config = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    Agent::config_builder()
+        .tls_config(tls_config)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build()
+        .into()
+}
+
 impl UimoriClient {
     pub(super) fn new(base_url: &str) -> Result<Self> {
         let base = base_url.trim().trim_end_matches('/').to_string();
         let origin = extract_origin(&base)?;
-        let tls_config = TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
-        let config = Agent::config_builder()
-            .tls_config(tls_config)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(300)))
-            .build();
         Ok(Self {
-            agent: config.into(),
+            agent: build_uimori_agent(),
             base,
             origin,
             cookies: BTreeMap::new(),

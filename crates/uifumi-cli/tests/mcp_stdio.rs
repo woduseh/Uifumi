@@ -83,18 +83,17 @@ fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
         .is_some_and(|s| s.contains("risu_refactor")));
     mcp.send_raw(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
 
-    // 2. tools/list: 7 tools with MCP annotations
+    // 2. tools/list: 6 tools with MCP annotations
     let list_resp = mcp.call_raw(&json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/list"
     }));
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 6);
     let find_tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
     assert_eq!(find_tool("risu_diagnose")["annotations"]["readOnlyHint"], json!(true));
     assert_eq!(find_tool("risu_simulate")["annotations"]["readOnlyHint"], json!(true));
-    assert_eq!(find_tool("danbooru_tag")["annotations"]["readOnlyHint"], json!(true));
     assert_eq!(find_tool("risu_refactor")["annotations"]["readOnlyHint"], json!(false));
 
     // 3. Init workspace + overwrite protection
@@ -485,26 +484,6 @@ fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
     );
     assert!(full_audit_item.get("warnings_truncated").is_none());
 
-    let many_tags = mcp.call_raw(&json!({
-        "jsonrpc": "2.0",
-        "id": 138,
-        "method": "tools/call",
-        "params": {
-            "name": "danbooru_tag",
-            "arguments": {
-                "action": "search",
-                "query": "a",
-                "limit": 200
-            }
-        }
-    }));
-    assert!(
-        many_tags["result"]["structuredContent"]["count"]
-            .as_u64()
-            .unwrap()
-            > 100
-    );
-
     // 7. Protocol errors: unknown tool (-32602), unknown arg field (isError), malformed JSON (-32700)
     let unknown_tool = mcp.call_raw(&json!({
         "jsonrpc": "2.0",
@@ -519,8 +498,8 @@ fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
         "id": 15,
         "method": "tools/call",
         "params": {
-            "name": "danbooru_tag",
-            "arguments": { "action": "search", "query": "smile", "typo_field": true }
+            "name": "risu_diagnose",
+            "arguments": { "action": "diagnose", "typo_field": true }
         }
     }));
     assert_eq!(unknown_arg["result"]["isError"], json!(true));

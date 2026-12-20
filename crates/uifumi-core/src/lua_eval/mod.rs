@@ -1,5 +1,7 @@
 mod host_api;
 
+pub(crate) use host_api::parse_local_lorebook_items;
+
 use crate::{
     lua_analysis::registers_lua_callbacks,
     simulate::{cbs_eval::format_number, SimChatMessage, SimulationState},

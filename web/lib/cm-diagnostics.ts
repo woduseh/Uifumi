@@ -12,7 +12,7 @@ import {
   type Tooltip,
   hoverTooltip,
 } from '@codemirror/view';
-import type { DiagnosticFinding } from './types';
+import type { DiagnosticFinding, VarLocation } from './types';
 
 export const setDiagnosticsEffect = StateEffect.define<DiagnosticFinding[]>();
 
@@ -45,19 +45,24 @@ function computeFindingRange(
   if (text.length === 0) return null;
 
   const colOffset = Math.min(Math.max(0, (finding.column || 1) - 1), Math.max(0, text.length - 1));
+  const from = line.from + colOffset;
 
-  // If column is 1 (line-level diagnostic like missing variable/asset), try highlighting a matching token
+  if (finding.end_line !== undefined && finding.end_column !== undefined) {
+    const endLineNum = Math.min(Math.max(lineNum, finding.end_line), doc.lines);
+    const endLine = doc.line(endLineNum);
+    const endColOffset = Math.min(Math.max(0, finding.end_column - 1), endLine.text.length);
+    const to = endLine.from + endColOffset;
+    if (to > from) {
+      return { from, to };
+    }
+  }
+
+  // Fallback for line-level diagnostics without an explicit end span
   if ((finding.column || 1) <= 1) {
-    const quoted = finding.message.match(/'([^']+)'/)?.[1];
-    if (quoted) {
-      const cbsPattern = text.indexOf(quoted);
-      if (cbsPattern >= 0) {
-        const cbsStart = text.lastIndexOf('{{', cbsPattern);
-        const cbsEnd = cbsStart >= 0 ? text.indexOf('}}', cbsPattern) : -1;
-        if (cbsStart >= 0 && cbsEnd > cbsPattern) {
-          return { from: line.from + cbsStart, to: line.from + cbsEnd + 2 };
-        }
-        return { from: line.from + cbsPattern, to: line.from + cbsPattern + quoted.length };
+    if (text.startsWith('{{')) {
+      const closeIdx = text.indexOf('}}', 2);
+      if (closeIdx >= 0) {
+        return { from: line.from, to: line.from + closeIdx + 2 };
       }
     }
     const leadWs = text.length - text.trimStart().length;
@@ -68,21 +73,19 @@ function computeFindingRange(
     return { from: line.from, to: line.to };
   }
 
-  // Column-specific diagnostic: if pointing at '{{', span to closing '}}' on the same line
   if (text.slice(colOffset, colOffset + 2) === '{{') {
     const closeIdx = text.indexOf('}}', colOffset + 2);
     if (closeIdx >= 0) {
-      return { from: line.from + colOffset, to: line.from + closeIdx + 2 };
+      return { from, to: line.from + closeIdx + 2 };
     }
   }
 
-  // Otherwise highlight current word/token from column
   const rest = text.slice(colOffset);
   const tokenMatch = rest.match(/^(?:[A-Za-z0-9_가-힣]+|\{\{[^}]*\}\}?|\S+)/);
   const len = Math.max(1, tokenMatch?.[0].length ?? 1);
   return {
-    from: line.from + colOffset,
-    to: Math.min(line.to, line.from + colOffset + len),
+    from,
+    to: Math.min(line.to, from + len),
   };
 }
 
@@ -210,4 +213,19 @@ export function filterFindingsForFile(
   if (!findings || findings.length === 0 || !filePath) return [];
   const norm = filePath.replace(/\\/g, '/');
   return findings.filter((f) => f.file.replace(/\\/g, '/') === norm);
+}
+
+export function varsForFile(
+  varReferences: Record<string, VarLocation[]> | undefined,
+  filePath: string | undefined,
+): string[] {
+  if (!varReferences || !filePath) return [];
+  const norm = filePath.replace(/\\/g, '/');
+  const found: string[] = [];
+  for (const [name, locs] of Object.entries(varReferences)) {
+    if (locs.some((loc) => loc.file.replace(/\\/g, '/') === norm)) {
+      found.push(name);
+    }
+  }
+  return found.sort((a, b) => a.localeCompare(b));
 }

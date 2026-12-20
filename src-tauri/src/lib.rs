@@ -64,7 +64,7 @@ fn is_mutating_command(cmd: &str, params: &Value) -> bool {
             .unwrap_or(false),
         "manage_assets" => !matches!(
             params.get("action").and_then(|v| v.as_str()),
-            Some("list" | "analyze_wizard")
+            Some("list")
         ),
         _ => false,
     }

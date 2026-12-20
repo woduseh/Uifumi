@@ -561,29 +561,9 @@ fn canonicalize_workspace_doc_in_memory(
         }
         ArtifactKind::Risum => {
             let mut module_json = build_risum_doc_value(doc, raw);
-            let mut asset_tuples: Vec<Value> = Vec::new();
-            let mut asset_paths: Vec<(usize, PathBuf)> = Vec::new();
-            let mut seen_paths = HashSet::new();
-
-            for rec in &raw.risum_asset_map {
-                let safe_rel = sanitize_rel_path(&rec.file_path)?;
-                let full = workspace_dir.join(safe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if full.exists() {
-                    let idx = asset_paths.len();
-                    seen_paths.insert(safe_rel);
-                    asset_tuples.push(json!([rec.name, rec.uri, rec.ext]));
-                    asset_paths.push((idx, full));
-                }
-            }
-            for a in &doc.assets {
-                if seen_paths.contains(&a.path) {
-                    continue;
-                }
-                let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                let idx = asset_paths.len();
-                asset_tuples.push(json!([a.name, "", a.ext]));
-                asset_paths.push((idx, full));
-            }
+            let (asset_tuples, raw_paths) =
+                crate::workspace::collect_risum_asset_plan(workspace_dir, doc, raw)?;
+            let asset_paths: Vec<(usize, PathBuf)> = raw_paths.into_iter().enumerate().collect();
 
             let target_mod = if module_json.get("module").is_some() {
                 module_json.get_mut("module")

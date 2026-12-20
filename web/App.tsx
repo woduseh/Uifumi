@@ -844,6 +844,7 @@ export function App() {
                           value={doc.background_html}
                           onChange={(val) => mutateDoc((p) => ({ ...p, background_html: val }))}
                           language="html"
+                          filePath="styles/background.html"
                           varReferences={diagnosis?.var_references}
                           diagnostics={filterFindingsForFile(
                             diagnosis?.findings,

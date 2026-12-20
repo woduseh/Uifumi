@@ -10,6 +10,8 @@ function makeDoc(overrides: Partial<WorkspaceDocument> = {}): WorkspaceDocument 
     manifest: { name: 'Bot', tags: [] },
     description: 'base desc',
     first_message: 'base hello',
+    scenario: '',
+    personality: '',
     global_note: '',
     creator_notes: '',
     example_message: '',
@@ -101,35 +103,6 @@ describe('mergeExternalWorkspace', () => {
     const noBase = mergeExternalWorkspace(null, current, disk);
     expect(noBase.merged).toBe(disk);
     expect(noBase.updatedLabels).toEqual(['전체']);
-  });
-
-  it('merges externally added illustration_profiles without dropping unsaved GUI edits', () => {
-    const base = makeDoc();
-    const current = makeDoc({ first_message: 'gui unsaved greeting' });
-    const disk = makeDoc({
-      illustration_profiles: [{ id: 'p1', name: 'Bot', baseAppearance: '1girl' }],
-    });
-
-    const res = mergeExternalWorkspace(base, current, disk);
-    expect(res.conflicts).toEqual([]);
-    expect(res.merged.first_message).toBe('gui unsaved greeting');
-    expect(res.merged.illustration_profiles).toEqual([
-      { id: 'p1', name: 'Bot', baseAppearance: '1girl' },
-    ]);
-    expect(res.updatedLabels).toContain('삽화 프로필');
-  });
-
-  it('merges externally added translation_guide without dropping unsaved GUI edits', () => {
-    const base = makeDoc();
-    const current = makeDoc({ first_message: 'gui unsaved greeting' });
-    const guide = { instructions: '정중한 해요체', terms: [{ source: 'Vela', target: '벨라' }] };
-    const disk = makeDoc({ translation_guide: guide });
-
-    const res = mergeExternalWorkspace(base, current, disk);
-    expect(res.conflicts).toEqual([]);
-    expect(res.merged.first_message).toBe('gui unsaved greeting');
-    expect(res.merged.translation_guide).toEqual(guide);
-    expect(res.updatedLabels).toContain('번역 가이드');
   });
 
   it('merges disk edits and reports conflicts for every RootTextField variant', () => {

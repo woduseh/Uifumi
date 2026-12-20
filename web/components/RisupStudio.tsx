@@ -31,7 +31,15 @@ const PROMPT_TYPE_LABELS: Record<string, string> = {
   cache: '캐시',
 };
 
-const SLOT_ROLE2_TYPES = new Set(['persona', 'description', 'authornote', 'memory']);
+const SLOT_ROLE2_TYPES = new Set([
+  'persona',
+  'description',
+  'lorebook',
+  'authornote',
+  'memory',
+  'postEverything',
+  'posteverything',
+]);
 
 interface RisupStudioProps {
   doc: WorkspaceDocument;
@@ -727,6 +735,7 @@ export function RisupStudio({
               value={active.text}
               onChange={(val) => updateActive({ text: val })}
               prose
+              filePath={activePromptFile}
               varReferences={varReferences}
               diagnostics={activePromptDiags}
               focusLine={activePromptFocusLine}

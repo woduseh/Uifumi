@@ -7,7 +7,9 @@ use crate::{
     codec_risup::{build_risup, RisupArchive},
     workspace::{
         load::load_workspace,
-        mappers::{lore_item_to_risu_value, prompt_block_to_value, regex_item_to_value},
+        mappers::{
+            lore_item_to_risu_value_with_hints, prompt_block_to_value, regex_item_to_value,
+        },
         materialize::load_raw_sidecar,
         model::{ArtifactKind, PackReport, RawSidecar, WorkspaceDocument, WorkspaceSummary},
         slug::{sanitize_slug, write_atomic},
@@ -105,61 +107,6 @@ pub fn pack_from_dir(workspace_dir: &Path, output_file: &Path) -> Result<PackRep
     })
 }
 
-fn apply_promoted_uimori_extensions(
-    container: &mut serde_json::Map<String, Value>,
-    prefix: &str,
-    doc: &WorkspaceDocument,
-    raw: &RawSidecar,
-) {
-    let profiles_key = format!("{prefix}.uimori.illustrationProfiles");
-    let guide_key = format!("{prefix}.uimori.translationGuide");
-
-    if let Some(ref profiles) = doc.illustration_profiles {
-        let exts = ensure_object_mut(container, "extensions");
-        let uimori = ensure_object_mut(exts, "uimori");
-        uimori.insert(
-            "illustrationProfiles".into(),
-            Value::Array(profiles.clone()),
-        );
-    } else if raw.present_keys.contains(&profiles_key) {
-        if let Some(exts) = container.get_mut("extensions").and_then(|v| v.as_object_mut()) {
-            if let Some(uimori) = exts.get_mut("uimori").and_then(|v| v.as_object_mut()) {
-                uimori.remove("illustrationProfiles");
-            }
-        }
-    }
-
-    if let Some(ref guide) = doc.translation_guide {
-        let exts = ensure_object_mut(container, "extensions");
-        let uimori = ensure_object_mut(exts, "uimori");
-        uimori.insert("translationGuide".into(), guide.clone());
-    } else if raw.present_keys.contains(&guide_key) {
-        if let Some(exts) = container.get_mut("extensions").and_then(|v| v.as_object_mut()) {
-            if let Some(uimori) = exts.get_mut("uimori").and_then(|v| v.as_object_mut()) {
-                uimori.remove("translationGuide");
-            }
-        }
-    }
-
-    let remove_extensions = if let Some(exts) =
-        container.get_mut("extensions").and_then(|v| v.as_object_mut())
-    {
-        let remove_uimori = exts
-            .get("uimori")
-            .and_then(|v| v.as_object())
-            .is_some_and(|u| u.is_empty());
-        if remove_uimori {
-            exts.remove("uimori");
-        }
-        exts.is_empty()
-    } else {
-        false
-    };
-    if remove_extensions {
-        container.remove("extensions");
-    }
-}
-
 pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Value, Value) {
     let mut card = raw
         .card
@@ -173,16 +120,24 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
             })
         });
 
-    let lore_risu: Vec<Value> = doc.lorebook.iter().map(lore_item_to_risu_value).collect();
+    let lore_risu: Vec<Value> = doc
+        .lorebook
+        .iter()
+        .map(|it| lore_item_to_risu_value_with_hints(it, raw.lore_hints.get(&it.id)))
+        .collect();
     let lore_ccv3: Vec<Value> = lore_risu
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let force_str_id = doc.lorebook[i]
-                .extra
-                .get("__uifumi_ccv3_id_str__")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let force_str_id = raw
+                .lore_hints
+                .get(&doc.lorebook[i].id)
+                .is_some_and(|h| h.contains("ccv3_id_str"))
+                || doc.lorebook[i]
+                    .extra
+                    .get("__uifumi_ccv3_id_str__")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
             risu_lore_to_ccv3_with_id_hint(e, i, force_str_id)
         })
         .collect();
@@ -199,6 +154,18 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
         data.insert("name".into(), Value::String(doc.manifest.name.clone()));
         data.insert("description".into(), Value::String(doc.description.clone()));
         data.insert("first_mes".into(), Value::String(doc.first_message.clone()));
+        if !doc.scenario.is_empty()
+            || raw.present_keys.contains("card.scenario")
+            || data.contains_key("scenario")
+        {
+            data.insert("scenario".into(), Value::String(doc.scenario.clone()));
+        }
+        if !doc.personality.is_empty()
+            || raw.present_keys.contains("card.personality")
+            || data.contains_key("personality")
+        {
+            data.insert("personality".into(), Value::String(doc.personality.clone()));
+        }
         data.insert(
             "post_history_instructions".into(),
             Value::String(doc.global_note.clone()),
@@ -353,8 +320,6 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
             risuai.remove("triggerscript");
             risuai.remove("virtualscript");
         }
-
-        apply_promoted_uimori_extensions(data, "card", doc, raw);
     }
 
     let mut module_json = raw
@@ -509,7 +474,11 @@ pub fn build_risum_doc_value(doc: &WorkspaceDocument, raw: &RawSidecar) -> Value
             })
         });
 
-    let lore_risu: Vec<Value> = doc.lorebook.iter().map(lore_item_to_risu_value).collect();
+    let lore_risu: Vec<Value> = doc
+        .lorebook
+        .iter()
+        .map(|it| lore_item_to_risu_value_with_hints(it, raw.lore_hints.get(&it.id)))
+        .collect();
     let regex_vals: Vec<Value> = doc.regex_scripts.iter().map(regex_item_to_value).collect();
     let merged_triggers = rebuild_triggers(&doc.lua_triggers, &doc.trigger_scripts);
 
@@ -567,24 +536,20 @@ pub fn build_risum_doc_value(doc: &WorkspaceDocument, raw: &RawSidecar) -> Value
         } else {
             m.remove("backgroundEmbedding");
         }
-        apply_promoted_uimori_extensions(m, "risum", doc, raw);
     }
 
     module_json
 }
 
-fn pack_risum_streaming<W: Write>(
+pub(crate) fn collect_risum_asset_plan(
     workspace_dir: &Path,
     doc: &WorkspaceDocument,
     raw: &RawSidecar,
-    writer: W,
-) -> Result<u64> {
-    let mut module_json = build_risum_doc_value(doc, raw);
-
+) -> Result<(Vec<Value>, Vec<PathBuf>)> {
     let mut asset_tuples: Vec<Value> = Vec::new();
     let mut asset_paths: Vec<PathBuf> = Vec::new();
-
     let mut seen_paths = HashSet::new();
+
     for rec in &raw.risum_asset_map {
         let safe_rel = sanitize_rel_path(&rec.file_path)?;
         let full = workspace_dir.join(safe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -602,6 +567,18 @@ fn pack_risum_streaming<W: Write>(
         asset_tuples.push(json!([a.name, "", a.ext]));
         asset_paths.push(full);
     }
+
+    Ok((asset_tuples, asset_paths))
+}
+
+fn pack_risum_streaming<W: Write>(
+    workspace_dir: &Path,
+    doc: &WorkspaceDocument,
+    raw: &RawSidecar,
+    writer: W,
+) -> Result<u64> {
+    let mut module_json = build_risum_doc_value(doc, raw);
+    let (asset_tuples, asset_paths) = collect_risum_asset_plan(workspace_dir, doc, raw)?;
 
     let target_mod = if module_json.get("module").is_some() {
         module_json.get_mut("module")

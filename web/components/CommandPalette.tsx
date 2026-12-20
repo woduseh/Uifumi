@@ -44,6 +44,20 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
     if (doc.kind === 'charx') {
       list.push(
         {
+          id: 'sec-personality',
+          title: '성격',
+          subtitle: 'personality.md',
+          section: 'overview',
+          file: 'personality.md',
+        },
+        {
+          id: 'sec-scenario',
+          title: '시나리오',
+          subtitle: 'scenario.md',
+          section: 'overview',
+          file: 'scenario.md',
+        },
+        {
           id: 'sec-example',
           title: '대사 예시',
           subtitle: 'example-message.md',
@@ -153,7 +167,7 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
       list.push({
         id: 'sec-assets',
         title: `에셋 (${doc.assets.length})`,
-        subtitle: '이미지 및 출력식 마법사',
+        subtitle: '이미지 및 미디어 에셋 관리',
         section: 'assets',
       });
     }

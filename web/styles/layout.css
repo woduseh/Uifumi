@@ -1142,12 +1142,6 @@ button.list-item-main:focus-visible {
   color: var(--ink-muted);
 }
 
-.danbooru-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 /* Diagnostics & Simulation Workspace */
 
 .diag-workspace {
