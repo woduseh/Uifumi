@@ -1,9 +1,9 @@
 use crate::{
     cbs::{
-        collect_cbs_var_spans, normalize_fn, parse_cbs_cst, segment_is_plain_ident,
-        trimmed_subspan, CbsNode, CbsRefKind, Span,
+        collect_cbs_var_spans, is_asset_cbs_macro, normalize_fn, parse_cbs_cst,
+        segment_is_plain_ident, trimmed_subspan, CbsNode, CbsRefKind, Span,
     },
-    lua_analysis::rename_lua_var,
+    lua_analysis::try_rename_lua_var_scoped,
     store::WorkspaceEdit,
     workspace::{ArtifactKind, WorkspaceDocument},
     Result, UifumiError,
@@ -16,6 +16,43 @@ use std::{
     path::Path,
     sync::OnceLock,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum RenameScope {
+    #[default]
+    All,
+    Chat,
+    Temp,
+    Toggle,
+}
+
+impl RenameScope {
+    pub fn from_str_opt(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("all") => Ok(Self::All),
+            Some("chat") => Ok(Self::Chat),
+            Some("temp") => Ok(Self::Temp),
+            Some("toggle") | Some("global") => Ok(Self::Toggle),
+            Some(other) => Err(UifumiError::Format(format!(
+                "지원하지 않는 변수 스코프 '{other}'입니다(허용: all, chat, temp, toggle)."
+            ))),
+        }
+    }
+
+    fn includes_chat(self) -> bool {
+        matches!(self, Self::All | Self::Chat)
+    }
+
+    fn includes_temp(self) -> bool {
+        matches!(self, Self::All | Self::Temp)
+    }
+
+    fn includes_toggle(self) -> bool {
+        matches!(self, Self::All | Self::Toggle)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -104,9 +141,7 @@ fn collect_cbs_asset_edits(
             } => {
                 if *closed && segments.len() >= 2 {
                     let func = normalize_fn(segments[0].span.slice(text));
-                    if matches!(func.as_str(), "raw" | "img" | "image" | "asset")
-                        && segment_is_plain_ident(&segments[1])
-                    {
+                    if is_asset_cbs_macro(&func) && segment_is_plain_ident(&segments[1]) {
                         let target_sp = trimmed_subspan(text, segments[1].span);
                         if let Some(next_val) = target_map.get(target_sp.slice(text)) {
                             edits.push((target_sp, next_val.clone()));
@@ -165,7 +200,7 @@ pub fn replace_asset_refs_in_text(text: &str, reps: &[AssetRefReplacement]) -> (
         }
     }
 
-    if current.contains("<img") {
+    if current.contains("<img") || current.contains("<IMG") {
         let mut next_img = String::with_capacity(current.len());
         let mut last_img = 0usize;
         let mut img_hits = 0usize;
@@ -257,6 +292,8 @@ pub fn rewrite_asset_refs_in_doc(
 
     apply_text_field(desc_label, &mut doc.description, &xform, &mut updated, &mut total);
     apply_text_field(first_label, &mut doc.first_message, &xform, &mut updated, &mut total);
+    apply_text_field("scenario.md", &mut doc.scenario, &xform, &mut updated, &mut total);
+    apply_text_field("personality.md", &mut doc.personality, &xform, &mut updated, &mut total);
     apply_text_field("global-note.md", &mut doc.global_note, &xform, &mut updated, &mut total);
     apply_text_field("creator-notes.md", &mut doc.creator_notes, &xform, &mut updated, &mut total);
     apply_text_field("example-message.md", &mut doc.example_message, &xform, &mut updated, &mut total);
@@ -297,7 +334,12 @@ pub fn rewrite_asset_refs_in_doc(
     (updated.into_iter().collect(), total)
 }
 
-fn rewrite_var_in_cbs_text(text: &str, old_name: &str, new_name: &str) -> (String, usize) {
+fn rewrite_var_in_cbs_text(
+    text: &str,
+    old_name: &str,
+    new_name: &str,
+    scope: RenameScope,
+) -> (String, usize) {
     if text.is_empty() {
         return (String::new(), 0);
     }
@@ -310,18 +352,29 @@ fn rewrite_var_in_cbs_text(text: &str, old_name: &str, new_name: &str) -> (Strin
     let mut edits = Vec::new();
     for item in var_spans {
         match item.kind {
-            CbsRefKind::ChatVar | CbsRefKind::TempVar | CbsRefKind::Toggle => {
+            CbsRefKind::ChatVar if scope.includes_chat() => {
                 if item.name == old_name {
                     edits.push((item.span, new_name.to_string()));
                 }
             }
-            CbsRefKind::GlobalVar => {
+            CbsRefKind::TempVar if scope.includes_temp() => {
+                if item.name == old_name {
+                    edits.push((item.span, new_name.to_string()));
+                }
+            }
+            CbsRefKind::Toggle if scope.includes_toggle() => {
+                if item.name == old_name {
+                    edits.push((item.span, new_name.to_string()));
+                }
+            }
+            CbsRefKind::GlobalVar if scope.includes_toggle() => {
                 if item.name == old_name {
                     edits.push((item.span, new_name.to_string()));
                 } else if item.name == old_toggle {
                     edits.push((item.span, new_toggle.clone()));
                 }
             }
+            _ => {}
         }
     }
     apply_span_edits(text, edits)
@@ -331,9 +384,11 @@ fn rewrite_var_in_kv_file(raw: &str, old_name: &str, new_name: &str) -> (String,
     if raw.is_empty() {
         return (String::new(), 0);
     }
+    let line_sep = if raw.contains("\r\n") { "\r\n" } else { "\n" };
     let mut count = 0usize;
     let mut lines = Vec::new();
-    for line in raw.lines() {
+    for raw_line in raw.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
         if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('=') {
             if let Some((k, rest)) = line.split_once('=') {
@@ -346,10 +401,7 @@ fn rewrite_var_in_kv_file(raw: &str, old_name: &str, new_name: &str) -> (String,
         }
         lines.push(line.to_string());
     }
-    let mut out = lines.join("\n");
-    if raw.ends_with('\n') && !out.is_empty() {
-        out.push('\n');
-    }
+    let out = lines.join(line_sep);
     (out, count)
 }
 
@@ -376,34 +428,39 @@ fn rewrite_var_in_trigger_scripts(
     triggers: &mut [Value],
     old_name: &str,
     new_name: &str,
+    scope: RenameScope,
 ) -> usize {
     let mut count = 0usize;
     for trig in triggers {
         let Some(obj) = trig.as_object_mut() else {
             continue;
         };
-        if let Some(Value::Array(conds)) = obj.get_mut("conditions") {
-            count += rewrite_var_in_conditions(conds, old_name, new_name);
+        if scope.includes_chat() {
+            if let Some(Value::Array(conds)) = obj.get_mut("conditions") {
+                count += rewrite_var_in_conditions(conds, old_name, new_name);
+            }
         }
         if let Some(Value::Array(effects)) = obj.get_mut("effect") {
             for eff in effects {
                 let Some(eo) = eff.as_object_mut() else {
                     continue;
                 };
-                let etype = eo
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if matches!(etype.as_str(), "v2setvar" | "setvar")
-                    && eo.get("var").and_then(|v| v.as_str()) == Some(old_name)
-                {
-                    eo.insert("var".into(), Value::String(new_name.to_string()));
-                    count += 1;
+                if scope.includes_chat() {
+                    let etype = eo
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(etype.as_str(), "v2setvar" | "setvar")
+                        && eo.get("var").and_then(|v| v.as_str()) == Some(old_name)
+                    {
+                        eo.insert("var".into(), Value::String(new_name.to_string()));
+                        count += 1;
+                    }
                 }
                 if let Some(Value::String(val_s)) = eo.get("value") {
                     if val_s.contains("{{") {
-                        let (next, n) = rewrite_var_in_cbs_text(val_s, old_name, new_name);
+                        let (next, n) = rewrite_var_in_cbs_text(val_s, old_name, new_name, scope);
                         if n > 0 && next != *val_s {
                             eo.insert("value".into(), Value::String(next));
                             count += n;
@@ -420,6 +477,15 @@ pub fn rename_variable_in_doc(
     doc: &mut WorkspaceDocument,
     old_name: &str,
     new_name: &str,
+) -> Result<VarRenameReport> {
+    rename_variable_in_doc_scoped(doc, old_name, new_name, RenameScope::All)
+}
+
+pub fn rename_variable_in_doc_scoped(
+    doc: &mut WorkspaceDocument,
+    old_name: &str,
+    new_name: &str,
+    scope: RenameScope,
 ) -> Result<VarRenameReport> {
     let old_trimmed = old_name.trim();
     let new_trimmed = new_name.trim();
@@ -439,18 +505,52 @@ pub fn rename_variable_in_doc(
         ));
     }
 
+    // Pre-validate Lua ASTs up front so invalid Lua never performs a partial rename or regex corruption.
+    let mut lua_replacements: Vec<(usize, String, usize)> = Vec::new();
+    if scope.includes_chat() || scope.includes_toggle() {
+        for (idx, lua) in doc.lua_triggers.iter().enumerate() {
+            if lua.content.trim().is_empty() {
+                continue;
+            }
+            match try_rename_lua_var_scoped(
+                &lua.content,
+                old_trimmed,
+                new_trimmed,
+                scope.includes_chat(),
+                scope.includes_toggle(),
+            ) {
+                Ok((next, n)) if n > 0 && next != lua.content => {
+                    lua_replacements.push((idx, next, n));
+                }
+                Ok(_) => {}
+                Err(errs) => {
+                    let first = &errs[0];
+                    return Err(UifumiError::Format(format!(
+                        "'{}' ({}행 {}열)에 Lua 문법 오류가 있어 안전한 AST 변수 이름 변경을 중단했습니다: {}",
+                        lua.file_path, first.line, first.column, first.message
+                    )));
+                }
+            }
+        }
+    }
+
     let mut updated = BTreeSet::new();
     let mut total = 0usize;
     let (desc_label, first_label) = root_doc_labels(doc.kind);
 
-    let cbs_fn = |s: &str| rewrite_var_in_cbs_text(s, old_trimmed, new_trimmed);
-    let lua_fn = |s: &str| rename_lua_var(s, old_trimmed, new_trimmed);
+    let cbs_fn = |s: &str| rewrite_var_in_cbs_text(s, old_trimmed, new_trimmed, scope);
     let kv_fn = |s: &str| rewrite_var_in_kv_file(s, old_trimmed, new_trimmed);
 
-    apply_text_field("variables.txt", &mut doc.variables, &kv_fn, &mut updated, &mut total);
-    apply_text_field("toggles.txt", &mut doc.toggles, &kv_fn, &mut updated, &mut total);
+    if scope.includes_chat() {
+        apply_text_field("variables.txt", &mut doc.variables, &kv_fn, &mut updated, &mut total);
+    }
+    if scope.includes_toggle() {
+        apply_text_field("toggles.txt", &mut doc.toggles, &kv_fn, &mut updated, &mut total);
+    }
     apply_text_field(desc_label, &mut doc.description, &cbs_fn, &mut updated, &mut total);
     apply_text_field(first_label, &mut doc.first_message, &cbs_fn, &mut updated, &mut total);
+    apply_text_field("scenario.md", &mut doc.scenario, &cbs_fn, &mut updated, &mut total);
+    apply_text_field("personality.md", &mut doc.personality, &cbs_fn, &mut updated, &mut total);
     apply_text_field("global-note.md", &mut doc.global_note, &cbs_fn, &mut updated, &mut total);
     apply_text_field("creator-notes.md", &mut doc.creator_notes, &cbs_fn, &mut updated, &mut total);
     apply_text_field("example-message.md", &mut doc.example_message, &cbs_fn, &mut updated, &mut total);
@@ -474,6 +574,7 @@ pub fn rename_variable_in_doc(
     }
     for rx in &mut doc.regex_scripts {
         let label = rx.file_path.clone();
+        apply_text_field(&label, &mut rx.in_pattern, &cbs_fn, &mut updated, &mut total);
         apply_text_field(&label, &mut rx.out_pattern, &cbs_fn, &mut updated, &mut total);
     }
     for p in &mut doc.prompts {
@@ -483,18 +584,24 @@ pub fn rename_variable_in_doc(
             apply_text_field(&label, inner, &cbs_fn, &mut updated, &mut total);
         }
     }
-    for lua in &mut doc.lua_triggers {
-        let label = lua.file_path.clone();
-        apply_text_field(&label, &mut lua.content, &lua_fn, &mut updated, &mut total);
-        let cond_hits = rewrite_var_in_conditions(&mut lua.conditions, old_trimmed, new_trimmed);
-        if cond_hits > 0 {
-            total += cond_hits;
-            updated.insert("scripts/lua/_order.yaml".into());
+    for (idx, next_code, n) in lua_replacements {
+        let lua = &mut doc.lua_triggers[idx];
+        lua.content = next_code;
+        total += n;
+        updated.insert(lua.file_path.clone());
+    }
+    if scope.includes_chat() {
+        for lua in &mut doc.lua_triggers {
+            let cond_hits = rewrite_var_in_conditions(&mut lua.conditions, old_trimmed, new_trimmed);
+            if cond_hits > 0 {
+                total += cond_hits;
+                updated.insert("scripts/lua/_order.yaml".into());
+            }
         }
     }
 
     let trig_hits =
-        rewrite_var_in_trigger_scripts(&mut doc.trigger_scripts, old_trimmed, new_trimmed);
+        rewrite_var_in_trigger_scripts(&mut doc.trigger_scripts, old_trimmed, new_trimmed, scope);
     if trig_hits > 0 {
         total += trig_hits;
         updated.insert("scripts/triggers.json".into());
@@ -513,8 +620,17 @@ pub fn rename_workspace_variable(
     old_name: &str,
     new_name: &str,
 ) -> Result<VarRenameReport> {
+    rename_workspace_variable_scoped(workspace_dir, old_name, new_name, RenameScope::All)
+}
+
+pub fn rename_workspace_variable_scoped(
+    workspace_dir: &Path,
+    old_name: &str,
+    new_name: &str,
+    scope: RenameScope,
+) -> Result<VarRenameReport> {
     let mut edit = WorkspaceEdit::load(workspace_dir)?;
-    let report = rename_variable_in_doc(&mut edit.document, old_name, new_name)?;
+    let report = rename_variable_in_doc_scoped(&mut edit.document, old_name, new_name, scope)?;
     if report.occurrences > 0 {
         edit.save(workspace_dir)?;
     }
@@ -611,8 +727,39 @@ mod tests {
     }
 
     #[test]
-    fn single_pass_asset_ref_replacement_handles_multiple_assets() {
-        let text = "{{img::a}} <img src=\"b.png\"> url(embeded://assets/other/a.png)";
+    fn scoped_rename_separates_chat_vs_toggle_and_rejects_invalid_lua_without_regex_corruption() {
+        let mut doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            variables: "mode=story\r\n".into(),
+            toggles: "mode=모드=select=A,B\r\n".into(),
+            first_message: "{{getvar::mode}} / {{gettempvar::mode}} / {{#when::toggle::mode}}T{{/when}} / {{getglobalvar::toggle_mode}}".into(),
+            lua_triggers: vec![LuaTriggerItem {
+                file_path: "scripts/lua/main.lua".into(),
+                content: "local a = getChatVar(id, 'mode')\nlocal b = getGlobalVar(id, 'toggle_mode')\n".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rep = rename_variable_in_doc_scoped(&mut doc, "mode", "game_mode", RenameScope::Chat)
+            .unwrap();
+        assert_eq!(rep.occurrences, 3);
+        assert_eq!(doc.variables, "game_mode=story\r\n");
+        assert_eq!(doc.toggles, "mode=모드=select=A,B\r\n");
+        assert!(doc.first_message.contains("{{getvar::game_mode}}"));
+        assert!(doc.first_message.contains("{{gettempvar::mode}}"));
+        assert!(doc.first_message.contains("{{#when::toggle::mode}}"));
+        assert!(doc.lua_triggers[0].content.contains("getChatVar(id, 'game_mode')"));
+        assert!(doc.lua_triggers[0].content.contains("getGlobalVar(id, 'toggle_mode')"));
+
+        doc.lua_triggers[0].content = "local broken = (\ngetChatVar(id, 'game_mode')".into();
+        let err = rename_variable_in_doc(&mut doc, "game_mode", "next_mode").unwrap_err();
+        assert!(err.to_string().contains("Lua 문법 오류"));
+    }
+
+    #[test]
+    fn single_pass_asset_ref_replacement_handles_all_risu_asset_macros() {
+        let text = "{{img::a}} {{bg::a}} {{emotion::a}} <img src=\"b.png\"> url(embeded://assets/other/a.png)";
         let reps = vec![
             AssetRefReplacement {
                 old_stem: "a".into(),
@@ -632,10 +779,10 @@ mod tests {
             },
         ];
         let (out, count) = replace_asset_refs_in_text(text, &reps);
-        assert_eq!(count, 3);
+        assert_eq!(count, 5);
         assert_eq!(
             out,
-            "{{img::alpha}} <img src=\"b.webp\"> url(embeded://assets/other/alpha.webp)"
+            "{{img::alpha}} {{bg::alpha}} {{emotion::alpha}} <img src=\"b.webp\"> url(embeded://assets/other/alpha.webp)"
         );
     }
 }

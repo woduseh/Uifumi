@@ -149,6 +149,7 @@ export function RegexRulePane({
               onChange={(val) => onUpdate({ out: val })}
               language="html"
               bordered
+              filePath={activeRegex.file_path}
               varReferences={varReferences}
               diagnostics={diagnostics}
               focusLine={focusLine}

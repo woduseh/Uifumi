@@ -51,16 +51,3 @@ export const cbsHighlightExtension: Extension = ViewPlugin.fromClass(
     decorations: (plugin) => plugin.decorations,
   },
 );
-
-export function extractCbsVariables(text: string): string[] {
-  const found = new Set<string>();
-  const re =
-    /\{\{(?:getvar|setvar|addvar|setdefaultvar|var|gettempvar|settempvar|getglobalvar)::([^:}]+)(?:::[^}]*)?\}\}/gi;
-  let m: RegExpExecArray | null = re.exec(text);
-  while (m !== null) {
-    const name = m[1]?.trim();
-    if (name && !name.includes('{{')) found.add(name);
-    m = re.exec(text);
-  }
-  return [...found];
-}

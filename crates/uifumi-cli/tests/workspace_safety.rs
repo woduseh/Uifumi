@@ -24,6 +24,7 @@ fn link(dir: &Path, url: String, kind: &str) {
             base_url: url,
             target_id: "original".into(),
             resource_kind: kind.into(),
+            content_kind: None,
             title: "Old".into(),
             last_revision: Some(7),
             asset_hashes: Default::default(),

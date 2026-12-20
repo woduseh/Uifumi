@@ -1,22 +1,17 @@
 use crate::{
-    assets::{
-        AssetDimension, AssetImportReport, AssetWizardAnalysis, UploadedAssetBytes,
-        WebpOptimizeReport,
-    },
+    assets::{AssetImportReport, UploadedAssetBytes, WebpOptimizeReport},
     cbs::Severity,
-    danbooru::{DanbooruTag, TagValidation},
     diagnose::{DiagnosisReport, DiagnosticFinding, VarLocation},
     diff::{DiffFileEntry, DiffReport, DiffStatus},
     doctor::{RoundtripDrift, RoundtripReport},
     lua_eval::TriggerTrace,
-    refactor::{AssetRenameReport, VarRenameReport},
+    refactor::{AssetRenameReport, RenameScope, VarRenameReport},
     session::{
-        DanbooruParams, DiagnoseParams, DiffParams, DoctorParams, FindLinkedWorkspaceParams,
-        InitParams, InspectPathParams, ManageAssetsParams, OpenInOsParams, PackParams,
-        PatchWorkspaceParams, PatchWorkspaceResponse, ReloadPathsParams, RenameVarParams,
-        ResolvedFilePath, RpcRequest, RunTestsParams, SaveParams, SimSingleRegexParams,
-        SimulateParams, UimoriListParams, UimoriPullParams, UimoriPushParams, UnpackParams,
-        WorkspaceDirParams,
+        DiagnoseParams, DiffParams, DoctorParams, FindLinkedWorkspaceParams, InitParams,
+        InspectPathParams, ManageAssetsParams, OpenInOsParams, PackParams, PatchWorkspaceParams,
+        PatchWorkspaceResponse, ReloadPathsParams, RenameVarParams, ResolvedFilePath, RpcRequest,
+        RunTestsParams, SaveParams, SimSingleRegexParams, SimulateParams, UimoriListParams,
+        UimoriPullParams, UimoriPushParams, UnpackParams, WorkspaceDirParams,
     },
     simulate::{
         ActivatedLore, CompiledPromptMessage, SimChatMessage, SimulateRequest, SimulateResult,
@@ -223,14 +218,10 @@ fn render_generated_types() -> String {
     let mut entries = Vec::new();
     push_decl::<ActivatedLore>(&mut entries);
     push_decl::<ArtifactKind>(&mut entries);
-    push_decl::<AssetDimension>(&mut entries);
     push_decl::<AssetEntry>(&mut entries);
     push_decl::<AssetImportReport>(&mut entries);
     push_decl::<AssetRenameReport>(&mut entries);
-    push_decl::<AssetWizardAnalysis>(&mut entries);
     push_decl::<CompiledPromptMessage>(&mut entries);
-    push_decl::<DanbooruParams>(&mut entries);
-    push_decl::<DanbooruTag>(&mut entries);
     push_decl::<DiagnoseParams>(&mut entries);
     push_decl::<DiagnosisReport>(&mut entries);
     push_decl::<DiagnosticFinding>(&mut entries);
@@ -254,6 +245,7 @@ fn render_generated_types() -> String {
     push_decl::<PromptBlockItem>(&mut entries);
     push_decl::<RegexItem>(&mut entries);
     push_decl::<ReloadPathsParams>(&mut entries);
+    push_decl::<RenameScope>(&mut entries);
     push_decl::<RenameVarParams>(&mut entries);
     push_decl::<ResolvedFilePath>(&mut entries);
     push_decl::<RootTextField>(&mut entries);
@@ -271,7 +263,6 @@ fn render_generated_types() -> String {
     push_decl::<SimulateRequest>(&mut entries);
     push_decl::<SimulateResult>(&mut entries);
     push_decl::<SimulatedPromptBlock>(&mut entries);
-    push_decl::<TagValidation>(&mut entries);
     push_decl::<TestSuiteReport>(&mut entries);
     push_decl::<TriggerTrace>(&mut entries);
     push_decl::<TurnRunReport>(&mut entries);

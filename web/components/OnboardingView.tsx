@@ -13,22 +13,23 @@ const FOLDER_TREE = `my-bot/
 ├── uifumi.yaml              # 포맷 v2 매니페스트: 작품 이름, 포맷 종류, 태그, 프리셋 파라미터
 ├── description.md           # 캐릭터/모듈 설명 (.risup은 main-prompt.md / jailbreak.md / prompts/)
 ├── first-message.md         # 첫 메시지 (.charx)
+├── personality.md           # 캐릭터 성격 (.charx, 비어 있지 않을 때만 생성)
+├── scenario.md              # 시나리오 (.charx, 비어 있지 않을 때만 생성)
 ├── global-note.md           # 글로벌 노트
 ├── creator-notes.md         # 제작자 코멘트
+├── example-message.md       # 대사 예시 (.charx)
 ├── variables.txt            # 기본 변수 (key=value)
 ├── toggles.txt              # 커스텀 토글 정의
-├── illustration-profiles.json # Uimori 캐릭터 외형·5파트 복장 프로필 (.charx, 존재 시)
-├── translation-guide.json     # Uimori 번역 가이드 (존재 시)
 ├── greetings/               # 대체 인사말 (.md) + _order.yaml
 ├── lorebook/                # 폴더 = OS 하위 디렉터리, 항목 = YAML 프론트매터 .md + _order.yaml
 ├── scripts/
-│   ├── lua/                 # Lua 트리거·섹션 (.lua) + _order.yaml
+│   ├── lua/                 # Lua 트리거 (.lua) + _order.yaml
 │   ├── regex/               # 정규식 규칙 (.yaml) + _order.yaml
 │   └── triggers.json        # 비-Lua 구조화 트리거 (존재 시)
 ├── styles/background.html   # 배경 HTML 및 CSS
 ├── assets/                  # 원본 이름과 확장자가 유지된 이미지/미디어 에셋
 └── .uifumi/
-    ├── raw.json             # 미지원 확장 필드·압축 메타데이터 무손실 보존 스냅샷
+    ├── raw.json             # 미승격 확장 필드·압축 메타데이터 무손실 보존 스냅샷
     ├── uimori-link.json     # Uimori 서재 연결 정보 및 에셋 해시 캐시 (연결 시)
     └── tests/*.yaml         # 선언형 멀티턴 시뮬레이션 테스트 스위트 (존재 시)`;
 
@@ -130,8 +131,8 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
           <h2>외부 AI 에이전트(MCP) 연결</h2>
           <p>
             파일 읽기와 수정은 에이전트의 기본 파일 도구가 처리하고, Uifumi MCP 서버는
-            해체·제본·정적 진단·변수 리팩터링·시뮬레이션·에셋 관리·Danbooru 태그 검색 7가지 도메인
-            작업만 가볍게 담당합니다.
+            해체·제본·정적 진단·변수 리팩터링·시뮬레이션·에셋 관리 6가지 핵심 도메인 작업만 가볍게
+            담당합니다.
           </p>
 
           <div className="code-block-box">
@@ -170,8 +171,8 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
               <tr>
                 <td className="mono-cell">risu_refactor</td>
                 <td>
-                  공방 전체(variables·toggles·CBS·정규식·Lua AST·트리거)의 변수명 안전 일괄 변경 및
-                  dry_run 사전 확인
+                  공방 전체(variables·toggles·CBS·정규식·Lua AST·트리거)의
+                  스코프별(all/chat/temp/toggle) 변수명 안전 일괄 변경 및 dry_run 사전 확인
                 </td>
               </tr>
               <tr>
@@ -185,12 +186,8 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
                 <td className="mono-cell">risu_assets</td>
                 <td>
                   에셋 조회·썸네일 이미지 프리뷰·입고·WebP 최적화·이름 변경(본문 참조 자동
-                  갱신)·삭제, 출력 규칙 마법사
+                  갱신)·삭제
                 </td>
-              </tr>
-              <tr>
-                <td className="mono-cell">danbooru_tag</td>
-                <td>오프라인 Danbooru 태그 사전 단건·배치 검색 및 유효성·유사 태그 검증</td>
               </tr>
             </tbody>
           </table>

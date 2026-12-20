@@ -1,18 +1,9 @@
-use crate::{
-    frontmatter::normalize_lf,
-    sections::{combine_lua_sections, parse_lua_sections, CodeSection},
-    workspace::model::LuaTriggerItem,
-};
+use crate::{frontmatter::normalize_lf, workspace::model::LuaTriggerItem};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const LUA_TRIGGER_SLOT_KEY: &str = "__uifumi_lua_trigger__";
 const TRIGGER_COMMENT_META_KEY: &str = "__uifumi_trigger_comment__";
-const LUA_EXPLICIT_HEADER_KEY: &str = "__uifumi_lua_explicit_header__";
-const LUA_RAW_HEADER_KEY: &str = "__uifumi_lua_raw_header__";
-const LUA_LEADING_SEP_KEY: &str = "__uifumi_lua_leading_sep__";
-const LUA_AFTER_HEADER_SEP_KEY: &str = "__uifumi_lua_after_header_sep__";
-const LUA_TRAILING_SEP_KEY: &str = "__uifumi_lua_trailing_sep__";
 
 pub(crate) fn extract_triggers_to_lua_and_skeleton(
     triggers: &[Value],
@@ -92,85 +83,28 @@ pub(crate) fn extract_triggers_to_lua_and_skeleton(
             extra.insert("__uifumi_effect_extra__".into(), Value::Object(extra_eff));
         }
 
-        let sections = parse_lua_sections(&code);
-        if sections.is_empty() {
-            let display_name = if !comment.is_empty() {
-                comment.clone()
-            } else {
-                format!("{event}_{}", idx + 1)
-            };
-            let mut item_extra = extra;
-            if comment != display_name {
-                item_extra.insert(TRIGGER_COMMENT_META_KEY.into(), Value::String(comment));
-            }
-            lua_items.push(LuaTriggerItem {
-                id: format!("{trigger_id}_s1"),
-                file_path: String::new(),
-                name: display_name,
-                event,
-                trigger_id: trigger_id.clone(),
-                low_level_access,
-                conditions,
-                extra: item_extra,
-                content: normalize_lf(&code),
-            });
+        let display_name = if !comment.is_empty() {
+            comment.clone()
+        } else if idx == 0 {
+            "main".to_string()
         } else {
-            let multi = sections.len() > 1;
-            for (s_idx, sec) in sections.into_iter().enumerate() {
-                let mut item_extra = if s_idx == 0 {
-                    extra.clone()
-                } else {
-                    Map::new()
-                };
-                if sec.explicit_header {
-                    item_extra.insert(LUA_EXPLICIT_HEADER_KEY.into(), Value::Bool(true));
-                }
-                if let Some(rh) = sec.raw_header {
-                    item_extra.insert(LUA_RAW_HEADER_KEY.into(), Value::String(rh));
-                }
-                if let Some(ls) = sec.leading_sep {
-                    item_extra.insert(LUA_LEADING_SEP_KEY.into(), Value::String(ls));
-                }
-                if let Some(as_) = sec.after_header_sep {
-                    item_extra.insert(LUA_AFTER_HEADER_SEP_KEY.into(), Value::String(as_));
-                }
-                if let Some(ts) = sec.trailing_sep {
-                    item_extra.insert(LUA_TRAILING_SEP_KEY.into(), Value::String(ts));
-                }
-                let display_name = if !multi && sec.name == "main" && !sec.explicit_header {
-                    if !comment.is_empty() {
-                        comment.clone()
-                    } else if idx == 0 {
-                        "main".to_string()
-                    } else {
-                        format!("{event}_{}", idx + 1)
-                    }
-                } else {
-                    sec.name
-                };
-                if s_idx == 0 && (multi || comment != display_name) {
-                    item_extra.insert(
-                        TRIGGER_COMMENT_META_KEY.into(),
-                        Value::String(comment.clone()),
-                    );
-                }
-                lua_items.push(LuaTriggerItem {
-                    id: format!("{trigger_id}_s{}", s_idx + 1),
-                    file_path: String::new(),
-                    name: display_name,
-                    event: event.clone(),
-                    trigger_id: trigger_id.clone(),
-                    low_level_access,
-                    conditions: if s_idx == 0 {
-                        conditions.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    extra: item_extra,
-                    content: sec.content,
-                });
-            }
+            format!("{event}_{}", idx + 1)
+        };
+        if comment != display_name && !(comment.is_empty() && display_name == "main") {
+            extra.insert(TRIGGER_COMMENT_META_KEY.into(), Value::String(comment));
         }
+
+        lua_items.push(LuaTriggerItem {
+            id: trigger_id.clone(),
+            file_path: String::new(),
+            name: display_name,
+            event,
+            trigger_id: trigger_id.clone(),
+            low_level_access,
+            conditions,
+            extra,
+            content: normalize_lf(&code),
+        });
 
         skeleton.push(json!({ LUA_TRIGGER_SLOT_KEY: trigger_id }));
     }
@@ -201,53 +135,21 @@ pub fn rebuild_triggers(lua_triggers: &[LuaTriggerItem], skeleton: &[Value]) -> 
 
     let build_group_val = |items: &[&LuaTriggerItem]| -> Value {
         let first = items[0];
-        let first_explicit = first
-            .extra
-            .get(LUA_EXPLICIT_HEADER_KEY)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let first_has_outer_sep = first.extra.contains_key(LUA_LEADING_SEP_KEY)
-            || first.extra.contains_key(LUA_TRAILING_SEP_KEY);
-        let combined_code = if items.len() == 1 && !first_explicit && !first_has_outer_sep {
+        let combined_code = if items.len() == 1 {
             first.content.clone()
         } else {
-            let secs: Vec<CodeSection> = items
-                .iter()
-                .enumerate()
-                .map(|(i, it)| {
-                    let explicit = it
-                        .extra
-                        .get(LUA_EXPLICIT_HEADER_KEY)
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(i > 0 || it.name != "main");
-                    CodeSection {
-                        name: it.name.clone(),
-                        content: it.content.clone(),
-                        explicit_header: explicit,
-                        raw_header: it
-                            .extra
-                            .get(LUA_RAW_HEADER_KEY)
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                        leading_sep: it
-                            .extra
-                            .get(LUA_LEADING_SEP_KEY)
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                        after_header_sep: it
-                            .extra
-                            .get(LUA_AFTER_HEADER_SEP_KEY)
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                        trailing_sep: it
-                            .extra
-                            .get(LUA_TRAILING_SEP_KEY)
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                    }
-                })
-                .collect();
-            combine_lua_sections(&secs)
+            let mut out = String::new();
+            for (idx, it) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str("\n\n");
+                }
+                if idx == 0 && it.name == "main" {
+                    out.push_str(&it.content);
+                } else {
+                    out.push_str(&format!("-- ===== {} =====\n{}", it.name, it.content));
+                }
+            }
+            out
         };
 
         let mut map = Map::new();
@@ -261,14 +163,7 @@ pub fn rebuild_triggers(lua_triggers: &[LuaTriggerItem], skeleton: &[Value]) -> 
                 if let Some(obj) = v.as_object() {
                     eff_extra = obj.clone();
                 }
-            } else if matches!(
-                k.as_str(),
-                LUA_EXPLICIT_HEADER_KEY
-                    | LUA_RAW_HEADER_KEY
-                    | LUA_LEADING_SEP_KEY
-                    | LUA_AFTER_HEADER_SEP_KEY
-                    | LUA_TRAILING_SEP_KEY
-            ) {
+            } else if k.starts_with("__uifumi_lua_") {
                 continue;
             } else {
                 map.insert(k.clone(), v.clone());

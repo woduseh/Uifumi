@@ -1,5 +1,4 @@
 import type {
-  DanbooruTag,
   AssetImportReport as GeneratedAssetImportReport,
   AssetRenameReport as GeneratedAssetRenameReport,
   VarRenameReport as GeneratedVarRenameReport,
@@ -11,11 +10,8 @@ import type {
 export type {
   ActivatedLore,
   ArtifactKind,
-  AssetDimension,
   AssetEntry,
-  AssetWizardAnalysis,
   CompiledPromptMessage,
-  DanbooruTag,
   DiagnosisReport,
   DiagnosticFinding,
   DiffFileEntry,
@@ -28,6 +24,7 @@ export type {
   PatchWorkspaceResponse,
   PromptBlockItem,
   RegexItem,
+  RenameScope,
   ResolvedFilePath,
   RootTextField,
   RoundtripDrift,
@@ -40,7 +37,6 @@ export type {
   SimulateRequest,
   SimulateResult,
   SimulatedPromptBlock,
-  TagValidation,
   TestSuiteReport,
   TriggerTrace,
   TurnRunReport,
@@ -60,7 +56,6 @@ export type {
 } from './generated-types';
 
 export type DiagnosticSeverity = Severity;
-export type DanbooruTagHit = DanbooruTag;
 
 export interface AssetImportReport extends GeneratedAssetImportReport {
   document?: WorkspaceDocument;
@@ -82,7 +77,20 @@ export type ThemeMode = 'light' | 'dark';
 export type SaveState = 'saved' | 'saving' | 'dirty' | 'conflict';
 export type PreviewMode = 'closed' | 'fullscreen' | 'dock';
 export type InspectorTab = 'preview' | 'diagnostics';
-export type LuaEvent = 'start' | 'output' | 'input' | 'display' | 'manual' | 'request';
+export type LuaEvent =
+  | 'start'
+  | 'output'
+  | 'input'
+  | 'display'
+  | 'request'
+  | 'button'
+  | 'form'
+  | 'manual'
+  | 'editdisplay'
+  | 'editinput'
+  | 'editoutput'
+  | 'editprocess'
+  | 'editrequest';
 export type RegexType =
   | 'editdisplay'
   | 'editoutput'

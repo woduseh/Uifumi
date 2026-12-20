@@ -1,73 +1,266 @@
 use crate::{
-    cbs::Severity,
+    cbs::{LineIndex, Severity},
     diagnose::DiagnosticFinding,
-    workspace::{ArtifactKind, RawSidecar, WorkspaceDocument},
+    workspace::WorkspaceDocument,
 };
 use regex::Regex;
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     fs,
     path::Path,
     sync::OnceLock,
 };
 
-fn forbidden_ui_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)<script\b|<iframe\b|<link\b[^>]*stylesheet|@import\b|url\(\s*['"]?https?://"#)
-            .unwrap()
-    })
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RisuToggleControlKind {
+    Switch,
+    Text,
+    Textarea,
+    Select(Vec<String>),
 }
 
-fn html_tag_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"<[a-zA-Z][^>]*>").unwrap())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RisuToggleControl {
+    pub key: String,
+    pub label: String,
+    pub kind: RisuToggleControlKind,
+    pub line: usize,
 }
 
-fn inline_style_tag_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)<style\b").unwrap())
+impl RisuToggleControl {
+    pub fn default_value(&self) -> &'static str {
+        match self.kind {
+            RisuToggleControlKind::Text | RisuToggleControlKind::Textarea => "",
+            RisuToggleControlKind::Switch | RisuToggleControlKind::Select(_) => "0",
+        }
+    }
 }
 
-fn editprocess_cache_bust_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\{\{\s*(?:chat_?index|lastmessageid)\s*\}\}").unwrap())
+pub fn parse_risu_variables(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                map.insert(key.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
 }
 
-fn root_selector_part_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^:root(?:$|[^A-Za-z0-9_-])").unwrap())
+pub fn parse_risu_toggles_detailed(
+    raw: &str,
+    mut findings: Option<&mut Vec<DiagnosticFinding>>,
+) -> Vec<RisuToggleControl> {
+    let mut controls = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut open_group: Option<(usize, String)> = None;
+
+    for (idx, raw_line) in raw.replace("\r\n", "\n").lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = idx + 1;
+        let parts: Vec<&str> = line.split('=').collect();
+        let ctrl_type = parts.get(2).map(|s| s.trim()).unwrap_or("");
+
+        if matches!(ctrl_type, "group" | "groupEnd" | "caption" | "divider") {
+            if ctrl_type == "group" {
+                if let Some((prev_line, prev_raw)) = open_group.replace((line_no, line.to_string()))
+                {
+                    if let Some(ref mut out) = findings {
+                        out.push(DiagnosticFinding {
+                            section: "toggles".into(),
+                            code: "toggles.unclosed-group".into(),
+                            severity: Severity::Warning,
+                            file: "toggles.txt".into(),
+                            line: prev_line,
+                            column: 1,
+                            end_line: None,
+                            end_column: None,
+                            message: format!(
+                                "toggles.txt의 그룹 '{prev_raw}'이(가) 다음 그룹 전에 '==groupEnd'로 닫히지 않았습니다."
+                            ),
+                        });
+                    }
+                }
+            } else if ctrl_type == "groupEnd" {
+                open_group = None;
+            }
+            continue;
+        }
+
+        if parts.len() < 2 || parts[0].trim().is_empty() {
+            if let Some(ref mut out) = findings {
+                out.push(DiagnosticFinding {
+                    section: "toggles".into(),
+                    code: "toggles.invalid-syntax".into(),
+                    severity: Severity::Error,
+                    file: "toggles.txt".into(),
+                    line: line_no,
+                    column: 1,
+                    end_line: None,
+                    end_column: None,
+                    message: format!("잘못된 toggles.txt 구문입니다: '{line}'"),
+                });
+            }
+            continue;
+        }
+
+        let key = parts[0].trim();
+        let label = parts[1].trim().to_string();
+        if !seen_keys.insert(key.to_string()) {
+            if let Some(ref mut out) = findings {
+                out.push(DiagnosticFinding {
+                    section: "toggles".into(),
+                    code: "toggles.duplicate-key".into(),
+                    severity: Severity::Error,
+                    file: "toggles.txt".into(),
+                    line: line_no,
+                    column: 1,
+                    end_line: None,
+                    end_column: None,
+                    message: format!("toggles.txt에 중복된 토글 키 '{key}'가 있습니다."),
+                });
+            }
+        }
+
+        let kind = match ctrl_type {
+            "" | "check" | "toggle" => RisuToggleControlKind::Switch,
+            "text" => RisuToggleControlKind::Text,
+            "textarea" => RisuToggleControlKind::Textarea,
+            "select" => {
+                let opts_joined = parts.get(3..).map(|s| s.join("=")).unwrap_or_default();
+                let opts: Vec<String> = if opts_joined.is_empty() {
+                    Vec::new()
+                } else {
+                    opts_joined.split(',').map(|s| s.trim().to_string()).collect()
+                };
+                RisuToggleControlKind::Select(opts)
+            }
+            other => {
+                if let Some(ref mut out) = findings {
+                    out.push(DiagnosticFinding {
+                        section: "toggles".into(),
+                        code: "toggles.unknown-type".into(),
+                        severity: Severity::Warning,
+                        file: "toggles.txt".into(),
+                        line: line_no,
+                        column: 1,
+                        end_line: None,
+                        end_column: None,
+                        message: format!(
+                            "알 수 없는 토글 컨트롤 타입 '{other}'입니다(RisuAI에서는 기본 스위치로 폴백됩니다)."
+                        ),
+                    });
+                }
+                RisuToggleControlKind::Switch
+            }
+        };
+
+        controls.push(RisuToggleControl {
+            key: key.to_string(),
+            label,
+            kind,
+            line: line_no,
+        });
+    }
+
+    if let Some((open_line, open_raw)) = open_group {
+        if let Some(ref mut out) = findings {
+            out.push(DiagnosticFinding {
+                section: "toggles".into(),
+                code: "toggles.unclosed-group".into(),
+                severity: Severity::Warning,
+                file: "toggles.txt".into(),
+                line: open_line,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                message: format!(
+                    "toggles.txt의 그룹 '{open_raw}'이(가) '==groupEnd'로 닫히지 않았습니다."
+                ),
+            });
+        }
+    }
+
+    controls
 }
 
-fn style_block_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<style\b[^>]*>([\s\S]*?)</style>").unwrap())
+pub fn parse_risu_default_toggles(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for ctrl in parse_risu_toggles_detailed(raw, None) {
+        map.insert(ctrl.key.clone(), ctrl.default_value().to_string());
+    }
+    map
 }
 
-fn fixed_width_px_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[;\s])width\s*:\s*(\d+)px\b").unwrap())
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedRisuRegexFlag {
+    pub js_flags: String,
+    pub order: i64,
+    pub move_top: bool,
+    pub move_bottom: bool,
+    pub no_end_nl: bool,
+    pub cbs: bool,
+    pub invalid_error: Option<String>,
 }
 
-fn max_width_pct_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)max-width\s*:\s*100%").unwrap())
-}
+pub(crate) fn parse_risu_regex_flag(raw_flag: &str, able_flag: bool) -> ParsedRisuRegexFlag {
+    let effective = if able_flag { raw_flag } else { "g" };
 
-fn first_class_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\.([A-Za-z0-9_-]+)(?:[\s:>+~.#\[]|$)").unwrap())
-}
+    let mut parsed = ParsedRisuRegexFlag::default();
+    let mut stripped = String::with_capacity(effective.len());
+    let mut rest = effective;
+    while let Some(open_idx) = rest.find('<') {
+        stripped.push_str(&rest[..open_idx]);
+        if let Some(close_rel) = rest[open_idx + 1..].find('>') {
+            let metas = &rest[open_idx + 1..open_idx + 1 + close_rel];
+            for meta in metas.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(num_str) = meta.strip_prefix("order ") {
+                    parsed.order = num_str.trim().parse::<i64>().unwrap_or(0);
+                } else {
+                    match meta {
+                        "move_top" => parsed.move_top = true,
+                        "move_bottom" => parsed.move_bottom = true,
+                        "no_end_nl" => parsed.no_end_nl = true,
+                        "cbs" => parsed.cbs = true,
+                        _ => {}
+                    }
+                }
+            }
+            rest = &rest[open_idx + 1 + close_rel + 1..];
+        } else {
+            stripped.push_str(&rest[open_idx..]);
+            rest = "";
+            break;
+        }
+    }
+    stripped.push_str(rest);
 
-fn generic_lore_comment_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^(?:Entry\s*\d+|New Lore|Unnamed|로어\s*\d+)$").unwrap())
-}
+    let mut seen = HashSet::new();
+    for ch in stripped.chars() {
+        if !matches!(ch, 'g' | 'i' | 'm' | 's' | 'u' | 'v' | 'y' | 'd') {
+            if parsed.invalid_error.is_none() {
+                parsed.invalid_error = Some(format!("지원하지 않는 정규식 플래그 문자입니다: '{ch}'"));
+            }
+            continue;
+        }
+        if seen.insert(ch) {
+            parsed.js_flags.push(ch);
+        } else if parsed.invalid_error.is_none() {
+            parsed.invalid_error = Some(format!("중복된 정규식 플래그 문자입니다: '{ch}'"));
+        }
+    }
 
-fn toggle_structural_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^=[^=]+=(?:group|divider|caption)$").unwrap())
+    parsed
 }
 
 fn vars_cbs_re() -> &'static Regex {
@@ -75,477 +268,12 @@ fn vars_cbs_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)^\{\{\s*setdefaultvar::").unwrap())
 }
 
-const GENERIC_MODULE_CLASSES: &[&str] = &[
-    "card",
-    "bar",
-    "box",
-    "btn",
-    "button",
-    "container",
-    "header",
-    "footer",
-    "badge",
-    "modal",
-    "panel",
-    "wrapper",
-    "title",
-    "row",
-    "col",
-];
-
-fn line_at_byte(text: &str, byte_idx: usize) -> usize {
-    let clamped = byte_idx.min(text.len());
-    text.as_bytes()[..clamped]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
-}
-
-fn strip_css_comments_preserving_lines(css: &str) -> String {
-    let bytes = css.as_bytes();
-    let mut out = String::with_capacity(css.len());
-    let mut i = 0usize;
-    let n = bytes.len();
-    while i < n {
-        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            out.push(' ');
-            out.push(' ');
-            i += 2;
-            while i < n {
-                if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    out.push(' ');
-                    out.push(' ');
-                    i += 2;
-                    break;
-                }
-                let ch = css[i..].chars().next().unwrap();
-                if ch == '\n' {
-                    out.push('\n');
-                } else {
-                    out.push(' ');
-                }
-                i += ch.len_utf8();
-            }
-            continue;
-        }
-        let ch = css[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-const MAX_CSS_RULE_DEPTH: usize = 64;
-
-fn walk_css_rules<'a>(
-    clean: &'a str,
-    base_line: usize,
-    depth_level: usize,
-    out: &mut Vec<(&'a str, &'a str, usize)>,
-) {
-    if depth_level >= MAX_CSS_RULE_DEPTH {
-        return;
-    }
-    let bytes = clean.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    while i < n {
-        while i < n && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b';' | b'}') {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let header_start = i;
-        let mut in_quote: Option<u8> = None;
-        while i < n {
-            let b = bytes[i];
-            if let Some(q) = in_quote {
-                if b == b'\\' && i + 1 < n {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    in_quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                in_quote = Some(b);
-                i += 1;
-                continue;
-            }
-            if b == b'{' || b == b';' {
-                break;
-            }
-            i += 1;
-        }
-        if i >= n || bytes[i] == b';' {
-            i += 1;
-            continue;
-        }
-        let selector = clean[header_start..i].trim();
-        let block_start = i + 1;
-        let mut depth = 1usize;
-        i += 1;
-        in_quote = None;
-        while i < n && depth > 0 {
-            let b = bytes[i];
-            if let Some(q) = in_quote {
-                if b == b'\\' && i + 1 < n {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    in_quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                in_quote = Some(b);
-                i += 1;
-                continue;
-            }
-            if b == b'{' {
-                depth += 1;
-            } else if b == b'}' {
-                depth -= 1;
-            }
-            i += 1;
-        }
-        let body_end = if depth == 0 {
-            i.saturating_sub(1)
-        } else {
-            i
-        };
-        let body = &clean[block_start..body_end.max(block_start)];
-        let header_line = base_line + line_at_byte(clean, header_start) - 1;
-        let sel_low = selector.to_ascii_lowercase();
-        let is_nested_at = sel_low.starts_with("@media")
-            || sel_low.starts_with("@supports")
-            || sel_low.starts_with("@layer")
-            || sel_low.starts_with("@container")
-            || sel_low.starts_with("@document")
-            || sel_low.starts_with("@scope");
-        if is_nested_at {
-            let body_base_line = base_line + line_at_byte(clean, block_start) - 1;
-            walk_css_rules(body, body_base_line, depth_level + 1, out);
-        } else if !selector.starts_with('@') {
-            out.push((selector, body, header_line));
-        }
-    }
-}
-
-pub(crate) fn check_regex_runtime_rules(
-    file: &str,
-    norm_type: &str,
-    out_pattern: &str,
-    findings: &mut Vec<DiagnosticFinding>,
-) {
-    if norm_type == "disabled" {
-        return;
-    }
-    if norm_type == "editdisplay" {
-        if html_tag_re().is_match(out_pattern) && out_pattern.contains('\n') {
-            findings.push(DiagnosticFinding {
-                section: "regex".into(),
-                code: "regex.editdisplay-multiline-html".into(),
-                severity: Severity::Warning,
-                file: file.into(),
-                line: 1,
-                column: 1,
-                message: "editdisplay HTML 치환문에 개행이 포함되어 Shadow DOM 마크다운 <p> 분절을 유발할 수 있습니다. 단일 연속 줄로 압축하세요.".into(),
-            });
-        }
-        if inline_style_tag_re().is_match(out_pattern) {
-            findings.push(DiagnosticFinding {
-                section: "regex".into(),
-                code: "regex.editdisplay-inline-style".into(),
-                severity: Severity::Warning,
-                file: file.into(),
-                line: 1,
-                column: 1,
-                message: "영속 <style> 블록은 editdisplay 정규식 출력 대신 styles/background.html에 배치하세요.".into(),
-            });
-        }
-    }
-
-    if norm_type == "editprocess" && editprocess_cache_bust_re().is_match(out_pattern) {
-        findings.push(DiagnosticFinding {
-            section: "regex".into(),
-            code: "regex.editprocess-cache-bust".into(),
-            severity: Severity::Warning,
-            file: file.into(),
-            line: 1,
-            column: 1,
-            message: "editprocess 정규식이 chatindex/lastmessageid에 의존해 과거 턴을 매 요청마다 변이시키면 KV 프롬프트 캐시가 무효화됩니다.".into(),
-        });
-    }
-
-    let trimmed = out_pattern.trim_start();
-    if trimmed.starts_with("@@") {
-        let directive = trimmed.split_whitespace().next().unwrap_or("");
-        if !matches!(directive, "@@move_top" | "@@move_bottom") {
-            findings.push(DiagnosticFinding {
-                section: "regex".into(),
-                code: "regex.unsupported-at-directive".into(),
-                severity: Severity::Warning,
-                file: file.into(),
-                line: 1,
-                column: 1,
-                message: format!(
-                    "Uimori는 @@move_top·@@move_bottom만 실행하며 '{directive}' 지시는 건너뜁니다."
-                ),
-            });
-        }
-    }
-
-    if let Some(m) = forbidden_ui_re().find(out_pattern) {
-        findings.push(DiagnosticFinding {
-            section: "ui".into(),
-            code: "ui.forbidden-element".into(),
-            severity: Severity::Error,
-            file: file.into(),
-            line: line_at_byte(out_pattern, m.start()),
-            column: 1,
-            message: format!(
-                "Uimori Shadow DOM에서는 <script>·<iframe>·외부 CSS·@import·외부 URL('{}')이 차단됩니다.",
-                m.as_str()
-            ),
-        });
-    }
-}
-
-pub(crate) fn check_background_html_rules(
-    kind: ArtifactKind,
-    background_html: &str,
-    findings: &mut Vec<DiagnosticFinding>,
-) {
-    if background_html.trim().is_empty() {
-        return;
-    }
-    let rel = "styles/background.html";
-    let norm = background_html.replace("\r\n", "\n");
-    for (idx, line) in norm.lines().enumerate() {
-        let line_no = idx + 1;
-        if let Some(m) = forbidden_ui_re().find(line) {
-            findings.push(DiagnosticFinding {
-                section: "ui".into(),
-                code: "ui.forbidden-element".into(),
-                severity: Severity::Error,
-                file: rel.into(),
-                line: line_no,
-                column: 1,
-                message: format!(
-                    "Uimori Shadow DOM에서는 <script>·<iframe>·외부 CSS·@import·외부 URL('{}')이 차단됩니다.",
-                    m.as_str()
-                ),
-            });
-        }
-    }
-
-    let mut css_chunks: Vec<(&str, usize)> = Vec::new();
-    for cap in style_block_re().captures_iter(&norm) {
-        if let Some(inner) = cap.get(1) {
-            css_chunks.push((inner.as_str(), line_at_byte(&norm, inner.start())));
-        }
-    }
-    if css_chunks.is_empty() && !html_tag_re().is_match(&norm) {
-        css_chunks.push((norm.as_str(), 1));
-    }
-
-    for (chunk, base_line) in css_chunks {
-        let clean = strip_css_comments_preserving_lines(chunk);
-        let mut rules = Vec::new();
-        walk_css_rules(&clean, base_line, 0, &mut rules);
-        for (selector, body, line_no) in rules {
-            if selector
-                .split(',')
-                .any(|part| root_selector_part_re().is_match(part.trim()))
-            {
-                findings.push(DiagnosticFinding {
-                    section: "ui".into(),
-                    code: "ui.shadow-dom-root-selector".into(),
-                    severity: Severity::Warning,
-                    file: rel.into(),
-                    line: line_no,
-                    column: 1,
-                    message: "Shadow DOM styles/background.html에서는 :root 대신 고유 접두사 래퍼 클래스에 CSS 변수를 선언하세요.".into(),
-                });
-            }
-            if let Some(cap) = fixed_width_px_re().captures(body) {
-                if let Ok(px) = cap[1].parse::<u32>() {
-                    if px >= 420 && !max_width_pct_re().is_match(body) {
-                        findings.push(DiagnosticFinding {
-                            section: "ui".into(),
-                            code: "ui.fixed-wide-pixel-width".into(),
-                            severity: Severity::Warning,
-                            file: rel.into(),
-                            line: line_no,
-                            column: 1,
-                            message: format!(
-                                "max-width: 100% 없는 고정 폭({px}px)은 모바일 Shadow DOM 뷰포트에서 넘칠 수 있습니다."
-                            ),
-                        });
-                    }
-                }
-            }
-            if kind == ArtifactKind::Risum {
-                for part in selector.split(',') {
-                    let trimmed = part.trim();
-                    if let Some(cap) = first_class_re().captures(trimmed) {
-                        let cls = &cap[1];
-                        if GENERIC_MODULE_CLASSES.contains(&cls) {
-                            findings.push(DiagnosticFinding {
-                                section: "ui".into(),
-                                code: "ui.generic-module-class".into(),
-                                severity: Severity::Warning,
-                                file: rel.into(),
-                                line: line_no,
-                                column: 1,
-                                message: format!(
-                                    "접두사 없는 일반 CSS 클래스 '.{cls}'는 다중 모듈 병합 시 충돌합니다. 모듈 고유 접두사를 붙이세요."
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 pub(crate) fn check_toggles_and_variables(
     toggles: &str,
     variables: &str,
     findings: &mut Vec<DiagnosticFinding>,
 ) {
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut open_group: Option<(usize, String)> = None;
-    for (idx, raw) in toggles.replace("\r\n", "\n").lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let line_no = idx + 1;
-        if line == "==groupEnd" {
-            open_group = None;
-            continue;
-        }
-        if line == "==divider" {
-            continue;
-        }
-        if toggle_structural_re().is_match(line) {
-            if line.ends_with("=group") {
-                if let Some((prev_line, prev_raw)) = open_group.replace((line_no, line.to_string()))
-                {
-                    findings.push(DiagnosticFinding {
-                        section: "toggles".into(),
-                        code: "toggles.unclosed-group".into(),
-                        severity: Severity::Warning,
-                        file: "toggles.txt".into(),
-                        line: prev_line,
-                        column: 1,
-                        message: format!(
-                            "toggles.txt의 그룹 '{prev_raw}'이(가) 다음 그룹 전에 '==groupEnd'로 닫히지 않았습니다."
-                        ),
-                    });
-                }
-            }
-            continue;
-        }
-        let parts: Vec<&str> = line.split('=').collect();
-        if parts.len() < 2 || parts[0].trim().is_empty() {
-            findings.push(DiagnosticFinding {
-                section: "toggles".into(),
-                code: "toggles.invalid-syntax".into(),
-                severity: Severity::Error,
-                file: "toggles.txt".into(),
-                line: line_no,
-                column: 1,
-                message: format!("잘못된 toggles.txt 구문입니다: '{line}'"),
-            });
-            continue;
-        }
-        let key = parts[0].trim();
-        if !seen_keys.insert(key.to_string()) {
-            findings.push(DiagnosticFinding {
-                section: "toggles".into(),
-                code: "toggles.duplicate-key".into(),
-                severity: Severity::Error,
-                file: "toggles.txt".into(),
-                line: line_no,
-                column: 1,
-                message: format!("toggles.txt에 중복된 토글 키 '{key}'가 있습니다."),
-            });
-        }
-        if parts.len() == 2 {
-            continue;
-        }
-        let ctrl_type = parts[2].trim();
-        match ctrl_type {
-            "text" | "textarea" => {
-                if parts.len() > 3 {
-                    findings.push(DiagnosticFinding {
-                        section: "toggles".into(),
-                        code: "toggles.invalid-syntax".into(),
-                        severity: Severity::Error,
-                        file: "toggles.txt".into(),
-                        line: line_no,
-                        column: 1,
-                        message: format!("'{ctrl_type}' 컨트롤 뒤에 불필요한 '='가 있습니다: '{line}'"),
-                    });
-                }
-            }
-            "select" => {
-                let opts_joined = parts[3..].join("=");
-                let opt_count = opts_joined
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .count();
-                if opt_count < 2 {
-                    findings.push(DiagnosticFinding {
-                        section: "toggles".into(),
-                        code: "toggles.invalid-syntax".into(),
-                        severity: Severity::Error,
-                        file: "toggles.txt".into(),
-                        line: line_no,
-                        column: 1,
-                        message: format!("select 토글은 쉼표로 구분된 옵션이 최소 2개 필요합니다: '{line}'"),
-                    });
-                }
-            }
-            _ => {
-                findings.push(DiagnosticFinding {
-                    section: "toggles".into(),
-                    code: "toggles.invalid-syntax".into(),
-                    severity: Severity::Error,
-                    file: "toggles.txt".into(),
-                    line: line_no,
-                    column: 1,
-                    message: format!("알 수 없는 토글 컨트롤 타입 '{ctrl_type}'입니다(허용: text, textarea, select)."),
-                });
-            }
-        }
-    }
-
-    if let Some((open_line, open_raw)) = open_group {
-        findings.push(DiagnosticFinding {
-            section: "toggles".into(),
-            code: "toggles.unclosed-group".into(),
-            severity: Severity::Warning,
-            file: "toggles.txt".into(),
-            line: open_line,
-            column: 1,
-            message: format!(
-                "toggles.txt의 그룹 '{open_raw}'이(가) '==groupEnd'로 닫히지 않았습니다. 템플릿 결합 시 후속 토글이 흡수되지 않도록 끝에 '==groupEnd'를 추가하세요."
-            ),
-        });
-    }
+    let _ = parse_risu_toggles_detailed(toggles, Some(findings));
 
     for (idx, raw) in variables.replace("\r\n", "\n").lines().enumerate() {
         let line = raw.trim();
@@ -557,159 +285,61 @@ pub(crate) fn check_toggles_and_variables(
                 file: "variables.txt".into(),
                 line: idx + 1,
                 column: 1,
-                message: "variables.txt에서는 {{setdefaultvar::...}} 대신 Unpacked v2 'key=value' 형식을 사용하세요.".into(),
+                end_line: None,
+                end_column: None,
+                message: "variables.txt에서는 {{setdefaultvar::...}} 대신 'key=value' 형식을 사용하세요."
+                    .into(),
             });
         }
     }
 }
 
-pub(crate) fn check_lore_hygiene(
+pub(crate) fn check_lore_folder_integrity(
     doc: &WorkspaceDocument,
-    nondet_by_lore: &HashMap<usize, Vec<(usize, String)>>,
     findings: &mut Vec<DiagnosticFinding>,
 ) {
-    let mut folder_always: HashMap<&str, bool> = HashMap::new();
+    let mut declared_folders: HashSet<&str> = HashSet::new();
     for item in &doc.lorebook {
         if item.mode == "folder" {
             if !item.keys.is_empty() {
-                folder_always.insert(item.keys.as_str(), item.always_active);
+                declared_folders.insert(item.keys.as_str());
             }
             if !item.id.is_empty() {
-                folder_always.insert(item.id.as_str(), item.always_active);
+                declared_folders.insert(item.id.as_str());
             }
         }
     }
+    if declared_folders.is_empty() {
+        return;
+    }
 
-    let mut always_folders_with_cond: HashSet<&str> = HashSet::new();
-
-    for (idx, lore) in doc.lorebook.iter().enumerate() {
+    for lore in &doc.lorebook {
         if lore.mode == "folder" {
             continue;
         }
-        let file = if lore.file_path.is_empty() {
-            format!("lorebook/{}", lore.comment)
-        } else {
-            lore.file_path.clone()
-        };
-
-        let comment = lore.comment.trim();
-        if !lore.file_path.is_empty()
-            && (comment.is_empty() || generic_lore_comment_re().is_match(comment))
-        {
-            findings.push(DiagnosticFinding {
-                section: "lore".into(),
-                code: "lore.generic-or-empty-comment".into(),
-                severity: Severity::Warning,
-                file: file.clone(),
-                line: 1,
-                column: 1,
-                message: "로어북 항목에 구체적인 comment를 적으세요(빈 이름이나 일반 이름은 Uimori 선택 효율을 떨어뜨립니다).".into(),
-            });
-        }
-
         if let Some(ref fid) = lore.folder_id {
             let fid_trim = fid.trim();
-            if !fid_trim.is_empty() && !folder_always.is_empty() && !folder_always.contains_key(fid_trim)
-            {
+            if !fid_trim.is_empty() && !declared_folders.contains(fid_trim) {
+                let file = if lore.file_path.is_empty() {
+                    format!("lorebook/{}", lore.comment)
+                } else {
+                    lore.file_path.clone()
+                };
                 findings.push(DiagnosticFinding {
                     section: "lore".into(),
                     code: "lore.folder-order-mismatch".into(),
                     severity: Severity::Warning,
-                    file: file.clone(),
+                    file,
                     line: 1,
                     column: 1,
+                    end_line: None,
+                    end_column: None,
                     message: format!(
                         "항목의 folder_id '{fid_trim}'가 lorebook/_order.yaml에 선언된 폴더 ID와 일치하지 않습니다."
                     ),
                 });
             }
         }
-
-        let mut has_activate_dec = false;
-        for (lidx, raw_line) in lore.content.replace("\r\n", "\n").lines().enumerate() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !trimmed.starts_with("@@") {
-                break;
-            }
-            let line_no = lidx + 1;
-            if trimmed == "@@activate" || trimmed.starts_with("@@activate ") {
-                has_activate_dec = true;
-            }
-            let low = trimmed.to_ascii_lowercase();
-            if low == "@@indicator phi" || low.starts_with("@@indicator phi ") {
-                findings.push(DiagnosticFinding {
-                    section: "lore".into(),
-                    code: "lore.deprecated-indicator-phi".into(),
-                    severity: Severity::Warning,
-                    file: file.clone(),
-                    line: line_no,
-                    column: 1,
-                    message: "구형 @@indicator phi 대신 @@indicator replace_global_note를 사용하세요.".into(),
-                });
-            }
-            let token = trimmed.split_whitespace().next().unwrap_or("");
-            if matches!(
-                token,
-                "@@position"
-                    | "@@inject_at"
-                    | "@@inject_lore"
-                    | "@@inject_lora"
-                    | "@@probability"
-                    | "@@scan_depth"
-            ) {
-                findings.push(DiagnosticFinding {
-                    section: "lore".into(),
-                    code: "lore.uimori-unsupported-decorator".into(),
-                    severity: Severity::Warning,
-                    file: file.clone(),
-                    line: line_no,
-                    column: 1,
-                    message: format!("데코레이터 '{token}'는 Uimori 런타임에서 적용되지 않고 무시됩니다."),
-                });
-            }
-        }
-
-        let is_always = lore.always_active || has_activate_dec;
-        if is_always {
-            if let Some(macros) = nondet_by_lore.get(&idx) {
-                for (line_no, macro_name) in macros {
-                    findings.push(DiagnosticFinding {
-                        section: "lore".into(),
-                        code: "lore.constant-nondeterministic-cbs".into(),
-                        severity: Severity::Warning,
-                        file: file.clone(),
-                        line: *line_no,
-                        column: 1,
-                        message: format!(
-                            "상시 활성 로어북의 비결정론 CBS '{{{{{macro_name}}}}}'는 매 턴 KV 프롬프트 캐시를 무효화합니다. '{{{{rollp}}}}' 또는 '{{{{pick}}}}'을 사용하세요."
-                        ),
-                    });
-                }
-            }
-        } else if let Some(ref fid) = lore.folder_id {
-            if folder_always.get(fid.trim()).copied().unwrap_or(false) {
-                always_folders_with_cond.insert(fid.trim());
-            }
-        }
-    }
-
-    let mut sorted_folders: Vec<&str> = always_folders_with_cond.into_iter().collect();
-    sorted_folders.sort_unstable();
-    for fid in sorted_folders {
-        findings.push(DiagnosticFinding {
-            section: "lore".into(),
-            code: "lore.folder-always-active-with-conditional-child".into(),
-            severity: Severity::Warning,
-            file: "lorebook/_order.yaml".into(),
-            line: 1,
-            column: 1,
-            message: format!(
-                "폴더 '{fid}'가 always_active: true이지만 조건부(always_active: false) 항목을 포함하고 있습니다."
-            ),
-        });
     }
 }
 
@@ -763,6 +393,8 @@ pub(crate) fn check_lore_order_dangling_folders(
                     file: "lorebook/_order.yaml".into(),
                     line: 1,
                     column: 1,
+                    end_line: None,
+                    end_column: None,
                     message: format!(
                         "order의 'folder:{fid}'가 lorebook/_order.yaml의 folders: 목록에 선언되지 않았습니다."
                     ),
@@ -772,291 +404,162 @@ pub(crate) fn check_lore_order_dangling_folders(
     }
 }
 
-pub(crate) fn check_translation_guide_value(
-    tg: &serde_json::Value,
-    file_label: &str,
-    require_fields: bool,
-    findings: &mut Vec<DiagnosticFinding>,
-) {
-    let Some(tg_obj) = tg.as_object() else {
-        findings.push(DiagnosticFinding {
-            section: "translation_guide".into(),
-            code: "translation-guide.invalid-schema".into(),
-            severity: Severity::Error,
-            file: file_label.into(),
-            line: 1,
-            column: 1,
-            message: "translationGuide는 JSON 객체(Object)여야 합니다.".into(),
-        });
-        return;
-    };
-    for key in tg_obj.keys() {
-        if !matches!(key.as_str(), "instructions" | "terms") {
-            findings.push(DiagnosticFinding {
-                section: "translation_guide".into(),
-                code: "translation-guide.invalid-schema".into(),
-                severity: Severity::Error,
-                file: file_label.into(),
-                line: 1,
-                column: 1,
-                message: format!("translationGuide에 허용되지 않는 키 '{key}'가 있습니다."),
-            });
-        }
-    }
-    match tg_obj.get("instructions") {
-        Some(val) => match val.as_str() {
-            Some(instr) => {
-                if instr.chars().count() > 20_000 {
-                    findings.push(DiagnosticFinding {
-                        section: "translation_guide".into(),
-                        code: "translation-guide.invalid-schema".into(),
-                        severity: Severity::Error,
-                        file: file_label.into(),
-                        line: 1,
-                        column: 1,
-                        message: "translationGuide.instructions는 20,000자를 초과할 수 없습니다."
-                            .into(),
-                    });
-                }
-            }
-            None => {
-                findings.push(DiagnosticFinding {
-                    section: "translation_guide".into(),
-                    code: "translation-guide.invalid-schema".into(),
-                    severity: Severity::Error,
-                    file: file_label.into(),
-                    line: 1,
-                    column: 1,
-                    message: "translationGuide.instructions는 문자열이어야 합니다.".into(),
-                });
-            }
-        },
-        None if require_fields => {
-            findings.push(DiagnosticFinding {
-                section: "translation_guide".into(),
-                code: "translation-guide.invalid-schema".into(),
-                severity: Severity::Error,
-                file: file_label.into(),
-                line: 1,
-                column: 1,
-                message: "translationGuide에 instructions 문자열 필드가 필요합니다.".into(),
-            });
-        }
-        None => {}
-    }
-    match tg_obj.get("terms") {
-        Some(val) => match val.as_array() {
-            Some(terms) => {
-                if terms.len() > 500 {
-                    findings.push(DiagnosticFinding {
-                        section: "translation_guide".into(),
-                        code: "translation-guide.invalid-schema".into(),
-                        severity: Severity::Error,
-                        file: file_label.into(),
-                        line: 1,
-                        column: 1,
-                        message: format!(
-                            "translationGuide.terms는 최대 500개까지 허용됩니다(현재 {}개).",
-                            terms.len()
-                        ),
-                    });
-                }
-                for (tidx, term) in terms.iter().enumerate() {
-                    let Some(tobj) = term.as_object() else {
-                        findings.push(DiagnosticFinding {
-                            section: "translation_guide".into(),
-                            code: "translation-guide.invalid-schema".into(),
-                            severity: Severity::Error,
-                            file: file_label.into(),
-                            line: 1,
-                            column: 1,
-                            message: format!("translationGuide.terms[{tidx}]는 객체여야 합니다."),
-                        });
-                        continue;
-                    };
-                    for k in tobj.keys() {
-                        if !matches!(k.as_str(), "source" | "target" | "note") {
-                            findings.push(DiagnosticFinding {
-                                section: "translation_guide".into(),
-                                code: "translation-guide.invalid-schema".into(),
-                                severity: Severity::Error,
-                                file: file_label.into(),
-                                line: 1,
-                                column: 1,
-                                message: format!(
-                                    "translationGuide.terms[{tidx}]에 허용되지 않는 키 '{k}'가 있습니다."
-                                ),
-                            });
-                        }
-                    }
-                    let src_ok = tobj
-                        .get("source")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 300);
-                    let tgt_ok = tobj
-                        .get("target")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 300);
-                    if !src_ok || !tgt_ok {
-                        findings.push(DiagnosticFinding {
-                            section: "translation_guide".into(),
-                            code: "translation-guide.invalid-schema".into(),
-                            severity: Severity::Error,
-                            file: file_label.into(),
-                            line: 1,
-                            column: 1,
-                            message: format!(
-                                "translationGuide.terms[{tidx}]의 source·target은 비공백 300자 이하여야 합니다."
-                            ),
-                        });
-                    }
-                    if let Some(note_val) = tobj.get("note") {
-                        match note_val.as_str() {
-                            Some(note) if note.chars().count() > 2000 => {
-                                findings.push(DiagnosticFinding {
-                                    section: "translation_guide".into(),
-                                    code: "translation-guide.invalid-schema".into(),
-                                    severity: Severity::Error,
-                                    file: file_label.into(),
-                                    line: 1,
-                                    column: 1,
-                                    message: format!(
-                                        "translationGuide.terms[{tidx}].note는 2,000자를 초과할 수 없습니다."
-                                    ),
-                                });
-                            }
-                            None => {
-                                findings.push(DiagnosticFinding {
-                                    section: "translation_guide".into(),
-                                    code: "translation-guide.invalid-schema".into(),
-                                    severity: Severity::Error,
-                                    file: file_label.into(),
-                                    line: 1,
-                                    column: 1,
-                                    message: format!(
-                                        "translationGuide.terms[{tidx}].note는 문자열이어야 합니다."
-                                    ),
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            None => {
-                findings.push(DiagnosticFinding {
-                    section: "translation_guide".into(),
-                    code: "translation-guide.invalid-schema".into(),
-                    severity: Severity::Error,
-                    file: file_label.into(),
-                    line: 1,
-                    column: 1,
-                    message: "translationGuide.terms는 배열이어야 합니다.".into(),
-                });
-            }
-        },
-        None if require_fields => {
-            findings.push(DiagnosticFinding {
-                section: "translation_guide".into(),
-                code: "translation-guide.invalid-schema".into(),
-                severity: Severity::Error,
-                file: file_label.into(),
-                line: 1,
-                column: 1,
-                message: "translationGuide에 terms 배열 필드가 필요합니다.".into(),
-            });
-        }
-        None => {}
-    }
+fn risu_uri_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\b(risu-(?:btn|trigger|form))\s*=\s*["']\s*([A-Za-z][A-Za-z0-9+.-]*:[^"']*)["']"#,
+        )
+        .unwrap()
+    })
 }
 
-pub(crate) fn check_raw_sidecar_rules(
-    kind: ArtifactKind,
-    raw: &RawSidecar,
-    findings: &mut Vec<DiagnosticFinding>,
-) {
-    if kind == ArtifactKind::Risum {
-        if let Some(cjs) = raw
-            .module_json
-            .as_ref()
-            .and_then(|v| {
-                v.get("module")
-                    .and_then(|m| m.get("cjs"))
-                    .or_else(|| v.get("cjs"))
-            })
-            .and_then(|v| v.as_str())
-        {
-            if !cjs.trim().is_empty() {
-                findings.push(DiagnosticFinding {
-                    section: "module".into(),
-                    code: "module.forbidden-cjs".into(),
-                    severity: Severity::Error,
-                    file: ".uifumi/raw.json".into(),
-                    line: 1,
-                    column: 1,
-                    message: "신규 .risum 모듈에서는 레거시 cjs 페이로드 대신 scripts/lua/를 사용하세요.".into(),
+fn form_control_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)<(?:input|textarea|select|button)\b[^>]*>").unwrap())
+}
+
+fn name_or_id_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\b(name|id)\s*=\s*(?:"([^"<>]+)"|'([^'<>]+)')"#).unwrap())
+}
+
+fn is_risu_dom_clobber_name(val: &str) -> bool {
+    let low = val.to_ascii_lowercase();
+    if low.starts_with("on") && low.len() > 2 && low[2..].bytes().all(|b| b.is_ascii_lowercase()) {
+        return true;
+    }
+    matches!(
+        low.as_str(),
+        "action"
+            | "attributes"
+            | "body"
+            | "children"
+            | "classlist"
+            | "classname"
+            | "click"
+            | "close"
+            | "contains"
+            | "cookie"
+            | "dataset"
+            | "dir"
+            | "domain"
+            | "elements"
+            | "encoding"
+            | "enctype"
+            | "focus"
+            | "forms"
+            | "head"
+            | "hidden"
+            | "id"
+            | "images"
+            | "innerhtml"
+            | "innertext"
+            | "lang"
+            | "length"
+            | "links"
+            | "location"
+            | "method"
+            | "name"
+            | "nodevalue"
+            | "open"
+            | "outerhtml"
+            | "parentelement"
+            | "parentnode"
+            | "prefix"
+            | "rel"
+            | "remove"
+            | "reset"
+            | "role"
+            | "scripts"
+            | "scroll"
+            | "slot"
+            | "style"
+            | "submit"
+            | "tabindex"
+            | "target"
+            | "textcontent"
+            | "title"
+            | "translate"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DomPurifyHazard {
+    pub code: &'static str,
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub message: String,
+}
+
+pub(crate) fn scan_risu_dompurify_hazards(
+    raw_text: &str,
+    masked_text: &str,
+    line_index: &LineIndex,
+) -> Vec<DomPurifyHazard> {
+    let mut out = Vec::new();
+    if !masked_text.contains("risu-") && !masked_text.contains('<') {
+        return out;
+    }
+
+    for cap in risu_uri_attr_re().captures_iter(masked_text) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let attr = cap[1].trim();
+        let val = cap[2].trim();
+        if val.contains("..") || val.contains("{{") {
+            continue;
+        }
+        let (line, column) = line_index.line_col(raw_text, full.start());
+        let (end_line, end_column) = line_index.line_col(raw_text, full.end());
+        out.push(DomPurifyHazard {
+            code: "html.dompurify-uri-scheme",
+            line,
+            column,
+            end_line,
+            end_column,
+            message: format!(
+                "{attr}=\"{val}\" 값은 RFC 3986 URI 스킴 형태로 인식되어 바닐라 RisuAI DOMPurify가 속성을 삭제합니다. 첫 콜론 앞에 밑줄을 넣거나 구분자를 바꾸세요(예: ns_action:arg, ns|arg)."
+            ),
+        });
+    }
+
+    for tag_m in form_control_tag_re().find_iter(masked_text) {
+        let tag_slice = tag_m.as_str();
+        for cap in name_or_id_attr_re().captures_iter(tag_slice) {
+            let Some(attr_m) = cap.get(0) else {
+                continue;
+            };
+            let attr_key = &cap[1];
+            let val = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .map(|m| m.as_str().trim())
+                .unwrap_or("");
+            if val.is_empty() || val.contains("..") || val.contains('{') {
+                continue;
+            }
+            if is_risu_dom_clobber_name(val) {
+                let abs_start = tag_m.start() + attr_m.start();
+                let abs_end = tag_m.start() + attr_m.end();
+                let (line, column) = line_index.line_col(raw_text, abs_start);
+                let (end_line, end_column) = line_index.line_col(raw_text, abs_end);
+                out.push(DomPurifyHazard {
+                    code: "html.dompurify-clobber-attr",
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    message: format!(
+                        "바닐라 RisuAI DOMPurify(SANITIZE_DOM)가 DOM clobbering 방지를 위해 {attr_key}=\"{val}\" 속성을 삭제합니다. 접두사가 붙은 필드 이름을 사용하세요(예: form_{val})."
+                    ),
                 });
             }
         }
     }
 
-    let card_tg = raw.card.as_ref().and_then(|c| {
-        c.get("data")
-            .and_then(|d| d.get("extensions"))
-            .or_else(|| c.get("extensions"))
-            .and_then(|e| e.get("uimori"))
-            .and_then(|u| u.get("translationGuide"))
-    });
-    if let Some(tg) = card_tg.filter(|v| v.is_object()) {
-        check_translation_guide_value(tg, ".uifumi/raw.json", false, findings);
-    }
-
-    if kind == ArtifactKind::Risum {
-        let mod_tg = raw.module_json.as_ref().and_then(|m| {
-            m.get("module")
-                .and_then(|inner| inner.get("extensions"))
-                .or_else(|| m.get("extensions"))
-                .and_then(|e| e.get("uimori"))
-                .and_then(|u| u.get("translationGuide"))
-        });
-        if let Some(tg) = mod_tg.filter(|v| v.is_object()) {
-            check_translation_guide_value(tg, ".uifumi/raw.json", false, findings);
-        }
-    }
-}
-
-pub(crate) fn check_charx_legacy_module_fields(
-    doc: &WorkspaceDocument,
-    raw: &RawSidecar,
-    findings: &mut Vec<DiagnosticFinding>,
-) {
-    if doc.kind != ArtifactKind::Charx {
-        return;
-    }
-    let residual_risuai = raw
-        .card
-        .as_ref()
-        .and_then(|c| c.get("data").or(Some(c)))
-        .and_then(|d| d.get("extensions"))
-        .and_then(|e| e.get("risuai"))
-        .and_then(|r| r.as_object());
-    let has_residual_toggles = residual_risuai
-        .and_then(|r| r.get("toggles"))
-        .is_some_and(serde_json::Value::is_string);
-
-    if !doc.toggles.trim().is_empty()
-        && raw.present_keys.contains("charx.module.customModuleToggle")
-        && !raw.present_keys.contains("card.risuai.toggles")
-        && !has_residual_toggles
-    {
-        findings.push(DiagnosticFinding {
-            section: "toggles".into(),
-            code: "charx.legacy-module-only-toggles".into(),
-            severity: Severity::Warning,
-            file: "toggles.txt".into(),
-            line: 1,
-            column: 1,
-            message: ".uifumi/raw.json이 레거시 module.risum 전용 customModuleToggle 레이아웃으로 고정돼 있어 card.data.extensions.risuai.toggles에 기록되지 않습니다(RisuAI·PocketRisu가 .charx 임포트 시 무시함).".into(),
-        });
-    }
+    out
 }

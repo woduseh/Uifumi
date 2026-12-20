@@ -101,8 +101,21 @@ pub struct CbsIssue {
     pub severity: Severity,
     pub line: usize,
     pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
     pub name: Option<String>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CbsAssetRef {
+    pub byte_offset: usize,
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub raw_expr: String,
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,13 +125,33 @@ pub struct VarUsage {
     pub access: String,
     pub line: usize,
     pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CbsTextAnalysis {
     pub issues: Vec<CbsIssue>,
     pub usages: Vec<VarUsage>,
-    pub nondeterministic_macros: Vec<(usize, String)>,
+    pub asset_refs: Vec<CbsAssetRef>,
+}
+
+pub fn is_asset_cbs_macro(norm_func: &str) -> bool {
+    matches!(
+        norm_func,
+        "raw"
+            | "img"
+            | "image"
+            | "asset"
+            | "bg"
+            | "emotion"
+            | "audio"
+            | "video"
+            | "bgm"
+            | "path"
+            | "source"
+            | "videoimg"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,6 +622,13 @@ pub fn find_calc_dollar_vars(text: &str, span: Span) -> Vec<(String, Span)> {
     out
 }
 
+fn is_when_binary_op(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "is" | "isnot" | "vis" | "visnot" | "tis" | "tisnot" | ">" | "<" | ">=" | "<=" | "==" | "!="
+    )
+}
+
 pub(crate) fn collect_when_header_refs<'a>(
     text: &'a str,
     segments: &[MacroSegment],
@@ -601,6 +641,43 @@ pub(crate) fn collect_when_header_refs<'a>(
     let mut idx = 0usize;
     while idx < cond_segs.len() {
         let tok = cond_segs[idx].span.slice(text).trim();
+        if tok.eq_ignore_ascii_case("keep")
+            || tok.eq_ignore_ascii_case("legacy")
+            || tok.eq_ignore_ascii_case("and")
+            || tok.eq_ignore_ascii_case("or")
+            || tok.eq_ignore_ascii_case("not")
+        {
+            idx += 1;
+            continue;
+        }
+        if idx + 2 < cond_segs.len() {
+            let op = cond_segs[idx + 1].span.slice(text).trim();
+            if is_when_binary_op(op) {
+                let binary_kind =
+                    if op.eq_ignore_ascii_case("vis") || op.eq_ignore_ascii_case("visnot") {
+                        Some(CbsRefKind::ChatVar)
+                    } else if op.eq_ignore_ascii_case("tis") || op.eq_ignore_ascii_case("tisnot") {
+                        Some(CbsRefKind::Toggle)
+                    } else {
+                        None
+                    };
+                if let Some(kind) = binary_kind {
+                    let lhs_seg = &cond_segs[idx];
+                    let lhs_sp = trimmed_subspan(text, lhs_seg.span);
+                    let name = lhs_sp.slice(text);
+                    if segment_is_plain_ident(lhs_seg) && !name.is_empty() {
+                        out.push(CbsVarSpan {
+                            name,
+                            span: lhs_sp,
+                            kind,
+                            access: "read",
+                        });
+                    }
+                }
+                idx += 3;
+                continue;
+            }
+        }
         let unary_kind = if tok.eq_ignore_ascii_case("var") {
             Some(CbsRefKind::ChatVar)
         } else if tok.eq_ignore_ascii_case("toggle") {
@@ -622,32 +699,6 @@ pub(crate) fn collect_when_header_refs<'a>(
                     });
                 }
                 idx += 2;
-                continue;
-            }
-        }
-        if idx + 2 < cond_segs.len() {
-            let op = cond_segs[idx + 1].span.slice(text).trim();
-            let binary_kind = if op.eq_ignore_ascii_case("vis") || op.eq_ignore_ascii_case("visnot")
-            {
-                Some(CbsRefKind::ChatVar)
-            } else if op.eq_ignore_ascii_case("tis") || op.eq_ignore_ascii_case("tisnot") {
-                Some(CbsRefKind::Toggle)
-            } else {
-                None
-            };
-            if let Some(kind) = binary_kind {
-                let lhs_seg = &cond_segs[idx];
-                let lhs_sp = trimmed_subspan(text, lhs_seg.span);
-                let name = lhs_sp.slice(text);
-                if segment_is_plain_ident(lhs_seg) && !name.is_empty() {
-                    out.push(CbsVarSpan {
-                        name,
-                        span: lhs_sp,
-                        kind,
-                        access: "read",
-                    });
-                }
-                idx += 3;
                 continue;
             }
         }
@@ -757,12 +808,15 @@ fn push_var_usages(
 ) {
     for r in refs {
         let (line, column) = line_index.line_col(text, r.span.start);
+        let (end_line, end_column) = line_index.line_col(text, r.span.end);
         out.push(VarUsage {
             name: r.name.to_string(),
             scope: r.kind.scope_str().into(),
             access: r.access.into(),
             line,
             column,
+            end_line,
+            end_column,
         });
     }
 }
@@ -771,6 +825,7 @@ fn analyze_nodes(
     text: &str,
     line_index: &LineIndex,
     nodes: &[CbsNode],
+    in_cond_block: bool,
     out: &mut CbsTextAnalysis,
 ) {
     let mut local_refs = Vec::new();
@@ -780,11 +835,14 @@ fn analyze_nodes(
             CbsNode::Comment { span, closed } => {
                 if !closed {
                     let (line, column) = line_index.line_col(text, span.start);
+                    let (end_line, end_column) = line_index.line_col(text, span.end);
                     out.issues.push(CbsIssue {
                         code: "cbs.unclosed-call".into(),
                         severity: Severity::Error,
                         line,
                         column,
+                        end_line,
+                        end_column,
                         name: Some("//".into()),
                         message: "CBS 주석({{// ...)이 닫히지 않았습니다.".into(),
                     });
@@ -792,29 +850,34 @@ fn analyze_nodes(
             }
             CbsNode::StrayCloser { span, inner_span } => {
                 let (line, column) = line_index.line_col(text, span.start);
+                let (end_line, end_column) = line_index.line_col(text, span.end);
                 out.issues.push(CbsIssue {
                     code: "cbs.stray-closer".into(),
                     severity: Severity::Error,
                     line,
                     column,
+                    end_line,
+                    end_column,
                     name: Some(inner_span.slice(text).trim().to_string()),
                     message: "대응하는 시작 블록 없이 닫는 태그가 등장했습니다.".into(),
                 });
             }
             CbsNode::StrayElse { span } => {
                 let (line, column) = line_index.line_col(text, span.start);
+                let (end_line, end_column) = line_index.line_col(text, span.end);
                 out.issues.push(CbsIssue {
                     code: "cbs.else-outside-when".into(),
                     severity: Severity::Warning,
                     line,
                     column,
+                    end_line,
+                    end_column,
                     name: Some(":else".into()),
                     message: "{{:else}}는 {{#when}} 블록 안에서만 의미가 있습니다.".into(),
                 });
             }
             CbsNode::Block {
                 kind,
-                raw_head,
                 open_span,
                 header_segments,
                 then_body,
@@ -823,44 +886,39 @@ fn analyze_nodes(
                 close_span,
                 ..
             } => {
-                if kind == "if" {
-                    let (line, column) = line_index.line_col(text, open_span.start);
-                    out.issues.push(CbsIssue {
-                        code: "cbs.deprecated-function".into(),
-                        severity: Severity::Warning,
-                        line,
-                        column,
-                        name: Some(format!("#{raw_head}")),
-                        message: "구형 {{#if}} 대신 {{#when}} 사용을 권장합니다.".into(),
-                    });
-                }
-                if matches!(kind.as_str(), "when" | "if") {
+                let is_cond = matches!(kind.as_str(), "when" | "if");
+                if is_cond {
                     local_refs.clear();
                     collect_when_header_refs(text, header_segments, &mut local_refs);
                     push_var_usages(text, line_index, &local_refs, &mut out.usages);
-                    if kind == "when" {
-                        check_when_literal_null_compare(text, line_index, header_segments, out);
-                    }
                     if let (Some(et), Some(cs)) = (else_span, close_span) {
                         let (open_line, _) = line_index.line_col(text, open_span.start);
                         let (close_line, _) = line_index.line_col(text, cs.start);
                         if open_line != close_line {
-                            let line_start = text[..et.start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                            let line_start =
+                                text[..et.start].rfind('\n').map(|p| p + 1).unwrap_or(0);
                             let line_end = text[et.end..]
                                 .find('\n')
                                 .map(|p| et.end + p)
                                 .unwrap_or(text.len());
-                            let before = text[line_start..et.start].trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
-                            let after = text[et.end..line_end].trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
-                            let structural_chain = (!before.is_empty() && before.ends_with("}}") && before.contains("{{/"))
+                            let before = text[line_start..et.start]
+                                .trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+                            let after = text[et.end..line_end]
+                                .trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+                            let structural_chain = (!before.is_empty()
+                                && before.ends_with("}}")
+                                && before.contains("{{/"))
                                 || (!after.is_empty() && after.starts_with("{{#"));
                             if (!before.is_empty() || !after.is_empty()) && !structural_chain {
                                 let (else_line, else_col) = line_index.line_col(text, et.start);
+                                let (end_line, end_column) = line_index.line_col(text, et.end);
                                 out.issues.push(CbsIssue {
                                     code: "cbs.multiline-inline-else".into(),
                                     severity: Severity::Warning,
                                     line: else_line,
                                     column: else_col,
+                                    end_line,
+                                    end_column,
                                     name: Some(":else".into()),
                                     message: "여러 줄 {{#when}} 블록 내부의 {{:else}}가 일반 텍스트와 같은 줄에 있으면 RisuAI 파서에서 분기가 깨질 수 있습니다. {{:else}}를 단독 줄로 분리하세요.".into(),
                                 });
@@ -869,19 +927,22 @@ fn analyze_nodes(
                     }
                 }
                 for seg in header_segments {
-                    analyze_nodes(text, line_index, &seg.nodes, out);
+                    analyze_nodes(text, line_index, &seg.nodes, in_cond_block, out);
                 }
-                analyze_nodes(text, line_index, then_body, out);
+                analyze_nodes(text, line_index, then_body, is_cond || in_cond_block, out);
                 if let Some(eb) = else_body {
-                    analyze_nodes(text, line_index, eb, out);
+                    analyze_nodes(text, line_index, eb, is_cond || in_cond_block, out);
                 }
                 if close_span.is_none() {
                     let (line, column) = line_index.line_col(text, open_span.start);
+                    let (end_line, end_column) = line_index.line_col(text, open_span.end);
                     out.issues.push(CbsIssue {
                         code: "cbs.unclosed-block".into(),
                         severity: Severity::Error,
                         line,
                         column,
+                        end_line,
+                        end_column,
                         name: Some(format!("#{kind}")),
                         message: format!("{{{{#{kind}}}}} 블록이 {{{{/}}}}로 닫히지 않았습니다."),
                     });
@@ -895,103 +956,76 @@ fn analyze_nodes(
             } => {
                 if !closed {
                     let (line, column) = line_index.line_col(text, span.start);
+                    let (end_line, end_column) = line_index.line_col(text, span.end);
                     out.issues.push(CbsIssue {
                         code: "cbs.unclosed-call".into(),
                         severity: Severity::Error,
                         line,
                         column,
+                        end_line,
+                        end_column,
                         name: None,
                         message: "열린 {{ 표현식이 }}로 닫히지 않았습니다.".into(),
                     });
                     continue;
                 }
-                local_refs.clear();
-                collect_macro_var_refs(text, segments, &mut local_refs);
-                push_var_usages(text, line_index, &local_refs, &mut out.usages);
-                if let Some(first_seg) = segments.first() {
-                    if first_seg
-                        .nodes
-                        .iter()
-                        .all(|n| matches!(n, CbsNode::Text { .. }))
-                    {
-                        let name = first_seg.span.slice(text).trim().to_ascii_lowercase();
-                        if matches!(name.as_str(), "roll" | "random" | "randint" | "dice") {
-                            let (line, _) = line_index.line_col(text, span.start);
-                            out.nondeterministic_macros.push((line, name));
+                if in_cond_block && segments.len() == 1 && segment_is_plain_ident(&segments[0]) {
+                    let tok = segments[0].span.slice(text).trim();
+                    if tok.eq_ignore_ascii_case("else") {
+                        let (line, column) = line_index.line_col(text, span.start);
+                        let (end_line, end_column) = line_index.line_col(text, span.end);
+                        out.issues.push(CbsIssue {
+                            code: "cbs.bare-else-without-colon".into(),
+                            severity: Severity::Warning,
+                            line,
+                            column,
+                            end_line,
+                            end_column,
+                            name: Some("else".into()),
+                            message: "CBS 조건 블록의 else 분기는 선행 콜론('{{:else}}')이 필요합니다(콜론 없는 '{{else}}'는 무시됩니다).".into(),
+                        });
+                    }
+                }
+                if segments.len() >= 2 && segment_is_plain_ident(&segments[0]) {
+                    let norm_fn = normalize_fn(segments[0].span.slice(text));
+                    if is_asset_cbs_macro(&norm_fn) && segment_is_plain_ident(&segments[1]) {
+                        let target = segments[1].span.slice(text).trim();
+                        if !target.is_empty() {
+                            let (line, column) = line_index.line_col(text, span.start);
+                            let (end_line, end_column) = line_index.line_col(text, span.end);
+                            out.asset_refs.push(CbsAssetRef {
+                                byte_offset: span.start,
+                                line,
+                                column,
+                                end_line,
+                                end_column,
+                                raw_expr: span.slice(text).to_string(),
+                                target: target.to_string(),
+                            });
                         }
                     }
                 }
+                local_refs.clear();
+                collect_macro_var_refs(text, segments, &mut local_refs);
+                push_var_usages(text, line_index, &local_refs, &mut out.usages);
                 for seg in segments {
-                    analyze_nodes(text, line_index, &seg.nodes, out);
+                    analyze_nodes(text, line_index, &seg.nodes, in_cond_block, out);
                 }
             }
         }
     }
 }
 
-fn check_when_literal_null_compare(
-    text: &str,
-    line_index: &LineIndex,
-    header_segments: &[MacroSegment],
-    out: &mut CbsTextAnalysis,
-) {
-    let mut start = 0usize;
-    while start < header_segments.len() {
-        let seg = &header_segments[start];
-        if seg.nodes.iter().all(|n| matches!(n, CbsNode::Text { .. })) {
-            let low = seg.span.slice(text).trim().to_ascii_lowercase();
-            if matches!(low.as_str(), "keep" | "legacy") {
-                start += 1;
-                continue;
-            }
-        }
-        break;
-    }
-    let slice = &header_segments[start..];
-    for idx in 0..slice.len().saturating_sub(2) {
-        let lhs = &slice[idx];
-        let op = &slice[idx + 1];
-        let rhs = &slice[idx + 2];
-        if !lhs.nodes.iter().all(|n| matches!(n, CbsNode::Text { .. }))
-            || !op.nodes.iter().all(|n| matches!(n, CbsNode::Text { .. }))
-            || !rhs.nodes.iter().all(|n| matches!(n, CbsNode::Text { .. }))
-        {
-            continue;
-        }
-        let op_str = op.span.slice(text).trim().to_ascii_lowercase();
-        let rhs_str = rhs.span.slice(text).trim().to_ascii_lowercase();
-        if !matches!(op_str.as_str(), "is" | "isnot") || rhs_str != "null" {
-            continue;
-        }
-        let lhs_str = lhs.span.slice(text).trim();
-        let looks_like_var = lhs_str.len() >= 2
-            && lhs_str.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-            && lhs_str
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            && !matches!(lhs_str, "null" | "true" | "false" | "not" | "and" | "or");
-        if looks_like_var {
-            let (line, column) = line_index.line_col(text, lhs.span.start);
-            out.issues.push(CbsIssue {
-                code: "cbs.literal-var-is-null".into(),
-                severity: Severity::Error,
-                line,
-                column,
-                name: Some(lhs_str.to_string()),
-                message: format!(
-                    "'{op_str}'는 리터럴 문자열 '{lhs_str}'과 'null'을 비교합니다. 변수 비교에는 'vis'/'visnot' 또는 '{{{{getvar::{lhs_str}}}}}'을 사용하세요."
-                ),
-            });
-        }
-    }
-}
-
-pub fn analyze_cbs(text: &str) -> CbsTextAnalysis {
+pub(crate) fn analyze_cbs_with_cst(text: &str) -> (CbsTextAnalysis, Vec<CbsNode>, LineIndex) {
     let nodes = parse_cbs_cst(text);
     let line_index = LineIndex::new(text);
     let mut out = CbsTextAnalysis::default();
-    analyze_nodes(text, &line_index, &nodes, &mut out);
-    out
+    analyze_nodes(text, &line_index, &nodes, false, &mut out);
+    (out, nodes, line_index)
+}
+
+pub fn analyze_cbs(text: &str) -> CbsTextAnalysis {
+    analyze_cbs_with_cst(text).0
 }
 
 #[cfg(test)]
@@ -1077,24 +1111,14 @@ mod tests {
     }
 
     #[test]
-    fn detects_literal_var_is_null_and_nondeterministic_macros() {
-        let bad = "{{#when::keep::pulse_status::isnot::null}}ok{{/when}}\n{{roll::20}} {{rollp::20}} {{random::a::b}} {{pick::a::b}}";
-        let res = analyze_cbs(bad);
+    fn detects_bare_else_and_avoids_rhs_var_keyword_false_positive() {
+        let src = "{{#when::{{getvar::mode}}::is::toggle::and::flag::vis::1}}yes{{else}}no{{/when}}";
+        let res = analyze_cbs(src);
         assert!(res
             .issues
             .iter()
-            .any(|i| i.code == "cbs.literal-var-is-null" && i.severity == Severity::Error));
-        let macro_names: Vec<&str> = res
-            .nondeterministic_macros
-            .iter()
-            .map(|(_, n)| n.as_str())
-            .collect();
-        assert_eq!(macro_names, vec!["roll", "random"]);
-
-        let ok = "{{#when::pulse_status::visnot::null}}ok{{/when}}{{#when::{{getvar::pulse_status}}::isnot::null}}ok{{/when}}";
-        assert!(!analyze_cbs(ok)
-            .issues
-            .iter()
-            .any(|i| i.code == "cbs.literal-var-is-null"));
+            .any(|i| i.code == "cbs.bare-else-without-colon"));
+        let names: Vec<&str> = res.usages.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, vec!["flag", "mode"]);
     }
 }

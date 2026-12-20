@@ -123,10 +123,37 @@ pub(crate) fn parse_risu_lore_entries(raw_entries: &[Value]) -> Vec<LorebookItem
         .collect()
 }
 
-pub(crate) fn lore_item_to_risu_value(item: &LorebookItem) -> Value {
+pub(crate) fn extract_lore_roundtrip_hints(
+    items: &mut [LorebookItem],
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for item in items {
+        let mut hints = std::collections::BTreeSet::new();
+        for (raw_key, hint_name) in [
+            ("__uifumi_empty_id__", "empty_id"),
+            ("__uifumi_null_insertorder__", "null_insertorder"),
+            ("__uifumi_ccv3_id_str__", "ccv3_id_str"),
+        ] {
+            if item.extra.remove(raw_key).is_some() {
+                hints.insert(hint_name.to_string());
+            }
+        }
+        if !hints.is_empty() && !item.id.is_empty() {
+            out.insert(item.id.clone(), hints);
+        }
+    }
+    out
+}
+
+pub(crate) fn lore_item_to_risu_value_with_hints(
+    item: &LorebookItem,
+    hints: Option<&std::collections::BTreeSet<String>>,
+) -> Value {
     let mut map = item.extra.clone();
-    let had_empty_id = map.remove("__uifumi_empty_id__").is_some();
-    let had_null_insertorder = map.remove("__uifumi_null_insertorder__").is_some();
+    let had_empty_id = map.remove("__uifumi_empty_id__").is_some()
+        || hints.is_some_and(|h| h.contains("empty_id"));
+    let had_null_insertorder = map.remove("__uifumi_null_insertorder__").is_some()
+        || hints.is_some_and(|h| h.contains("null_insertorder"));
     map.remove("__uifumi_ccv3_id_str__");
     let insert_order_val = if had_null_insertorder && item.insert_order == 100 {
         Value::Null

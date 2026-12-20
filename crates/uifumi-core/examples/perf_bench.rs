@@ -10,7 +10,6 @@ use uifumi_core::{
     assets::{optimize_assets_webp, optimize_assets_webp_with_options},
     codec_charx::{build_charx_bytes, CharxArchive, CharxAsset},
     codec_risum::build_risum,
-    danbooru::{search_tags, validate_tags},
     diagnose::{diagnose_document, diagnose_document_incremental, IncrementalDiagnosisCache},
     doctor::unpack_and_verify_fast,
     simulate::{simulate_document, SimulateRequest},
@@ -306,34 +305,6 @@ fn main() {
     assert_eq!(second.len(), 200);
     println!(
         "uimori_asset_hashes_warm (100MB, 200 assets): {:>8.2} ms",
-        t.elapsed().as_secs_f64() * 1000.0
-    );
-
-    let queries: Vec<String> = vec![
-        "hair_long",
-        "ponytails",
-        "blue_eyes_sparkling",
-        "school_uniforms",
-        "maids_dress",
-        "cat_ears_tail",
-        "knight_armors",
-        "holding_swords",
-        "smiling_girls",
-        "white_wings",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    let _ = search_tags("long_hair", None, 10);
-    let t = Instant::now();
-    for _ in 0..5 {
-        for q in &queries {
-            let _ = search_tags(q, None, 10);
-        }
-        let _ = validate_tags(&queries);
-    }
-    println!(
-        "danbooru_fuzzy_50x_search+validate: {:>8.2} ms",
         t.elapsed().as_secs_f64() * 1000.0
     );
 

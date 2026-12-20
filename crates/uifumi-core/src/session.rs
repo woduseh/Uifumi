@@ -1,15 +1,13 @@
 use crate::{
     assets::{
-        analyze_asset_wizard, apply_asset_wizard_in_doc, delete_workspace_asset,
-        import_asset_bytes_with_options, import_asset_files_with_options, list_workspace_assets,
-        stage_rename, stage_webp, UploadedAssetBytes,
+        delete_workspace_asset, import_asset_bytes_with_options, import_asset_files_with_options,
+        list_workspace_assets, stage_rename, stage_webp, UploadedAssetBytes,
     },
     codec_charx::has_png_card_chunk,
-    danbooru::search_tags,
     diagnose::diagnose_document,
     diff::diff_targets,
     doctor::{unpack_and_verify_fast, verify_archive_roundtrip, verify_workspace_roundtrip},
-    refactor::rename_variable_in_doc,
+    refactor::{rename_variable_in_doc_scoped, RenameScope},
     simulate::{simulate_document, simulate_single_regex, SimulateRequest},
     store::WorkspaceStore,
     test_runner::run_document_tests,
@@ -227,6 +225,9 @@ pub struct RenameVarParams {
     pub old_name: String,
     #[cfg_attr(not(test), serde(alias = "new_name"))]
     pub new_name: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub scope: Option<RenameScope>,
 }
 
 #[derive(Deserialize)]
@@ -310,13 +311,6 @@ pub struct ManageAssetsParams {
     pub workspace_dir: String,
     pub action: String,
     #[serde(default)]
-    #[cfg_attr(test, ts(optional))]
-    pub target: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(not(test), serde(alias = "custom_block"))]
-    #[cfg_attr(test, ts(optional))]
-    pub custom_block: Option<String>,
-    #[serde(default)]
     #[cfg_attr(not(test), serde(alias = "source_paths"))]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub source_paths: Vec<String>,
@@ -341,20 +335,6 @@ pub struct ManageAssetsParams {
     #[cfg_attr(not(test), serde(alias = "new_name"))]
     #[cfg_attr(test, ts(optional))]
     pub new_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct DanbooruParams {
-    #[serde(default)]
-    pub query: String,
-    #[serde(default)]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub category: Option<String>,
-    #[serde(default = "default_danbooru_limit")]
-    #[cfg_attr(test, ts(as = "Option<usize>", optional))]
-    pub limit: usize,
 }
 
 #[derive(Deserialize)]
@@ -415,17 +395,12 @@ pub enum RpcRequest {
     SimulateWorkspace(SimulateParams),
     RunWorkspaceTests(RunTestsParams),
     ManageAssets(ManageAssetsParams),
-    SearchDanbooru(DanbooruParams),
     InspectDroppedPath(InspectPathParams),
     OpenInOs(OpenInOsParams),
 }
 
 fn default_user_name() -> String {
     "User".into()
-}
-
-fn default_danbooru_limit() -> usize {
-    25
 }
 
 fn collect_resolved_paths(doc: &WorkspaceDocument) -> Vec<ResolvedFilePath> {
@@ -731,11 +706,13 @@ impl StudioSession {
                 ))
             }
             RpcRequest::RenameVariable(p) => {
+                let scope = p.scope.unwrap_or_default();
                 let (report, doc, written) =
                     self.store
                         .mutate_doc_with_cas(&p.workspace_dir, |_ws, doc| {
-                            let rep = rename_variable_in_doc(doc, &p.old_name, &p.new_name)
-                                .map_err(|e| e.to_string())?;
+                            let rep =
+                                rename_variable_in_doc_scoped(doc, &p.old_name, &p.new_name, scope)
+                                    .map_err(|e| e.to_string())?;
                             let should_save = rep.occurrences > 0;
                             Ok((rep, should_save))
                         })?;
@@ -845,15 +822,6 @@ impl StudioSession {
                         .map_err(|e| e.to_string())?,
                     ))
                 }),
-                "analyze_wizard" => self.store.with_read_lock(&p.workspace_dir, || {
-                    Ok(DispatchOutcome::ok(
-                        serde_json::to_value(
-                            analyze_asset_wizard(Path::new(&p.workspace_dir))
-                                .map_err(|e| e.to_string())?,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    ))
-                }),
                 "optimize_webp" => {
                     let ((report, pending), doc, mut written) =
                         self.store
@@ -869,25 +837,6 @@ impl StudioSession {
                         written.push(new_p.clone());
                     }
                     let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
-                    attach_document(&mut val, Some(doc));
-                    Ok(DispatchOutcome {
-                        value: val,
-                        opened_workspace: None,
-                        self_written_paths: written,
-                    })
-                }
-                "apply_wizard" => {
-                    let target = p.target.as_deref().unwrap_or("global_note").to_string();
-                    let custom = p.custom_block.clone();
-                    let (block, doc, written) =
-                        self.store
-                            .mutate_doc_with_cas(&p.workspace_dir, |ws, doc| {
-                                let block =
-                                    apply_asset_wizard_in_doc(ws, doc, &target, custom.as_deref())
-                                        .map_err(|e| e.to_string())?;
-                                Ok((block, true))
-                            })?;
-                    let mut val = json!({ "block": block });
                     attach_document(&mut val, Some(doc));
                     Ok(DispatchOutcome {
                         value: val,
@@ -981,12 +930,6 @@ impl StudioSession {
                 }
                 other => Err(format!("지원하지 않는 에셋 작업입니다: {other}")),
             },
-            RpcRequest::SearchDanbooru(p) => {
-                let hits = search_tags(&p.query, p.category.as_deref(), p.limit);
-                Ok(DispatchOutcome::ok(
-                    serde_json::to_value(hits).map_err(|e| e.to_string())?,
-                ))
-            }
             RpcRequest::InspectDroppedPath(p) => {
                 Ok(DispatchOutcome::ok(inspect_dropped_path(&p.path)))
             }

@@ -672,6 +672,7 @@ export function LorebookStudio({
               value={active.content}
               onChange={(val) => updateActive({ content: val })}
               prose
+              filePath={activeFile}
               varReferences={varReferences}
               diagnostics={activeDiags}
               focusLine={activeFocusLine}

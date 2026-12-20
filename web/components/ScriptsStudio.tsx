@@ -1,11 +1,4 @@
-import {
-  ArrowDown,
-  ArrowUp,
-  GripVertical,
-  Plus,
-  SplitSquareHorizontal,
-  Trash2,
-} from 'lucide-react';
+import { ArrowDown, ArrowUp, GripVertical, Plus, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useResizablePane } from '../hooks/useResizablePane';
 import { filterFindingsForFile } from '../lib/cm-diagnostics';
@@ -110,19 +103,17 @@ export function ScriptsStudio({
       ? { line: focusRequest.line, nonce: focusRequest.nonce }
       : null;
 
-  const addLuaTrigger = (shareCurrentTrigger: boolean) => {
+  const addLuaTrigger = () => {
     const uid = crypto.randomUUID().slice(0, 8);
-    const current = doc.lua_triggers[selectedLua];
     const nextIdx = doc.lua_triggers.length;
-    const triggerId =
-      shareCurrentTrigger && current ? current.trigger_id || current.id : `trig_${uid}`;
+    const triggerId = `trig_${uid}`;
     const next: LuaTriggerItem = {
       id: `lua_${uid}`,
       file_path: '',
-      name: shareCurrentTrigger ? `section_${nextIdx + 1}` : `trigger_${nextIdx + 1}`,
-      event: shareCurrentTrigger && current ? current.event : 'start',
+      name: `trigger_${nextIdx + 1}`,
+      event: 'start',
       trigger_id: triggerId,
-      low_level_access: shareCurrentTrigger && current ? current.low_level_access : false,
+      low_level_access: false,
       content: '',
     };
     onChange((prev) => ({
@@ -321,27 +312,15 @@ export function ScriptsStudio({
             </div>
           )}
           {subTab === 'lua' ? (
-            <div className="master-toolbar-row">
-              <button
-                type="button"
-                className="btn-subtle btn-grow"
-                onClick={() => addLuaTrigger(false)}
-              >
-                <Plus size={15} />
-                <span>Lua 트리거</span>
-              </button>
-              {activeLua && (
-                <button
-                  type="button"
-                  className="btn-subtle"
-                  title="현재 트리거에 코드 섹션 분할 추가"
-                  onClick={() => addLuaTrigger(true)}
-                >
-                  <SplitSquareHorizontal size={14} />
-                  <span>섹션</span>
-                </button>
-              )}
-            </div>
+            <button
+              type="button"
+              className="btn-subtle"
+              style={{ width: '100%' }}
+              onClick={addLuaTrigger}
+            >
+              <Plus size={15} />
+              <span>Lua 트리거 추가</span>
+            </button>
           ) : (
             <button
               type="button"
@@ -534,8 +513,11 @@ export function ScriptsStudio({
               key={`${doc.workspace_dir}:lua:${activeLua.id || activeLua.file_path || selectedLua}`}
               doc={doc}
               activeLua={activeLua}
+              filePath={activeLuaFile}
               diagnostics={luaDiags}
               focusLine={luaFocusLine}
+              varReferences={varReferences}
+              onJumpFile={onJumpFile}
               onUpdate={updateActiveLua}
             />
           ) : (

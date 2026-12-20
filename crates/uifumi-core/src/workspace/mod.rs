@@ -45,6 +45,7 @@ pub use pack::{
     build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, pack_from_dir,
     pack_to_bytes, summarize,
 };
+pub(crate) use pack::collect_risum_asset_plan;
 pub use slug::sanitize_slug;
 pub(crate) use slug::write_atomic;
 pub use triggers::rebuild_triggers;
@@ -535,28 +536,11 @@ mod tests {
     }
 
     #[test]
-    fn charx_uimori_illustration_profiles_roundtrip_preserves_sibling_extensions_and_cleans_removal() {
+    fn uimori_extensions_passthrough_via_raw_sidecar_and_legacy_disk_overlay_still_packs() {
         let stage = tempfile::tempdir().unwrap();
-        let dir = stage.path().join("bot_with_sibling");
-        let profiles = json!([
-            {
-                "id": "prof_aria",
-                "name": "Aria",
-                "aliases": ["아리아"],
-                "baseAppearance": "1girl, silver hair, violet eyes",
-                "defaultOutfitKey": "academy",
-                "outfits": {
-                    "academy": {
-                        "label": "아카데미 교복",
-                        "hair": "silver long hair, side braid",
-                        "top": "navy blazer, white shirt, purple ribbon",
-                        "bottom": "pleated plaid skirt",
-                        "legwear": "black thighhighs",
-                        "shoes": "brown loafers"
-                    }
-                }
-            }
-        ]);
+        let dir = stage.path().join("bot_passthrough");
+        let profiles = json!([{ "id": "prof_aria", "name": "Aria" }]);
+        let guide = json!({ "instructions": "존댓말 유지" });
 
         let charx_bytes = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
             card: json!({
@@ -571,7 +555,7 @@ mod tests {
                         "risuai": { "defaultVariables": "affection=0\n" },
                         "uimori": {
                             "illustrationProfiles": profiles,
-                            "translationGuide": "아리아는 정중한 존댓말을 유지한다."
+                            "translationGuide": guide
                         }
                     }
                 }
@@ -585,30 +569,8 @@ mod tests {
         .unwrap();
 
         unpack_bytes_to_dir("charx", "aria", &charx_bytes, &dir).unwrap();
-
-        let profiles_path = dir.join("illustration-profiles.json");
-        assert!(profiles_path.is_file(), "illustration-profiles.json must be created");
-        let disk_raw = fs::read_to_string(&profiles_path).unwrap();
-        assert!(disk_raw.ends_with('\n'), "pretty JSON must end with trailing newline");
-        let disk_parsed: Value = serde_json::from_str(&disk_raw).unwrap();
-        assert_eq!(disk_parsed, profiles);
-
-        let raw = read_raw_sidecar(&dir);
-        assert!(raw.present_keys.contains("card.uimori.illustrationProfiles"));
-        let residual_uimori = raw
-            .card
-            .as_ref()
-            .and_then(|c| c.pointer("/data/extensions/uimori"))
-            .and_then(|v| v.as_object())
-            .expect("uimori object must remain when sibling keys exist");
-        assert!(
-            !residual_uimori.contains_key("illustrationProfiles"),
-            "promoted illustrationProfiles must be stripped from residual"
-        );
-        assert_eq!(
-            residual_uimori.get("translationGuide"),
-            Some(&json!("아리아는 정중한 존댓말을 유지한다."))
-        );
+        assert!(!dir.join("illustration-profiles.json").exists());
+        assert!(!dir.join("translation-guide.json").exists());
 
         let (_, _, repacked_bytes) = pack_to_bytes(&dir).unwrap();
         let reparsed = crate::codec_charx::parse_charx_bytes(&repacked_bytes).unwrap();
@@ -618,7 +580,7 @@ mod tests {
         );
         assert_eq!(
             reparsed.card.pointer("/data/extensions/uimori/translationGuide"),
-            Some(&json!("아리아는 정중한 존댓말을 유지한다."))
+            Some(&guide)
         );
 
         let doctor_rep =
@@ -626,222 +588,70 @@ mod tests {
                 .unwrap();
         assert!(doctor_rep.ok, "doctor drifts: {:?}", doctor_rep.drifts);
 
-        fs::remove_file(&profiles_path).unwrap();
-        let (_, _, repacked_after_delete) = pack_to_bytes(&dir).unwrap();
-        let reparsed_del = crate::codec_charx::parse_charx_bytes(&repacked_after_delete).unwrap();
-        assert!(
-            reparsed_del
-                .card
-                .pointer("/data/extensions/uimori/illustrationProfiles")
-                .is_none()
-        );
-        assert_eq!(
-            reparsed_del.card.pointer("/data/extensions/uimori/translationGuide"),
-            Some(&json!("아리아는 정중한 존댓말을 유지한다."))
-        );
-
-        let solo_dir = stage.path().join("bot_solo_uimori");
-        let solo_bytes = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
-            card: json!({
-                "spec": "chara_card_v3",
-                "spec_version": "3.0",
-                "data": {
-                    "name": "SoloBot",
-                    "description": "",
-                    "first_mes": "Hi",
-                    "extensions": {
-                        "uimori": {
-                            "illustrationProfiles": profiles
-                        }
-                    }
-                }
-            }),
-            module_json: None,
-            risum_assets: vec![],
-            assets: vec![],
-            x_meta: std::collections::BTreeMap::new(),
-            extra_entries: vec![],
-        })
-        .unwrap();
-        unpack_bytes_to_dir("charx", "solo", &solo_bytes, &solo_dir).unwrap();
-        let solo_raw = read_raw_sidecar(&solo_dir);
-        assert!(
-            solo_raw
-                .card
-                .as_ref()
-                .and_then(|c| c.pointer("/data/extensions/uimori"))
-                .is_none(),
-            "empty uimori object must be removed from residual"
-        );
-        fs::remove_file(solo_dir.join("illustration-profiles.json")).unwrap();
-        let (_, _, solo_repacked) = pack_to_bytes(&solo_dir).unwrap();
-        let solo_parsed = crate::codec_charx::parse_charx_bytes(&solo_repacked).unwrap();
-        assert!(
-            solo_parsed.card.pointer("/data/extensions/uimori").is_none(),
-            "empty uimori object must stay absent after deleting illustration-profiles.json"
-        );
-    }
-
-    #[test]
-    fn dropping_illustration_profiles_into_fresh_charx_workspace_embeds_on_pack_and_validates_array() {
-        let stage = tempfile::tempdir().unwrap();
-        let dir = stage.path().join("fresh_bot");
-        let out_charx = stage.path().join("fresh_bot.charx");
-
-        let init_doc = init_workspace(&dir, ArtifactKind::Charx, "FreshBot").unwrap();
-        assert!(init_doc.illustration_profiles.is_none());
-        assert!(!dir.join("illustration-profiles.json").exists());
-
-        let exported_profiles = json!([
-            {
-                "id": "p_1",
-                "name": "FreshBot",
-                "baseAppearance": "1girl, short black hair",
-                "outfits": {
-                    "casual": {
-                        "hair": "short bob",
-                        "top": "hoodie",
-                        "bottom": "denim shorts",
-                        "legwear": "ankle socks",
-                        "shoes": "sneakers"
-                    }
-                }
-            }
-        ]);
+        // Legacy unpacked workspace with top-level illustration-profiles.json / translation-guide.json
+        // must still overlay cleanly into .charx / .risum on pack.
+        let legacy_dir = stage.path().join("legacy_overlay");
+        init_workspace(&legacy_dir, ArtifactKind::Charx, "LegacyOverlay").unwrap();
         fs::write(
-            dir.join("illustration-profiles.json"),
-            serde_json::to_string_pretty(&exported_profiles).unwrap() + "\n",
+            legacy_dir.join("illustration-profiles.json"),
+            serde_json::to_string_pretty(&profiles).unwrap() + "\n",
         )
         .unwrap();
-
-        let (_, _, mem_bytes) = pack_to_bytes(&dir).unwrap();
-        let mem_parsed = crate::codec_charx::parse_charx_bytes(&mem_bytes).unwrap();
+        fs::write(
+            legacy_dir.join("translation-guide.json"),
+            serde_json::to_string_pretty(&guide).unwrap() + "\n",
+        )
+        .unwrap();
+        let (_, _, legacy_packed) = pack_to_bytes(&legacy_dir).unwrap();
+        let legacy_parsed = crate::codec_charx::parse_charx_bytes(&legacy_packed).unwrap();
         assert_eq!(
-            mem_parsed.card.pointer("/data/extensions/uimori/illustrationProfiles"),
-            Some(&exported_profiles)
+            legacy_parsed.card.pointer("/data/extensions/uimori/illustrationProfiles"),
+            Some(&profiles)
         );
-
-        pack_from_dir(&dir, &out_charx).unwrap();
-        let file_parsed =
-            crate::codec_charx::parse_charx_bytes(&fs::read(&out_charx).unwrap()).unwrap();
         assert_eq!(
-            file_parsed.card.pointer("/data/extensions/uimori/illustrationProfiles"),
-            Some(&exported_profiles)
-        );
-
-        let ws_rt = crate::doctor::verify_workspace_roundtrip(&dir).unwrap();
-        assert!(ws_rt.ok, "workspace roundtrip drifts: {:?}", ws_rt.drifts);
-
-        fs::write(dir.join("illustration-profiles.json"), r#"{"not":"an_array"}"#).unwrap();
-        let non_arr_err = load_workspace(&dir).unwrap_err().to_string();
-        assert!(
-            non_arr_err.contains("illustration-profiles.json"),
-            "expected file context in error, got: {non_arr_err}"
-        );
-
-        fs::write(dir.join("illustration-profiles.json"), "[broken json").unwrap();
-        let syntax_err = load_workspace(&dir).unwrap_err().to_string();
-        assert!(
-            syntax_err.contains("illustration-profiles.json"),
-            "expected file context in syntax error, got: {syntax_err}"
+            legacy_parsed.card.pointer("/data/extensions/uimori/translationGuide"),
+            Some(&guide)
         );
     }
 
     #[test]
-    fn external_illustration_profiles_created_after_baseline_is_preserved_across_incremental_save() {
+    fn charx_optional_scenario_personality_and_unsplit_lua_banners_roundtrip() {
         let stage = tempfile::tempdir().unwrap();
-        let dir = stage.path();
-        init_workspace(dir, ArtifactKind::Charx, "IncrementalBot").unwrap();
+        let empty_ws = stage.path().join("empty_charx");
+        init_workspace(&empty_ws, ArtifactKind::Charx, "PlainBot").unwrap();
+        assert!(!empty_ws.join("scenario.md").exists());
+        assert!(!empty_ws.join("personality.md").exists());
 
-        let loaded = load_workspace(dir).unwrap();
-        assert!(loaded.illustration_profiles.is_none());
-        let baseline = materialize_workspace_files(&loaded).unwrap();
-        assert!(!baseline.contains_key("illustration-profiles.json"));
-
-        let external_profiles = json!([
-            {
-                "id": "uibeni_exported",
-                "name": "IncrementalBot",
-                "baseAppearance": "1girl, twin drills"
-            }
-        ]);
-        let profiles_path = dir.join("illustration-profiles.json");
-        let external_raw = serde_json::to_string_pretty(&external_profiles).unwrap() + "\n";
-        fs::write(&profiles_path, &external_raw).unwrap();
-
-        let mut gui_doc = loaded.clone();
-        assert!(gui_doc.illustration_profiles.is_none());
-        gui_doc.first_message = "GUI updated greeting".into();
-
-        let report = save_workspace_incremental(dir, Some(&baseline), &gui_doc).unwrap();
-        assert_eq!(report.written, vec!["first-message.md".to_string()]);
-        assert!(report.deleted.is_empty());
-        assert!(report.conflicts.is_empty());
-        assert!(
-            profiles_path.is_file(),
-            "externally created illustration-profiles.json must not be deleted"
-        );
-        assert_eq!(fs::read_to_string(&profiles_path).unwrap(), external_raw);
-
-        let reloaded_partial = reload_workspace_paths(
-            dir,
-            &report.document,
-            &["illustration-profiles.json".to_string()],
-        )
-        .unwrap();
-        assert_eq!(
-            reloaded_partial.illustration_profiles,
-            Some(external_profiles.as_array().unwrap().clone())
-        );
-
-        let reloaded_full = load_workspace(dir).unwrap();
-        assert_eq!(reloaded_full.first_message, "GUI updated greeting");
-        assert_eq!(
-            reloaded_full.illustration_profiles,
-            Some(external_profiles.as_array().unwrap().clone())
-        );
-    }
-
-    #[test]
-    fn charx_and_risum_uimori_translation_guide_and_profiles_roundtrip_and_cleanup() {
-        let stage = tempfile::tempdir().unwrap();
-        let guide = json!({
-            "instructions": "존댓말과 고유 호칭을 유지한다.",
-            "terms": [
-                { "source": "Vela", "target": "벨라", "note": "소속사명" }
-            ]
-        });
-        let profiles = json!([
-            {
-                "id": "mod_char",
-                "name": "Aria",
-                "gender": "girl",
-                "appearance": "silver hair, violet eyes",
-                "referenceCrop": { "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5 }
-            }
-        ]);
-
-        // 1. Charx (bot / persona) with both translationGuide and illustrationProfiles
-        let charx_dir = stage.path().join("charx_ext");
+        let banner_lua = "-- ===== Init =====\nlocal x = 1\n\n-- ===== Run =====\nsetChatVar(id, 'x', tostring(x))\n";
         let charx_bytes = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
             card: json!({
                 "spec": "chara_card_v3",
                 "spec_version": "3.0",
                 "data": {
-                    "name": "GuideChar",
-                    "description": "Persona or bot body",
-                    "first_mes": "",
-                    "character_book": { "entries": [] },
-                    "extensions": {
-                        "risuai": {},
-                        "uimori": {
-                            "illustrationProfiles": profiles,
-                            "translationGuide": guide
-                        }
-                    }
+                    "name": "StoryBot",
+                    "description": "Main desc",
+                    "personality": "Sharp and witty",
+                    "scenario": "Rainy neon station",
+                    "first_mes": "Welcome."
                 }
             }),
-            module_json: None,
+            module_json: Some(json!({
+                "type": "risuModule",
+                "module": {
+                    "name": "StoryBot Module",
+                    "description": "Module for StoryBot",
+                    "id": crate::codec_charx::deterministic_module_id("StoryBot"),
+                    "lorebook": [],
+                    "regex": [],
+                    "assets": [],
+                    "trigger": [{
+                        "comment": "MainHook",
+                        "type": "start",
+                        "conditions": [],
+                        "effect": [{ "type": "triggerlua", "code": banner_lua }]
+                    }]
+                }
+            })),
             risum_assets: vec![],
             assets: vec![],
             x_meta: std::collections::BTreeMap::new(),
@@ -849,136 +659,27 @@ mod tests {
         })
         .unwrap();
 
-        unpack_bytes_to_dir("charx", "guide_char", &charx_bytes, &charx_dir).unwrap();
-        assert!(charx_dir.join("translation-guide.json").is_file());
-        assert!(charx_dir.join("illustration-profiles.json").is_file());
+        let ws = stage.path().join("story_ws");
+        unpack_bytes_to_dir("charx", "story", &charx_bytes, &ws).unwrap();
+        assert_eq!(fs::read_to_string(ws.join("personality.md")).unwrap(), "Sharp and witty");
+        assert_eq!(fs::read_to_string(ws.join("scenario.md")).unwrap(), "Rainy neon station");
 
-        let charx_raw = read_raw_sidecar(&charx_dir);
-        assert!(charx_raw.present_keys.contains("card.uimori.translationGuide"));
-        assert!(charx_raw.present_keys.contains("card.uimori.illustrationProfiles"));
-        assert!(
-            charx_raw
-                .card
-                .as_ref()
-                .and_then(|c| c.pointer("/data/extensions/uimori"))
-                .is_none(),
-            "empty uimori object must be pruned from residual"
-        );
+        let mut loaded = load_workspace(&ws).unwrap();
+        assert_eq!(loaded.lua_triggers.len(), 1, "Lua banner comments must not split trigger into multiple files");
+        assert_eq!(loaded.lua_triggers[0].content, banner_lua);
 
-        let (_, _, charx_repacked) = pack_to_bytes(&charx_dir).unwrap();
-        let charx_reparsed = crate::codec_charx::parse_charx_bytes(&charx_repacked).unwrap();
-        assert_eq!(
-            charx_reparsed.card.pointer("/data/extensions/uimori/translationGuide"),
-            Some(&guide)
-        );
-        assert_eq!(
-            charx_reparsed.card.pointer("/data/extensions/uimori/illustrationProfiles"),
-            Some(&profiles)
-        );
-        let charx_doc_rep =
-            crate::doctor::verify_archive_bytes_roundtrip("charx", "guide.charx", &charx_bytes)
+        let doc_rep =
+            crate::doctor::verify_archive_bytes_roundtrip("charx", "story.charx", &charx_bytes)
                 .unwrap();
-        assert!(charx_doc_rep.ok, "charx doctor drifts: {:?}", charx_doc_rep.drifts);
+        assert!(doc_rep.ok, "drifts: {:?}", doc_rep.drifts);
 
-        fs::remove_file(charx_dir.join("translation-guide.json")).unwrap();
-        let (_, _, charx_after_del) = pack_to_bytes(&charx_dir).unwrap();
-        let charx_reparsed_del = crate::codec_charx::parse_charx_bytes(&charx_after_del).unwrap();
-        assert!(
-            charx_reparsed_del
-                .card
-                .pointer("/data/extensions/uimori/translationGuide")
-                .is_none()
-        );
-        assert_eq!(
-            charx_reparsed_del.card.pointer("/data/extensions/uimori/illustrationProfiles"),
-            Some(&profiles)
-        );
-
-        // 2. Risum (module) with both translationGuide and illustrationProfiles
-        let risum_dir = stage.path().join("risum_ext");
-        let risum_bytes = crate::codec_risum::build_risum(
-            &json!({
-                "type": "risuModule",
-                "module": {
-                    "name": "GuideModule",
-                    "description": "Module with uimori extensions",
-                    "id": "mod_guide_1",
-                    "lorebook": [],
-                    "regex": [],
-                    "trigger": [],
-                    "assets": [],
-                    "extensions": {
-                        "uimori": {
-                            "illustrationProfiles": profiles,
-                            "translationGuide": guide
-                        }
-                    }
-                }
-            }),
-            &[],
-        )
-        .unwrap();
-
-        unpack_bytes_to_dir("risum", "guide_mod", &risum_bytes, &risum_dir).unwrap();
-        assert!(risum_dir.join("translation-guide.json").is_file());
-        assert!(risum_dir.join("illustration-profiles.json").is_file());
-
-        let risum_raw = read_raw_sidecar(&risum_dir);
-        assert!(risum_raw.present_keys.contains("risum.uimori.translationGuide"));
-        assert!(risum_raw.present_keys.contains("risum.uimori.illustrationProfiles"));
-        assert!(
-            risum_raw
-                .module_json
-                .as_ref()
-                .and_then(|m| m.pointer("/module/extensions"))
-                .is_none(),
-            "empty module.extensions must be pruned from residual"
-        );
-
-        let (_, _, risum_repacked) = pack_to_bytes(&risum_dir).unwrap();
-        let risum_reparsed = crate::codec_risum::parse_risum(&risum_repacked)
-            .unwrap()
-            .module_json;
-        assert_eq!(
-            risum_reparsed.pointer("/module/extensions/uimori/translationGuide"),
-            Some(&guide)
-        );
-        assert_eq!(
-            risum_reparsed.pointer("/module/extensions/uimori/illustrationProfiles"),
-            Some(&profiles)
-        );
-        let risum_doc_rep =
-            crate::doctor::verify_archive_bytes_roundtrip("risum", "guide.risum", &risum_bytes)
-                .unwrap();
-        assert!(risum_doc_rep.ok, "risum doctor drifts: {:?}", risum_doc_rep.drifts);
-
-        fs::remove_file(risum_dir.join("translation-guide.json")).unwrap();
-        fs::remove_file(risum_dir.join("illustration-profiles.json")).unwrap();
-        let (_, _, risum_after_del) = pack_to_bytes(&risum_dir).unwrap();
-        let risum_reparsed_del = crate::codec_risum::parse_risum(&risum_after_del)
-            .unwrap()
-            .module_json;
-        assert!(risum_reparsed_del.pointer("/module/extensions").is_none());
-
-        // 3. Dropping translation-guide.json into fresh Risum embeds on pack & rejects non-object
-        let fresh_mod = stage.path().join("fresh_mod");
-        init_workspace(&fresh_mod, ArtifactKind::Risum, "FreshMod").unwrap();
-        fs::write(
-            fresh_mod.join("translation-guide.json"),
-            serde_json::to_string_pretty(&guide).unwrap() + "\n",
-        )
-        .unwrap();
-        let (_, _, packed_fresh) = pack_to_bytes(&fresh_mod).unwrap();
-        let parsed_fresh = crate::codec_risum::parse_risum(&packed_fresh)
-            .unwrap()
-            .module_json;
-        assert_eq!(
-            parsed_fresh.pointer("/module/extensions/uimori/translationGuide"),
-            Some(&guide)
-        );
-        fs::write(fresh_mod.join("translation-guide.json"), "[]\n").unwrap();
-        let err = load_workspace(&fresh_mod).unwrap_err().to_string();
-        assert!(err.contains("translation-guide.json"), "got: {err}");
+        loaded.scenario.clear();
+        save_workspace(&ws, &loaded).unwrap();
+        assert!(!ws.join("scenario.md").exists(), "cleared scenario.md must be removed");
+        let (_, _, repacked) = pack_to_bytes(&ws).unwrap();
+        let reparsed = crate::codec_charx::parse_charx_bytes(&repacked).unwrap();
+        assert_eq!(reparsed.card.pointer("/data/scenario"), Some(&json!("")));
+        assert_eq!(reparsed.card.pointer("/data/personality"), Some(&json!("Sharp and witty")));
     }
 
     #[test]

@@ -56,6 +56,10 @@ struct LocalLoreEntry {
     content: String,
     #[serde(default)]
     always_active: bool,
+    #[serde(default)]
+    insert_order: Option<i64>,
+    #[serde(default)]
+    use_regex: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +185,33 @@ fn parse_local_lore_entries(raw: Option<&String>) -> Vec<LocalLoreEntry> {
         .unwrap_or_default()
 }
 
+pub(crate) fn parse_local_lorebook_items(
+    raw: Option<&String>,
+) -> Vec<crate::workspace::LorebookItem> {
+    parse_local_lore_entries(raw)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, local)| crate::workspace::LorebookItem {
+            id: format!("local_lore_{idx}"),
+            file_path: format!("local:{}", local.comment),
+            comment: local.comment,
+            keys: local.key,
+            content: local.content,
+            insert_order: local.insert_order.unwrap_or(100),
+            always_active: local.always_active,
+            use_regex: local.use_regex,
+            mode: if local.always_active {
+                "constant".into()
+            } else {
+                "normal".into()
+            },
+            probability: 100,
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .collect()
+}
+
 fn collect_readable_lore(st: &LuaHostState) -> Vec<ReadableLoreBook> {
     let mut merged: Vec<ReadableLoreBook> = st
         .lorebook
@@ -204,10 +235,10 @@ fn collect_readable_lore(st: &LuaHostState) -> Vec<ReadableLoreBook> {
             key: local.key,
             secondkey: String::new(),
             content: local.content,
-            insertorder: 100,
+            insertorder: local.insert_order.unwrap_or(100),
             always_active: local.always_active,
             selective: false,
-            use_regex: false,
+            use_regex: local.use_regex,
             mode: if local.always_active {
                 "constant".into()
             } else {
@@ -414,6 +445,8 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                 let content: String = raw_content.chars().take(20_000).collect();
                 let mut key = name.clone();
                 let mut always_active = false;
+                let mut insert_order = None;
+                let mut use_regex = false;
                 if let Some(opts) = options {
                     if let Ok(keys_tbl) = opts.get::<Table>("keys") {
                         let mut parts = Vec::new();
@@ -426,6 +459,11 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                     }
                     always_active = opts.get::<bool>("alwaysActive").unwrap_or(false)
                         || opts.get::<bool>("constant").unwrap_or(false);
+                    insert_order = opts
+                        .get::<i64>("insertOrder")
+                        .or_else(|_| opts.get::<i64>("insertorder"))
+                        .ok();
+                    use_regex = opts.get::<bool>("useRegex").unwrap_or(false);
                 }
                 let mut list = parse_local_lore_entries(g.vars.get(LOCAL_LORE_VAR_KEY));
                 let next_entry = LocalLoreEntry {
@@ -433,6 +471,8 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                     key,
                     content,
                     always_active,
+                    insert_order,
+                    use_regex,
                 };
                 if let Some(existing) = list.iter_mut().find(|item| item.comment == name) {
                     *existing = next_entry;

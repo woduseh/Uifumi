@@ -99,15 +99,39 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
     let prompts = load_prompts_dir(workspace_dir)?;
     let card = raw.card.as_ref().and_then(|c| c.get("data"));
     let assets = scan_assets_with_card(workspace_dir, card)?;
-    let illustration_profiles = load_illustration_profiles_file(workspace_dir)?;
-    let translation_guide = load_translation_guide_file(workspace_dir)?;
+    let scenario = if kind == ArtifactKind::Charx {
+        let p = workspace_dir.join("scenario.md");
+        if p.is_file() {
+            read_text_opt(&p)?
+        } else {
+            card.and_then(|c| c.get("scenario"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into()
+        }
+    } else {
+        String::new()
+    };
+    let personality = if kind == ArtifactKind::Charx {
+        let p = workspace_dir.join("personality.md");
+        if p.is_file() {
+            read_text_opt(&p)?
+        } else {
+            card.and_then(|c| c.get("personality"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into()
+        }
+    } else {
+        String::new()
+    };
 
     Ok(WorkspaceDocument {
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
         kind,
         manifest,
-        scenario: card.and_then(|c| c.get("scenario")).and_then(Value::as_str).unwrap_or_default().into(),
-        personality: card.and_then(|c| c.get("personality")).and_then(Value::as_str).unwrap_or_default().into(),
+        scenario,
+        personality,
         description,
         first_message,
         global_note,
@@ -123,8 +147,6 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
         trigger_scripts,
         prompts,
         assets,
-        illustration_profiles,
-        translation_guide,
     })
 }
 
@@ -214,14 +236,14 @@ pub fn reload_workspace_paths(
                 next.background_html =
                     read_text_opt(&workspace_dir.join("styles").join("background.html"))?;
             }
+            "scenario.md" if next.kind == ArtifactKind::Charx => {
+                next.scenario = read_text_opt(&workspace_dir.join("scenario.md"))?;
+            }
+            "personality.md" if next.kind == ArtifactKind::Charx => {
+                next.personality = read_text_opt(&workspace_dir.join("personality.md"))?;
+            }
             "scripts/triggers.json" => {
                 next.trigger_scripts = load_triggers_file(workspace_dir)?;
-            }
-            "illustration-profiles.json" => {
-                next.illustration_profiles = load_illustration_profiles_file(workspace_dir)?;
-            }
-            "translation-guide.json" => {
-                next.translation_guide = load_translation_guide_file(workspace_dir)?;
             }
             p if p.starts_with("assets/") || p == "assets" => {
                 reload_assets = true;
@@ -768,44 +790,6 @@ fn load_triggers_file(workspace_dir: &Path) -> Result<Vec<Value>> {
         Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw)
             .map_err(|e| with_file_context(e.into(), "scripts/triggers.json")),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn load_illustration_profiles_file(workspace_dir: &Path) -> Result<Option<Vec<Value>>> {
-    let path = workspace_dir.join("illustration-profiles.json");
-    match fs::read_to_string(&path) {
-        Ok(raw) => {
-            let trimmed = raw.trim_start_matches('\u{feff}');
-            let parsed: Value = serde_json::from_str(trimmed)
-                .map_err(|e| with_file_context(e.into(), "illustration-profiles.json"))?;
-            match parsed {
-                Value::Array(arr) => Ok(Some(arr)),
-                _ => Err(UifumiError::Format(
-                    "illustration-profiles.json: 최상위 값은 JSON 배열(Array)이어야 합니다.".into(),
-                )),
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn load_translation_guide_file(workspace_dir: &Path) -> Result<Option<Value>> {
-    let path = workspace_dir.join("translation-guide.json");
-    match fs::read_to_string(&path) {
-        Ok(raw) => {
-            let trimmed = raw.trim_start_matches('\u{feff}');
-            let parsed: Value = serde_json::from_str(trimmed)
-                .map_err(|e| with_file_context(e.into(), "translation-guide.json"))?;
-            match parsed {
-                Value::Object(_) => Ok(Some(parsed)),
-                _ => Err(UifumiError::Format(
-                    "translation-guide.json: 최상위 값은 JSON 객체(Object)이어야 합니다.".into(),
-                )),
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
 }

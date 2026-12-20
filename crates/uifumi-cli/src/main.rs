@@ -1,6 +1,5 @@
 mod mcp;
 mod serve;
-mod uimori_env;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -20,14 +19,15 @@ use uifumi_core::{
     doctor::{
         format_roundtrip_report_text, verify_targets_roundtrip_parallel,
     },
-    refactor::rename_workspace_variable,
+    ops::{execute_diagnose_op, execute_unpack_op, UnpackOpRequest},
+    refactor::{rename_workspace_variable_scoped, RenameScope},
     simulate::{simulate_workspace, SimChatMessage, SimulateRequest},
     test_runner::{format_test_report_text, run_workspace_tests},
     uimori::{
-        list_uimori_library, push_to_uimori, push_to_uimori_as_new, UimoriPushRequest,
+        list_uimori_library, push_to_uimori, push_to_uimori_as_new, resolve_uimori_token,
+        resolve_uimori_url, UimoriPushRequest,
     },
     watcher::{canonical_or_raw, normalize_rel},
-    ops::{execute_unpack_op, UnpackOpRequest},
     workspace::pack_from_dir,
 };
 
@@ -304,6 +304,9 @@ enum Commands {
         old_name: String,
         /// 새 변수명
         new_name: String,
+        /// 대상 변수 스코프 (all | chat | temp | toggle)
+        #[arg(long, default_value = "all")]
+        scope: String,
         #[arg(long, hide = true)]
         json: bool,
     },
@@ -409,7 +412,7 @@ enum Commands {
         #[arg(long, hide = true)]
         json: bool,
     },
-    /// 7개 도메인 도구를 제공하는 MCP stdio 서버를 실행합니다.
+    /// 6개 도메인 도구를 제공하는 MCP stdio 서버를 실행합니다.
     Mcp,
     /// 웹 스튜디오 개발용 로컬 루프백 HTTP 브리지를 실행합니다.
     Serve {
@@ -578,9 +581,7 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
 }
 
 fn write_workspace(req: UnpackOpRequest) -> Result<(), String> {
-    let result = execute_unpack_op(req, |url, tok, env| {
-        (uimori_env::resolve_uimori_url(url), uimori_env::resolve_uimori_token(tok, env))
-    })?;
+    let result = execute_unpack_op(req)?;
     print_json!(&result)
 }
 
@@ -800,12 +801,7 @@ fn main() -> ExitCode {
                 only_issues,
                 ..Default::default()
             };
-            uifumi_core::ops::execute_diagnose_op_with_auth(req, |u, tok, env| {
-                (
-                    uimori_env::resolve_uimori_url(u),
-                    uimori_env::resolve_uimori_token(tok, env),
-                )
-            })
+            execute_diagnose_op(req)
             .and_then(|val| {
                 if json {
                     print_json!(&val)?;
@@ -967,8 +963,12 @@ fn main() -> ExitCode {
             workspace_dir,
             old_name,
             new_name,
+            scope,
             ..
-        } => rename_workspace_variable(&workspace_dir, &old_name, &new_name)
+        } => RenameScope::from_str_opt(Some(&scope))
+            .and_then(|parsed_scope| {
+                rename_workspace_variable_scoped(&workspace_dir, &old_name, &new_name, parsed_scope)
+            })
             .map_err(|e| e.to_string())
             .and_then(|report| {
                 if !report.updated_files.is_empty() {
@@ -1021,8 +1021,8 @@ fn main() -> ExitCode {
             kind,
             ..
         } => {
-            let base_url = uimori_env::resolve_uimori_url(url.as_deref());
-            let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
+            let base_url = resolve_uimori_url(url.as_deref());
+            let token = resolve_uimori_token(None, Some(&token_env));
             let req = UimoriPushRequest {
                 base_url,
                 access_token: token,
@@ -1054,8 +1054,8 @@ fn main() -> ExitCode {
             kind,
             ..
         } => {
-            let base_url = uimori_env::resolve_uimori_url(url.as_deref());
-            let token = uimori_env::resolve_uimori_token(None, Some(&token_env));
+            let base_url = resolve_uimori_url(url.as_deref());
+            let token = resolve_uimori_token(None, Some(&token_env));
             list_uimori_library(&base_url, token.as_deref())
                 .map_err(|e| e.to_string())
                 .and_then(|mut items| {

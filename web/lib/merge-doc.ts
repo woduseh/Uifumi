@@ -4,6 +4,8 @@ import type { RootTextField, WorkspaceDocument } from './types';
 const ROOT_FIELD_LABELS: Record<RootTextField, string> = {
   description: '설명',
   first_message: '첫 메시지',
+  scenario: '시나리오',
+  personality: '성격',
   global_note: '글로벌 노트',
   creator_notes: '제작자 노트',
   example_message: '예시 대화',
@@ -121,8 +123,6 @@ export function mergeExternalWorkspace(
     updatedLabels.push('에셋');
   }
 
-  const mergedIllustrationProfiles = mergeScalar('illustration_profiles', '삽화 프로필');
-  const mergedTranslationGuide = mergeScalar('translation_guide', '번역 가이드');
   const mergedRootFields = {} as Record<RootTextFieldKey, string>;
   for (const [field, key] of Object.entries(ROOT_FIELD_KEYS) as Array<
     [RootTextField, RootTextFieldKey]
@@ -182,10 +182,6 @@ export function mergeExternalWorkspace(
       conflicts,
     ),
     assets: disk.assets,
-    ...(mergedIllustrationProfiles !== undefined
-      ? { illustration_profiles: mergedIllustrationProfiles }
-      : {}),
-    ...(mergedTranslationGuide !== undefined ? { translation_guide: mergedTranslationGuide } : {}),
   };
 
   return { merged, updatedLabels, conflicts };
@@ -291,12 +287,6 @@ export function mergeAcceptedDiskPaths(
   }
   if (accepted.has('scripts/triggers.json')) {
     next.trigger_scripts = disk.trigger_scripts;
-  }
-  if (accepted.has('illustration-profiles.json')) {
-    next.illustration_profiles = disk.illustration_profiles;
-  }
-  if (accepted.has('translation-guide.json')) {
-    next.translation_guide = disk.translation_guide;
   }
 
   next.greetings = mergeAcceptedArray(

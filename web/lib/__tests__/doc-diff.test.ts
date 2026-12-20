@@ -39,6 +39,8 @@ function makeDoc(): WorkspaceDocument {
     manifest: { name: 'Bot', tags: [] },
     description: 'desc',
     first_message: 'hello',
+    scenario: '',
+    personality: '',
     global_note: '',
     creator_notes: '',
     example_message: '',
@@ -90,34 +92,6 @@ describe('doc-diff', () => {
     ]);
     expect(patched.lorebook[1].file_path).toBe('lorebook/B.md');
     expect(patched.lorebook[0]).toBe(prev.lorebook[0]);
-  });
-
-  it('emits set_illustration_profiles patch when illustration_profiles changes', () => {
-    const prev = makeDoc();
-    const profiles = [{ id: 'p1', name: 'Bot' }];
-    const added: WorkspaceDocument = { ...prev, illustration_profiles: profiles };
-    expect(computeWorkspacePatches(prev, added)).toEqual([
-      { op: 'set_illustration_profiles', illustration_profiles: profiles },
-    ]);
-
-    const cleared: WorkspaceDocument = { ...added, illustration_profiles: undefined };
-    expect(computeWorkspacePatches(added, cleared)).toEqual([
-      { op: 'set_illustration_profiles', illustration_profiles: undefined },
-    ]);
-  });
-
-  it('emits set_translation_guide patch when translation_guide changes', () => {
-    const prev = makeDoc();
-    const guide = { instructions: '존댓말 유지', terms: [{ source: 'Vela', target: '벨라' }] };
-    const added: WorkspaceDocument = { ...prev, translation_guide: guide };
-    expect(computeWorkspacePatches(prev, added)).toEqual([
-      { op: 'set_translation_guide', translation_guide: guide },
-    ]);
-
-    const cleared: WorkspaceDocument = { ...added, translation_guide: undefined };
-    expect(computeWorkspacePatches(added, cleared)).toEqual([
-      { op: 'set_translation_guide', translation_guide: undefined },
-    ]);
   });
 
   it('emits set_root_field patch for every RootTextField variant', () => {

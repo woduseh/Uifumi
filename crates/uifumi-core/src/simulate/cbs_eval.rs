@@ -184,6 +184,44 @@ fn eval_dice_expr(spec: &str, seed: u64, counter: &mut u64) -> i64 {
     total
 }
 
+fn eval_rollp_expr(spec: &str, seed: u64, char_name: &str, chat_len: usize) -> String {
+    let trimmed = spec.trim();
+    let (num, sides) = if let Some((l, r)) = trimmed.split_once(['d', 'D']) {
+        let n = if l.trim().is_empty() {
+            Some(1i64)
+        } else {
+            l.trim().parse::<i64>().ok()
+        };
+        let s = if r.trim().is_empty() {
+            Some(6i64)
+        } else {
+            r.trim().parse::<i64>().ok()
+        };
+        match (n, s) {
+            (Some(n), Some(s)) if n >= 1 && s >= 1 => (n.min(1_000) as u64, s.min(100_000) as u64),
+            _ => return "NaN".into(),
+        }
+    } else {
+        match trimmed.parse::<i64>() {
+            Ok(s) if s >= 1 => (1u64, s.min(100_000) as u64),
+            _ => return "NaN".into(),
+        }
+    };
+
+    let mut base_hash: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
+    for &b in char_name.as_bytes() {
+        base_hash ^= b as u64;
+        base_hash = base_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut total = 0i64;
+    for i in 0..num {
+        let cid = (chat_len as u64).wrapping_add(i.wrapping_mul(15));
+        let h = splitmix64(base_hash ^ cid.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        total += (h % sides + 1) as i64;
+    }
+    total.to_string()
+}
+
 fn json_val_to_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -814,6 +852,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     "dec" | ":" => out.push(':'),
                     ";" => out.push(';'),
                     "slot" => out.push_str(&ctx.default_slot),
+                    "rollp" | "rollpick" => out.push('1'),
                     "lastmessage" => {
                         if !ctx.env.current_message.is_empty() {
                             out.push_str(ctx.env.current_message);
@@ -1103,6 +1142,13 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     let spec = eval_segment(text, &segments[1], ctx);
                     let val = eval_dice_expr(&spec, ctx.env.seed, ctx.env.call_counter);
                     out.push_str(&val.to_string());
+                }
+                "rollp" | "rollpick" => {
+                    let spec = eval_segment(text, &segments[1], ctx);
+                    let chat_len = ctx.env.chat_history.len()
+                        + usize::from(!ctx.env.current_message.is_empty());
+                    let val = eval_rollp_expr(&spec, ctx.env.seed, ctx.env.char_name, chat_len);
+                    out.push_str(&val);
                 }
                 "randint" if segments.len() >= 3 => {
                     let a = to_f64(&eval_segment(text, &segments[1], ctx))

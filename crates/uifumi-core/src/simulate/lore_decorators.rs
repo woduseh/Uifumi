@@ -271,6 +271,7 @@ pub(crate) fn parse_lore_decorators(content: &str) -> ParsedLoreDecorators {
                 decorators.no_recursive_search = true;
                 false
             }
+            "indicator" => false,
             _ => {
                 unknown.push((idx + 1, name.to_string()));
                 true

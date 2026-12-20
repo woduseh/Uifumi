@@ -128,8 +128,6 @@ pub fn init_workspace(
         trigger_scripts: Vec::new(),
         prompts,
         assets: Vec::new(),
-        illustration_profiles: None,
-        translation_guide: None,
     };
 
     let raw = RawSidecar {
@@ -304,6 +302,9 @@ fn unpack_charx_metadata(
         })
         .unwrap_or_default();
 
+    let mut parsed_lore = parse_risu_lore_entries(&lore_raw);
+    let lore_hints = super::mappers::extract_lore_roundtrip_hints(&mut parsed_lore);
+
     let mut residual_card = card.clone();
     let mut residual_module = module_json.cloned();
     let mut present_keys = BTreeSet::new();
@@ -326,6 +327,7 @@ fn unpack_charx_metadata(
             .collect(),
         risum_asset_map: Vec::new(),
         charx_risum_assets_b64: risum_assets.iter().map(|b| B64.encode(b)).collect(),
+        lore_hints,
     };
     write_raw_sidecar(target_dir, &raw)?;
 
@@ -436,24 +438,12 @@ fn unpack_charx_metadata(
             .unwrap_or("")
             .to_string(),
         greetings: alt_greetings,
-        lorebook: parse_risu_lore_entries(&lore_raw),
+        lorebook: parsed_lore,
         lua_triggers,
         regex_scripts: parse_regex_entries(&regex_raw),
         trigger_scripts: skeleton_triggers,
         prompts: Vec::new(),
         assets: Vec::new(),
-        illustration_profiles: data
-            .get("extensions")
-            .and_then(|v| v.get("uimori"))
-            .and_then(|v| v.get("illustrationProfiles"))
-            .and_then(|v| v.as_array())
-            .cloned(),
-        translation_guide: data
-            .get("extensions")
-            .and_then(|v| v.get("uimori"))
-            .and_then(|v| v.get("translationGuide"))
-            .filter(|v| v.is_object())
-            .cloned(),
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;
@@ -615,16 +605,6 @@ fn unpack_risum_metadata(
     let mut present_keys = BTreeSet::new();
     strip_promoted_risum(&mut residual_module, &mut present_keys);
 
-    let raw = RawSidecar {
-        residual_version: RESIDUAL_FORMAT_VERSION,
-        kind: Some(ArtifactKind::Risum),
-        module_json: Some(residual_module),
-        present_keys,
-        risum_asset_map,
-        ..Default::default()
-    };
-    write_raw_sidecar(target_dir, &raw)?;
-
     let triggers = mod_obj
         .get("trigger")
         .and_then(|v| v.as_array())
@@ -636,11 +616,24 @@ fn unpack_risum_metadata(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let mut parsed_lore = parse_risu_lore_entries(&lore_raw);
+    let lore_hints = super::mappers::extract_lore_roundtrip_hints(&mut parsed_lore);
     let regex_raw = mod_obj
         .get("regex")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+
+    let raw = RawSidecar {
+        residual_version: RESIDUAL_FORMAT_VERSION,
+        kind: Some(ArtifactKind::Risum),
+        module_json: Some(residual_module),
+        present_keys,
+        risum_asset_map,
+        lore_hints,
+        ..Default::default()
+    };
+    write_raw_sidecar(target_dir, &raw)?;
 
     let manifest = WorkspaceManifest {
         format_version: Some(WORKSPACE_FORMAT_VERSION),
@@ -690,24 +683,12 @@ fn unpack_risum_metadata(
             .unwrap_or("")
             .to_string(),
         greetings: Vec::new(),
-        lorebook: parse_risu_lore_entries(&lore_raw),
+        lorebook: parsed_lore,
         lua_triggers,
         regex_scripts: parse_regex_entries(&regex_raw),
         trigger_scripts: skeleton_triggers,
         prompts: Vec::new(),
         assets: Vec::new(),
-        illustration_profiles: mod_obj
-            .get("extensions")
-            .and_then(|v| v.get("uimori"))
-            .and_then(|v| v.get("illustrationProfiles"))
-            .and_then(|v| v.as_array())
-            .cloned(),
-        translation_guide: mod_obj
-            .get("extensions")
-            .and_then(|v| v.get("uimori"))
-            .and_then(|v| v.get("translationGuide"))
-            .filter(|v| v.is_object())
-            .cloned(),
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;
@@ -889,8 +870,6 @@ pub(crate) fn unpack_risup_archive(
         trigger_scripts: Vec::new(),
         prompts: parse_prompt_blocks(&prompts_raw),
         assets: Vec::new(),
-        illustration_profiles: None,
-        translation_guide: None,
     };
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;

@@ -39,11 +39,76 @@ pub(crate) fn read_raw_bytes(workspace_dir: &Path) -> Result<Option<Vec<u8>>> {
     read_disk_file(&workspace_dir.join(".uifumi").join("raw.json"))
 }
 
-pub(crate) fn load_raw_sidecar(workspace_dir: &Path) -> Result<RawSidecar> {
-    match read_raw_bytes(workspace_dir)? {
-        Some(raw) => Ok(serde_json::from_slice(&raw)?),
-        None => Ok(RawSidecar::default()),
+fn overlay_legacy_uimori_files(workspace_dir: &Path, raw: &mut RawSidecar) {
+    let profiles: Option<Value> = fs::read_to_string(workspace_dir.join("illustration-profiles.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+        .filter(Value::is_array);
+    let guide: Option<Value> = fs::read_to_string(workspace_dir.join("translation-guide.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+        .filter(Value::is_object);
+    if profiles.is_none() && guide.is_none() {
+        return;
     }
+
+    let kind = raw.kind.unwrap_or(ArtifactKind::Charx);
+    let container_opt = match kind {
+        ArtifactKind::Charx => {
+            let card = raw
+                .card
+                .get_or_insert_with(|| serde_json::json!({ "spec": "chara_card_v3", "spec_version": "3.0", "data": {} }));
+            card.as_object_mut().and_then(|root| {
+                root.entry("data")
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+            })
+        }
+        ArtifactKind::Risum => {
+            let mod_val = raw
+                .module_json
+                .get_or_insert_with(|| serde_json::json!({ "type": "risuModule", "module": {} }));
+            if mod_val.get("module").is_some() {
+                mod_val.get_mut("module").and_then(Value::as_object_mut)
+            } else {
+                mod_val.as_object_mut()
+            }
+        }
+        ArtifactKind::Risup => None,
+    };
+
+    if let Some(container) = container_opt {
+        let exts = container
+            .entry("extensions".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !exts.is_object() {
+            *exts = serde_json::json!({});
+        }
+        let uimori = exts
+            .as_object_mut()
+            .unwrap()
+            .entry("uimori".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !uimori.is_object() {
+            *uimori = serde_json::json!({});
+        }
+        let uobj = uimori.as_object_mut().unwrap();
+        if let Some(p) = profiles {
+            uobj.insert("illustrationProfiles".into(), p);
+        }
+        if let Some(g) = guide {
+            uobj.insert("translationGuide".into(), g);
+        }
+    }
+}
+
+pub(crate) fn load_raw_sidecar(workspace_dir: &Path) -> Result<RawSidecar> {
+    let mut sidecar = match read_raw_bytes(workspace_dir)? {
+        Some(raw) => serde_json::from_slice(&raw)?,
+        None => RawSidecar::default(),
+    };
+    overlay_legacy_uimori_files(workspace_dir, &mut sidecar);
+    Ok(sidecar)
 }
 
 pub fn read_raw_sidecar(workspace_dir: &Path) -> RawSidecar {
@@ -93,6 +158,8 @@ fn materialize_selected(
     }
     if is_char {
         text("first-message.md", |d| &d.first_message, true);
+        text("scenario.md", |d| &d.scenario, false);
+        text("personality.md", |d| &d.personality, false);
         text("creator-notes.md", |d| &d.creator_notes, false);
         text("example-message.md", |d| &d.example_message, false);
     }
@@ -151,21 +218,6 @@ fn materialize_selected(
         )?;
     }
 
-    if peer.is_none_or(|p| p.illustration_profiles != normalized.illustration_profiles) {
-        if let Some(ref profiles) = normalized.illustration_profiles {
-            let mut json_text = serde_json::to_string_pretty(profiles)?;
-            json_text.push('\n');
-            files.insert("illustration-profiles.json".into(), json_text.into_bytes());
-        }
-    }
-    if peer.is_none_or(|p| p.translation_guide != normalized.translation_guide) {
-        if let Some(ref guide) = normalized.translation_guide {
-            let mut json_text = serde_json::to_string_pretty(guide)?;
-            json_text.push('\n');
-            files.insert("translation-guide.json".into(), json_text.into_bytes());
-        }
-    }
-
     Ok(files)
 }
 
@@ -205,6 +257,8 @@ fn collect_managed_disk_files(workspace_dir: &Path) -> BTreeMap<String, Vec<u8>>
         "uifumi.yaml",
         "description.md",
         "first-message.md",
+        "scenario.md",
+        "personality.md",
         "main-prompt.md",
         "jailbreak.md",
         "global-note.md",
@@ -214,8 +268,6 @@ fn collect_managed_disk_files(workspace_dir: &Path) -> BTreeMap<String, Vec<u8>>
         "toggles.txt",
         "styles/background.html",
         "scripts/triggers.json",
-        "illustration-profiles.json",
-        "translation-guide.json",
     ];
     for rel in root_files {
         let p = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));

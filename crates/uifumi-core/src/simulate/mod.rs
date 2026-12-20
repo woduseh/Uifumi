@@ -256,43 +256,11 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 pub(crate) fn parse_default_vars(raw: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim();
-            if !key.is_empty() {
-                map.insert(key.to_string(), v.trim().to_string());
-            }
-        }
-    }
-    map
+    crate::diagnose_rules::parse_risu_variables(raw)
 }
 
 pub(crate) fn parse_default_toggles(raw: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('=') {
-            continue;
-        }
-        if let Some((k, rest)) = trimmed.split_once('=') {
-            let key = k.trim();
-            if key.is_empty() {
-                continue;
-            }
-            let default_val = if rest.ends_with("=text") || rest.ends_with("=textarea") {
-                String::new()
-            } else {
-                "0".to_string()
-            };
-            map.insert(key.to_string(), default_val);
-        }
-    }
-    map
+    crate::diagnose_rules::parse_risu_default_toggles(raw)
 }
 
 const REGEX_CACHE_MAX_ENTRIES: usize = 512;
@@ -307,6 +275,13 @@ impl CompiledRegex {
         match self {
             CompiledRegex::Fast(re) => re.is_match(text),
             CompiledRegex::Fancy(re) => re.is_match(text).unwrap_or(false),
+        }
+    }
+
+    pub(crate) fn first_match<'t>(&self, text: &'t str) -> Option<&'t str> {
+        match self {
+            CompiledRegex::Fast(re) => re.find(text).map(|m| m.as_str()),
+            CompiledRegex::Fancy(re) => re.find(text).ok().flatten().map(|m| m.as_str()),
         }
     }
 
@@ -404,7 +379,13 @@ pub(crate) fn parse_lore_regex_spec(raw: &str) -> (&str, String, bool) {
             if last_slash > 0 {
                 let flags = &trimmed[last_slash + 1..];
                 if flags.chars().all(|c| c.is_ascii_alphabetic()) {
-                    return (&trimmed[1..last_slash], flags.to_string(), true);
+                    let body = &trimmed[1..last_slash];
+                    let pat = if body.starts_with(['?', '*', '+', '{']) {
+                        &trimmed[..last_slash]
+                    } else {
+                        body
+                    };
+                    return (pat, flags.to_string(), true);
                 }
             }
         }
@@ -738,6 +719,45 @@ pub fn replace_all_js_style(re: &fancy_regex::Regex, text: &str, replacement: &s
     replace_js_style(re, text, replacement, true)
 }
 
+fn execute_risu_regex_step(
+    re: &CompiledRegex,
+    current: &str,
+    raw_out: &str,
+    parsed_flag: &crate::diagnose_rules::ParsedRisuRegexFlag,
+) -> String {
+    let replacement = raw_out.replace("$n", "\n").replace("{{data}}", "$&");
+    let move_top = parsed_flag.move_top || replacement.starts_with("@@move_top");
+    let move_bottom = parsed_flag.move_bottom || replacement.starts_with("@@move_bottom");
+    if move_top || move_bottom {
+        let replace_with = replacement
+            .strip_prefix("@@move_top")
+            .or_else(|| replacement.strip_prefix("@@move_bottom"))
+            .map(str::trim_start)
+            .unwrap_or(replacement.as_str());
+        if let Some(matched) = re.first_match(current) {
+            let moved = re.replace_js_style(matched, replace_with, false);
+            let rest = re.replace_js_style(current, "", false);
+            return if move_top {
+                format!("{moved}\n{rest}")
+            } else {
+                format!("{rest}\n{moved}")
+            };
+        }
+        return current.to_string();
+    }
+    if replacement.starts_with("@@emo") || replacement.starts_with("@@inject") {
+        let stripped = replacement
+            .split_once('\n')
+            .map(|(_, r)| r)
+            .unwrap_or("");
+        if stripped.is_empty() {
+            return current.to_string();
+        }
+        return re.replace_js_style(current, stripped, parsed_flag.js_flags.contains('g'));
+    }
+    re.replace_js_style(current, &replacement, parsed_flag.js_flags.contains('g'))
+}
+
 pub fn simulate_single_regex(
     doc: &WorkspaceDocument,
     rule: &RegexItem,
@@ -777,14 +797,15 @@ pub fn simulate_single_regex(
     if rule.in_pattern.is_empty() {
         return Ok(first_pass);
     }
-    let (effective_flag, is_global) = if rule.able_flag {
-        (rule.flag.as_str(), rule.flag.contains('g'))
+    let parsed_flag = crate::diagnose_rules::parse_risu_regex_flag(&rule.flag, rule.able_flag);
+    let in_pat = if parsed_flag.cbs && rule.in_pattern.contains("{{") {
+        expand(&rule.in_pattern)
     } else {
-        ("g", true)
+        rule.in_pattern.clone()
     };
-    let re = compile_cached_regex(&rule.in_pattern, effective_flag)
+    let re = compile_cached_regex(&in_pat, &parsed_flag.js_flags)
         .map_err(|e| format!("정규식 오류: {e}"))?;
-    let replaced = re.replace_js_style(&first_pass, &rule.out_pattern, is_global);
+    let replaced = execute_risu_regex_step(&re, &first_pass, &rule.out_pattern, &parsed_flag);
     Ok(expand(&replaced))
 }
 
@@ -1010,22 +1031,6 @@ fn parse_example_messages(raw: &str, char_name: &str, user_name: &str) -> Vec<(S
     out
 }
 
-fn strip_thoughts_blocks(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("<Thoughts>") {
-        out.push_str(&rest[..start]);
-        if let Some(end_rel) = rest[start + 10..].find("</Thoughts>") {
-            rest = &rest[start + 10 + end_rel + 11..];
-        } else {
-            out.push_str(&rest[start..]);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 fn parse_chatml_messages(rendered: &str) -> Option<Vec<(String, String)>> {
     let trimmed = rendered.trim();
     if !trimmed.starts_with("<|im_start|>") {
@@ -1050,8 +1055,7 @@ fn parse_chatml_messages(rendered: &str) -> Option<Vec<(String, String)>> {
         let norm_role = normalize_prompt_role(raw_role);
         let body_raw = part[skip..].trim();
         let body_no_end = body_raw.strip_suffix("<|im_end|>").unwrap_or(body_raw);
-        let cleaned = strip_thoughts_blocks(body_no_end).trim().to_string();
-        out.push((norm_role.to_string(), cleaned));
+        out.push((norm_role.to_string(), body_no_end.trim().to_string()));
     }
     Some(out)
 }
@@ -1469,12 +1473,21 @@ pub(crate) fn simulate_turn(
         };
 
     let mut active_lore: Vec<ActivatedLore> = Vec::new();
+    let local_lore_owned =
+        crate::lua_eval::parse_local_lorebook_items(vars.get("__uimori_local_lore"));
     let lore_sorted: Vec<&LorebookItem> = {
         let mut v: Vec<&LorebookItem> = doc
             .lorebook
             .iter()
             .filter(|l| l.mode != "folder" && l.enabled != Some(false))
             .collect();
+        for local in &local_lore_owned {
+            if let Some(existing) = v.iter_mut().find(|item| item.comment == local.comment) {
+                *existing = local;
+            } else {
+                v.push(local);
+            }
+        }
         v.sort_by_key(|l| l.insert_order);
         v
     };
@@ -1757,19 +1770,35 @@ pub(crate) fn simulate_turn(
     let mut applied_regex = Vec::new();
     let target_mode = normalize_regex_type(&req.mode);
 
-    for rule in &doc.regex_scripts {
-        let rtype = normalize_regex_type(&rule.regex_type);
-        if rtype == "disabled" || rtype != target_mode || rule.in_pattern.is_empty() {
-            continue;
-        }
-        let (eff_flag, is_global) = if rule.able_flag {
-            (rule.flag.as_str(), rule.flag.contains('g'))
+    let mut candidate_regex: Vec<(usize, &RegexItem, crate::diagnose_rules::ParsedRisuRegexFlag)> =
+        doc.regex_scripts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, rule)| {
+                let rtype = normalize_regex_type(&rule.regex_type);
+                if rtype == "disabled" || rtype != target_mode || rule.in_pattern.is_empty() {
+                    return None;
+                }
+                let parsed =
+                    crate::diagnose_rules::parse_risu_regex_flag(&rule.flag, rule.able_flag);
+                Some((idx, rule, parsed))
+            })
+            .collect();
+    candidate_regex.sort_by(|a, b| b.2.order.cmp(&a.2.order).then_with(|| a.0.cmp(&b.0)));
+
+    for (_, rule, parsed_flag) in candidate_regex {
+        let in_pat = if parsed_flag.cbs && rule.in_pattern.contains("{{") {
+            eval_cbs!(&rule.in_pattern, &mut vars, &mut temp_vars, "")
         } else {
-            ("g", true)
+            rule.in_pattern.clone()
         };
-        if let Ok(re) = compile_cached_regex(&rule.in_pattern, eff_flag) {
-            let replaced = re.replace_js_style(&current, &rule.out_pattern, is_global);
+        if let Ok(re) = compile_cached_regex(&in_pat, &parsed_flag.js_flags) {
+            let mut replaced =
+                execute_risu_regex_step(&re, &current, &rule.out_pattern, &parsed_flag);
             if replaced != current {
+                if replaced.contains("{{") {
+                    replaced = eval_cbs!(&replaced, &mut vars, &mut temp_vars, "");
+                }
                 applied_regex.push(if rule.comment.is_empty() {
                     rule.in_pattern.clone()
                 } else {
@@ -1780,11 +1809,7 @@ pub(crate) fn simulate_turn(
         }
     }
 
-    let after_regex = if !applied_regex.is_empty() && current.contains("{{") {
-        eval_cbs!(&current, &mut vars, &mut temp_vars, "")
-    } else {
-        current
-    };
+    let after_regex = current;
 
     let mut before_char_lore = Vec::new();
     let mut after_char_lore = Vec::new();
@@ -1888,6 +1913,8 @@ pub(crate) fn simulate_turn(
 
     if doc.kind == ArtifactKind::Risup && !doc.prompts.is_empty() {
         let pid = req.prompt_id.as_deref().unwrap_or("");
+        let reuse_first_pass = use_risup_prompts && after_lua == before_text;
+        let mut pb_cursor = 0usize;
         let mut consumed_pt: HashSet<String> = HashSet::new();
         let mut emitted_post_everything = false;
         let all_non_depth_lore = before_char_lore
@@ -1906,6 +1933,13 @@ pub(crate) fn simulate_turn(
             .iter()
             .filter(|p| matches_prompt_filter(p, pid))
         {
+            let cached_pb = if reuse_first_pass {
+                let item = prompt_blocks.get(pb_cursor);
+                pb_cursor += 1;
+                item
+            } else {
+                None
+            };
             let btype = p.block_type.to_ascii_lowercase();
             let role = effective_prompt_role(p);
             let source = p
@@ -1969,7 +2003,11 @@ pub(crate) fn simulate_turn(
                 }
                 "memory" => {
                     if !p.text.is_empty() {
-                        let base = eval_cbs!(&p.text, &mut compile_vars, &mut compile_temp, "");
+                        let base = if let Some(pb) = cached_pb {
+                            pb.rendered_text.clone()
+                        } else {
+                            eval_cbs!(&p.text, &mut compile_vars, &mut compile_temp, "")
+                        };
                         let text = wrap_slot!(&base);
                         push_compiled_msg(&mut compiled_messages, role, source, text);
                     }
@@ -1977,7 +2015,11 @@ pub(crate) fn simulate_turn(
                 "posteverything" => {
                     emitted_post_everything = true;
                     if !p.text.is_empty() {
-                        let base = eval_cbs!(&p.text, &mut compile_vars, &mut compile_temp, "");
+                        let base = if let Some(pb) = cached_pb {
+                            pb.rendered_text.clone()
+                        } else {
+                            eval_cbs!(&p.text, &mut compile_vars, &mut compile_temp, "")
+                        };
                         let text = wrap_slot!(&base);
                         push_compiled_msg(&mut compiled_messages, role, source, text);
                     }
@@ -1992,7 +2034,9 @@ pub(crate) fn simulate_turn(
                     }
                 }
                 "globalnote" => {
-                    let base = if !doc.global_note.is_empty() {
+                    let base = if let Some(pb) = cached_pb.filter(|_| !p.text.is_empty()) {
+                        pb.rendered_text.clone()
+                    } else if !doc.global_note.is_empty() {
                         let expanded = doc.global_note.replace("{{original}}", &p.text);
                         eval_cbs!(&expanded, &mut compile_vars, &mut compile_temp, "")
                     } else if !p.text.is_empty() {
@@ -2005,7 +2049,11 @@ pub(crate) fn simulate_turn(
                 }
                 "chatml" => {
                     if !p.text.is_empty() {
-                        let rendered = eval_cbs!(&p.text, &mut compile_vars, &mut compile_temp, "");
+                        let rendered = if let Some(pb) = cached_pb {
+                            pb.rendered_text.clone()
+                        } else {
+                            eval_cbs!(&p.text, &mut compile_vars, &mut compile_temp, "")
+                        };
                         if let Some(parts) = parse_chatml_messages(&rendered) {
                             for (part_role, part_text) in parts {
                                 push_compiled_msg(&mut compiled_messages, &part_role, source, part_text);
@@ -2016,18 +2064,34 @@ pub(crate) fn simulate_turn(
                     }
                 }
                 _ => {
-                    let effective_src = if matches!(btype.as_str(), "plain" | "jailbreak" | "cot")
-                        && p.type2.as_deref() == Some("globalNote")
-                        && !doc.global_note.is_empty()
-                    {
-                        doc.global_note.replace("{{original}}", &p.text)
+                    if let Some(pb) = cached_pb {
+                        if pb.active && !p.text.is_empty() {
+                            push_compiled_msg(
+                                &mut compiled_messages,
+                                role,
+                                source,
+                                pb.rendered_text.clone(),
+                            );
+                        }
                     } else {
-                        p.text.clone()
-                    };
-                    if !effective_src.is_empty() {
-                        let rendered =
-                            eval_cbs!(&effective_src, &mut compile_vars, &mut compile_temp, "");
-                        push_compiled_msg(&mut compiled_messages, role, source, rendered);
+                        let effective_src =
+                            if matches!(btype.as_str(), "plain" | "jailbreak" | "cot")
+                                && p.type2.as_deref() == Some("globalNote")
+                                && !doc.global_note.is_empty()
+                            {
+                                doc.global_note.replace("{{original}}", &p.text)
+                            } else {
+                                p.text.clone()
+                            };
+                        if !effective_src.is_empty() {
+                            let rendered = eval_cbs!(
+                                &effective_src,
+                                &mut compile_vars,
+                                &mut compile_temp,
+                                ""
+                            );
+                            push_compiled_msg(&mut compiled_messages, role, source, rendered);
+                        }
                     }
                 }
             }
@@ -2158,6 +2222,14 @@ pub(crate) fn simulate_turn(
             );
         }
         push_compiled_msg(&mut compiled_messages, "system", "description", eval_desc);
+        if !doc.personality.trim().is_empty() {
+            let eval_pers = eval_cbs!(&doc.personality, &mut compile_vars, &mut compile_temp, "");
+            push_compiled_msg(&mut compiled_messages, "system", "personality", eval_pers);
+        }
+        if !doc.scenario.trim().is_empty() {
+            let eval_scen = eval_cbs!(&doc.scenario, &mut compile_vars, &mut compile_temp, "");
+            push_compiled_msg(&mut compiled_messages, "system", "scenario", eval_scen);
+        }
         push_compiled_msg(&mut compiled_messages, "system", "persona", eval_persona);
         if !after_char_lore.is_empty() {
             push_compiled_msg(
@@ -2881,7 +2953,7 @@ mod tests {
         assert_eq!(chatml_msgs[0].role, "user");
         assert_eq!(chatml_msgs[0].content, "Ping");
         assert_eq!(chatml_msgs[1].role, "assistant");
-        assert_eq!(chatml_msgs[1].content, "Pong");
+        assert_eq!(chatml_msgs[1].content, "<Thoughts>hidden</Thoughts>Pong");
 
         let ex_msgs: Vec<_> = res
             .compiled_messages
@@ -2980,5 +3052,113 @@ mod tests {
             },
         );
         assert!(!blocked.active_lore.iter().any(|l| l.comment == "EndNote"));
+    }
+
+    #[test]
+    fn risu_regex_order_move_local_lore_rollp_and_single_pass_risup() {
+        let doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            manifest: WorkspaceManifest {
+                name: "Arc".into(),
+                ..Default::default()
+            },
+            personality: "Playful vampire".into(),
+            scenario: "Moonlit street".into(),
+            first_message: "Body {{rollp::2d6}} == {{rollp::2d6}} [HDR:Top]".into(),
+            lorebook: vec![LorebookItem {
+                id: "l_slash".into(),
+                comment: "SlashQuirk".into(),
+                keys: "/?(?:시엘|알퀘이드)/u".into(),
+                use_regex: true,
+                content: "@@indicator phi\nFound heroine".into(),
+                ..Default::default()
+            }],
+            lua_triggers: vec![LuaTriggerItem {
+                id: "t1".into(),
+                name: "boot".into(),
+                event: "input".into(),
+                content: "print('booted')\nupsertLocalLoreBook(id, 'DynamicQuest', 'Slay dragon', { alwaysActive = true }):await()\n".into(),
+                ..Default::default()
+            }],
+            regex_scripts: vec![
+                RegexItem {
+                    id: "r_low".into(),
+                    comment: "low_order".into(),
+                    regex_type: "editinput".into(),
+                    able_flag: true,
+                    flag: "g<order 1>".into(),
+                    in_pattern: r"\[TOP:([^\]]+)\]".into(),
+                    out_pattern: "<header>$1</header>".into(),
+                    ..Default::default()
+                },
+                RegexItem {
+                    id: "r_high".into(),
+                    comment: "high_order_move".into(),
+                    regex_type: "editinput".into(),
+                    able_flag: true,
+                    flag: "g<order 10><move_top>".into(),
+                    in_pattern: r"\s*\[HDR:([^\]]+)\]".into(),
+                    out_pattern: "[TOP:$1]".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let res = simulate_document(
+            &doc,
+            &SimulateRequest {
+                mode: "editinput".into(),
+                message: "알퀘이드 등장".into(),
+                seed: Some(42),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(res.lua_logs, vec!["booted"]);
+        assert_eq!(
+            res.applied_regex,
+            vec!["high_order_move", "low_order"],
+            "higher <order N> must run first"
+        );
+        assert!(res.after_regex.starts_with("<header>Top</header>\nBody "));
+        let body_line = res.after_regex.lines().nth(1).unwrap();
+        let parts: Vec<&str> = body_line
+            .strip_prefix("Body ")
+            .unwrap()
+            .split(" == ")
+            .collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], parts[1], "rollp must be deterministic per turn");
+
+        let lore_names: Vec<&str> = res.active_lore.iter().map(|l| l.comment.as_str()).collect();
+        assert!(lore_names.contains(&"SlashQuirk"));
+        assert!(lore_names.contains(&"DynamicQuest"));
+        assert!(res.compiled_messages.iter().any(|m| m.source == "personality"));
+        assert!(res.compiled_messages.iter().any(|m| m.source == "scenario"));
+
+        // Single-pass .risup prompt evaluation must not execute {{addvar}} or {{roll}} twice.
+        let risup = WorkspaceDocument {
+            kind: ArtifactKind::Risup,
+            variables: "cnt=0\n".into(),
+            prompts: vec![crate::workspace::PromptBlockItem {
+                id: "p1".into(),
+                block_type: "plain".into(),
+                role: Some("system".into()),
+                name: Some("Counter".into()),
+                text: "{{addvar::cnt::1}}Roll={{roll::1d1000}} Cnt={{getvar::cnt}}".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pres = simulate_document(
+            &risup,
+            &SimulateRequest {
+                seed: Some(77),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pres.resolved_variables.get("cnt").map(String::as_str), Some("1"));
+        assert_eq!(pres.prompt_blocks[0].rendered_text, pres.compiled_messages[0].content);
     }
 }

@@ -7,7 +7,6 @@ use full_moon::{
     node::Node,
     visitors::Visitor,
 };
-use regex::{Captures, Regex};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,36 +301,6 @@ fn is_risu_callback_name(name: &str) -> bool {
     )
 }
 
-fn is_blocked_uimori_global(name: &str) -> bool {
-    matches!(
-        name,
-        "request"
-            | "generateImage"
-            | "similarity"
-            | "setName"
-            | "setDescription"
-            | "setCharacterFirstMessage"
-            | "setBackgroundEmbedding"
-    )
-}
-
-fn is_promise_api(name: &str) -> bool {
-    matches!(
-        name,
-        "alertInput"
-            | "alertSelect"
-            | "alertConfirm"
-            | "getTokens"
-            | "hash"
-            | "simpleLLM"
-            | "loadLoreBooks"
-            | "upsertLocalLoreBook"
-            | "getCharacterImage"
-            | "getPersonaImage"
-            | "sleep"
-    )
-}
-
 fn is_editdisplay_forbidden_api(name: &str) -> bool {
     matches!(
         name,
@@ -364,25 +333,6 @@ fn extract_string_arg(source: &str, expr: &Expression) -> Option<String> {
         }
     }
     None
-}
-
-fn extract_single_call_string(source: &str, args: &FunctionArgs) -> Option<String> {
-    match args {
-        FunctionArgs::String(tok) => {
-            let t = tok.token();
-            let s = t.start_position().bytes();
-            let e = t.end_position().bytes();
-            if s < e && e <= source.len() {
-                return unquote_lua_literal(&source[s..e]).map(|(v, _, _)| v);
-            }
-            None
-        }
-        FunctionArgs::Parentheses { arguments, .. } => {
-            let first = arguments.iter().next()?;
-            extract_string_arg(source, first)
-        }
-        _ => None,
-    }
 }
 
 struct EditDisplayNamedFinder<'a> {
@@ -435,79 +385,10 @@ impl Visitor for EditDisplayNamedFinder<'_> {
     }
 }
 
-struct HookReadCollector<'a> {
-    source: &'a str,
-    hooks: HashSet<String>,
-}
-
-impl Visitor for HookReadCollector<'_> {
-    fn visit_function_call(&mut self, call: &FunctionCall) {
-        if let Prefix::Name(tok) = call.prefix() {
-            if tok.token().to_string() == "rawget" {
-                if let Some(Suffix::Call(Call::AnonymousCall(FunctionArgs::Parentheses {
-                    arguments,
-                    ..
-                }))) = call.suffixes().next()
-                {
-                    let mut it = arguments.iter();
-                    if let (Some(Expression::Var(Var::Name(tbl))), Some(key_expr)) =
-                        (it.next(), it.next())
-                    {
-                        if tbl.token().to_string() == "_G" {
-                            if let Some(n) = extract_string_arg(self.source, key_expr) {
-                                if is_risu_callback_name(&n) {
-                                    self.hooks.insert(n);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn visit_var(&mut self, var: &Var) {
-        match var {
-            Var::Name(tok) => {
-                let name = tok.token().to_string();
-                if is_risu_callback_name(&name) {
-                    self.hooks.insert(name);
-                }
-            }
-            Var::Expression(ve) => {
-                if let Prefix::Name(ptok) = ve.prefix() {
-                    if ptok.token().to_string() == "_G" {
-                        if let Some(Suffix::Index(idx)) = ve.suffixes().next() {
-                            match idx {
-                                Index::Dot { name, .. } => {
-                                    let n = name.token().to_string();
-                                    if is_risu_callback_name(&n) {
-                                        self.hooks.insert(n);
-                                    }
-                                }
-                                Index::Brackets { expression, .. } => {
-                                    if let Some(n) = extract_string_arg(self.source, expression) {
-                                        if is_risu_callback_name(&n) {
-                                            self.hooks.insert(n);
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 struct LuaLintAnalyzer<'a> {
     source: &'a str,
     named_edit_display: HashSet<String>,
     scopes: Vec<HashSet<String>>,
-    backed_up_hooks: HashSet<String>,
     edit_display_depth: usize,
     lints: Vec<LuaLint>,
 }
@@ -518,7 +399,6 @@ impl<'a> LuaLintAnalyzer<'a> {
             source,
             named_edit_display,
             scopes: vec![HashSet::new()],
-            backed_up_hooks: HashSet::new(),
             edit_display_depth: 0,
             lints: Vec::new(),
         }
@@ -534,49 +414,20 @@ impl<'a> LuaLintAnalyzer<'a> {
         }
     }
 
-    fn record_hook_reads_in_expr(&mut self, expr: &Expression) {
-        let mut rc = HookReadCollector {
-            source: self.source,
-            hooks: HashSet::new(),
-        };
-        full_moon::visitors::Visit::visit(expr, &mut rc);
-        self.backed_up_hooks.extend(rc.hooks);
-    }
-
     fn pos_of<N: Node>(node: &N) -> (usize, usize) {
         node.start_position()
             .map(|p| (p.line().max(1), p.character().max(1)))
             .unwrap_or((1, 1))
     }
 
-    fn check_global_hook_write(&mut self, hook: &str, line: usize, column: usize) {
-        if !self.backed_up_hooks.contains(hook) {
-            self.lints.push(LuaLint {
-                code: "lua.unchained-global-hook",
-                severity: Severity::Warning,
-                line,
-                column,
-                message: format!(
-                    "전역 훅 '{hook}'을 이전 핸들러 백업 없이 덮어쓰고 있습니다. 다중 모듈 공존을 위해 기존 _G.{hook}을 체이닝하세요."
-                ),
-            });
-        }
-    }
-
-    fn visit_block_scoped(&mut self, block: &Block, is_chunk_root: bool) {
+    fn visit_block_scoped(&mut self, block: &Block) {
         self.scopes.push(HashSet::new());
         for stmt in block.stmts() {
-            self.visit_stmt(stmt, is_chunk_root);
+            self.visit_stmt(stmt);
         }
-        if let Some(last) = block.last_stmt() {
-            match last {
-                LastStmt::Return(ret) => {
-                    for expr in ret.returns() {
-                        self.visit_expr(expr);
-                    }
-                }
-                LastStmt::Break(_) => {}
-                _ => {}
+        if let Some(LastStmt::Return(ret)) = block.last_stmt() {
+            for expr in ret.returns() {
+                self.visit_expr(expr);
             }
         }
         self.scopes.pop();
@@ -593,7 +444,7 @@ impl<'a> LuaLintAnalyzer<'a> {
             self.edit_display_depth += 1;
         }
         for stmt in body.block().stmts() {
-            self.visit_stmt(stmt, false);
+            self.visit_stmt(stmt);
         }
         if let Some(LastStmt::Return(ret)) = body.block().last_stmt() {
             for expr in ret.returns() {
@@ -606,14 +457,11 @@ impl<'a> LuaLintAnalyzer<'a> {
         self.scopes.pop();
     }
 
-    fn visit_stmt(&mut self, stmt: &Stmt, is_chunk_root: bool) {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::LocalAssignment(la) => {
                 let names: Vec<String> = la.names().iter().map(|t| t.token().to_string()).collect();
                 for (idx, expr) in la.expressions().iter().enumerate() {
-                    if is_chunk_root {
-                        self.record_hook_reads_in_expr(expr);
-                    }
                     let is_ed_fn = names
                         .get(idx)
                         .is_some_and(|n| self.named_edit_display.contains(n));
@@ -646,13 +494,6 @@ impl<'a> LuaLintAnalyzer<'a> {
                         .collect();
                     if parts.len() == 1 {
                         is_ed = self.named_edit_display.contains(&parts[0]);
-                        if is_chunk_root && is_risu_callback_name(&parts[0]) && !self.is_local(&parts[0]) {
-                            let (line, col) = Self::pos_of(fd);
-                            self.check_global_hook_write(&parts[0], line, col);
-                        }
-                    } else if parts.len() == 2 && parts[0] == "_G" && is_chunk_root && is_risu_callback_name(&parts[1]) {
-                        let (line, col) = Self::pos_of(fd);
-                        self.check_global_hook_write(&parts[1], line, col);
                     }
                 }
                 self.visit_func_body(fd.body(), is_ed);
@@ -660,9 +501,6 @@ impl<'a> LuaLintAnalyzer<'a> {
             Stmt::Assignment(assign) => {
                 let vars: Vec<&Var> = assign.variables().iter().collect();
                 for (idx, expr) in assign.expressions().iter().enumerate() {
-                    if is_chunk_root {
-                        self.record_hook_reads_in_expr(expr);
-                    }
                     let is_ed_fn = matches!(
                         vars.get(idx),
                         Some(Var::Name(tok)) if self.named_edit_display.contains(&tok.token().to_string())
@@ -682,68 +520,33 @@ impl<'a> LuaLintAnalyzer<'a> {
                             self.visit_suffix(suf);
                         }
                     }
-                    if is_chunk_root {
-                        let target_hook = match var {
-                            Var::Name(tok) => {
-                                let n = tok.token().to_string();
-                                if is_risu_callback_name(&n) && !self.is_local(&n) {
-                                    Some(n)
-                                } else {
-                                    None
-                                }
-                            }
-                            Var::Expression(ve) => match ve.prefix() {
-                                Prefix::Name(ptok) if ptok.token().to_string() == "_G" => {
-                                    let mut sufs = ve.suffixes();
-                                    match (sufs.next(), sufs.next()) {
-                                        (Some(Suffix::Index(Index::Dot { name, .. })), None) => {
-                                            let n = name.token().to_string();
-                                            is_risu_callback_name(&n).then_some(n)
-                                        }
-                                        (
-                                            Some(Suffix::Index(Index::Brackets { expression, .. })),
-                                            None,
-                                        ) => extract_string_arg(self.source, expression)
-                                            .filter(|n| is_risu_callback_name(n)),
-                                        _ => None,
-                                    }
-                                }
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(hook) = target_hook {
-                            let (line, col) = Self::pos_of(assign);
-                            self.check_global_hook_write(&hook, line, col);
-                        }
-                    }
                 }
             }
             Stmt::FunctionCall(call) => self.visit_call(call),
-            Stmt::Do(d) => self.visit_block_scoped(d.block(), false),
+            Stmt::Do(d) => self.visit_block_scoped(d.block()),
             Stmt::While(w) => {
                 self.visit_expr(w.condition());
-                self.visit_block_scoped(w.block(), false);
+                self.visit_block_scoped(w.block());
             }
             Stmt::Repeat(r) => {
                 self.scopes.push(HashSet::new());
                 for s in r.block().stmts() {
-                    self.visit_stmt(s, false);
+                    self.visit_stmt(s);
                 }
                 self.visit_expr(r.until());
                 self.scopes.pop();
             }
             Stmt::If(if_stmt) => {
                 self.visit_expr(if_stmt.condition());
-                self.visit_block_scoped(if_stmt.block(), false);
+                self.visit_block_scoped(if_stmt.block());
                 if let Some(else_ifs) = if_stmt.else_if() {
                     for ei in else_ifs {
                         self.visit_expr(ei.condition());
-                        self.visit_block_scoped(ei.block(), false);
+                        self.visit_block_scoped(ei.block());
                     }
                 }
                 if let Some(else_blk) = if_stmt.else_block() {
-                    self.visit_block_scoped(else_blk, false);
+                    self.visit_block_scoped(else_blk);
                 }
             }
             Stmt::NumericFor(nf) => {
@@ -755,7 +558,7 @@ impl<'a> LuaLintAnalyzer<'a> {
                 self.scopes.push(HashSet::new());
                 self.declare_local(nf.index_variable().token().to_string());
                 for s in nf.block().stmts() {
-                    self.visit_stmt(s, false);
+                    self.visit_stmt(s);
                 }
                 if let Some(LastStmt::Return(ret)) = nf.block().last_stmt() {
                     for expr in ret.returns() {
@@ -773,7 +576,7 @@ impl<'a> LuaLintAnalyzer<'a> {
                     self.declare_local(name.token().to_string());
                 }
                 for s in gf.block().stmts() {
-                    self.visit_stmt(s, false);
+                    self.visit_stmt(s);
                 }
                 if let Some(LastStmt::Return(ret)) = gf.block().last_stmt() {
                     for expr in ret.returns() {
@@ -836,40 +639,6 @@ impl<'a> LuaLintAnalyzer<'a> {
 
             if !shadowed {
                 if let Some(Suffix::Call(Call::AnonymousCall(args))) = sufs.first() {
-                    if is_blocked_uimori_global(&base) {
-                        self.lints.push(LuaLint {
-                            code: "lua.blocked-uimori-api",
-                            severity: Severity::Warning,
-                            line,
-                            column: col,
-                            message: format!(
-                                "'{base}()'는 Uimori Lua 샌드박스에서 차단되어 런타임 오류를 유발합니다."
-                            ),
-                        });
-                    } else if base == "require" {
-                        if let Some(mod_name) = extract_single_call_string(self.source, args) {
-                            if mod_name != "json" {
-                                self.lints.push(LuaLint {
-                                    code: "lua.blocked-uimori-api",
-                                    severity: Severity::Warning,
-                                    line,
-                                    column: col,
-                                    message: format!(
-                                        "Uimori Lua 샌드박스에서는 require(\"json\")만 허용됩니다(현재: \"{mod_name}\")."
-                                    ),
-                                });
-                            }
-                        }
-                    } else if base == "print" {
-                        self.lints.push(LuaLint {
-                            code: "lua.wasm-missing-global",
-                            severity: Severity::Warning,
-                            line,
-                            column: col,
-                            message: "print()는 Uimori WASM Lua 샌드박스에 노출되지 않습니다. 디버그 출력을 제거하세요.".into(),
-                        });
-                    }
-
                     let has_await_suffix = matches!(
                         sufs.get(1),
                         Some(Suffix::Call(Call::MethodCall(mc)))
@@ -882,18 +651,7 @@ impl<'a> LuaLintAnalyzer<'a> {
                             line,
                             column: col,
                             message: format!(
-                                "Uimori는 {base}() 반환값을 __awaitable로 감싸 ':await()'를 허용하지만, 바닐라 RisuAI의 {base}()는 내부적으로 이미 await하므로 ':await()'를 붙이면 오류가 발생합니다."
-                            ),
-                        });
-                    }
-                    if is_promise_api(&base) && !has_await_suffix {
-                        self.lints.push(LuaLint {
-                            code: "lua.missing-await-promise",
-                            severity: Severity::Warning,
-                            line,
-                            column: col,
-                            message: format!(
-                                "{base}()는 Promise를 반환하므로 async() 핸들러 안에서 ':await()'를 붙여 호출하세요."
+                                "바닐라 RisuAI의 {base}()는 내부적으로 이미 await하므로 ':await()'를 붙이면 런타임 오류가 발생합니다."
                             ),
                         });
                     }
@@ -988,11 +746,7 @@ impl Visitor for LuaCallbackDetector {
             return;
         }
         if let Prefix::Name(tok) = call.prefix() {
-            let name = tok.token().to_string();
-            if matches!(
-                name.as_str(),
-                "listenEdit" | "uikobo_chain" | "uikobo_route_button"
-            ) {
+            if tok.token().to_string() == "listenEdit" {
                 self.found = true;
             }
         }
@@ -1121,7 +875,7 @@ fn analyze_lua_detailed_inner(code: &str) -> Result<LuaAnalysisReport, Vec<LuaSy
     ed_finder.visit_ast(&ast);
 
     let mut lint_analyzer = LuaLintAnalyzer::new(code, ed_finder.named_handlers);
-    lint_analyzer.visit_block_scoped(ast.nodes(), true);
+    lint_analyzer.visit_block_scoped(ast.nodes());
 
     Ok(LuaAnalysisReport {
         hits: collector.hits,
@@ -1138,115 +892,84 @@ pub fn analyze_lua(code: &str) -> Result<Vec<LuaVarHit>, Vec<LuaSyntaxError>> {
     analyze_lua_detailed(code).map(|r| r.hits)
 }
 
-pub fn rename_lua_var(code: &str, old_name: &str, new_name: &str) -> (String, usize) {
-    if code.is_empty() {
-        return (String::new(), 0);
+pub fn try_rename_lua_var_scoped(
+    code: &str,
+    old_name: &str,
+    new_name: &str,
+    rename_chat: bool,
+    rename_global: bool,
+) -> Result<(String, usize), Vec<LuaSyntaxError>> {
+    if code.is_empty() || (!rename_chat && !rename_global) {
+        return Ok((code.to_string(), 0));
     }
 
     let old_toggle = format!("toggle_{old_name}");
     let new_toggle = format!("toggle_{new_name}");
 
-    if let Ok(hits) = analyze_lua_vars(code) {
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
-        for hit in hits {
-            let Some((_, open_q, close_q)) =
-                unquote_lua_literal(&code[hit.token_start..hit.token_end])
-            else {
-                continue;
-            };
-            match hit.fn_name.as_str() {
-                "getChatVar" | "setChatVar" | "setChatVarChanged" => {
-                    if hit.raw_key == old_name {
-                        edits.push((
-                            hit.token_start,
-                            hit.token_end,
-                            format!("{open_q}{new_name}{close_q}"),
-                        ));
-                    }
+    let hits =
+        analyze_lua_vars(code).map_err(|errs| errs.iter().map(lua_error_location).collect::<Vec<_>>())?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for hit in hits {
+        let Some((_, open_q, close_q)) =
+            unquote_lua_literal(&code[hit.token_start..hit.token_end])
+        else {
+            continue;
+        };
+        match hit.fn_name.as_str() {
+            "getChatVar" | "setChatVar" | "setChatVarChanged" if rename_chat => {
+                if hit.raw_key == old_name {
+                    edits.push((
+                        hit.token_start,
+                        hit.token_end,
+                        format!("{open_q}{new_name}{close_q}"),
+                    ));
                 }
-                "getGlobalVar" => {
-                    if hit.raw_key == old_name {
-                        edits.push((
-                            hit.token_start,
-                            hit.token_end,
-                            format!("{open_q}{new_name}{close_q}"),
-                        ));
-                    } else if hit.raw_key == old_toggle {
-                        edits.push((
-                            hit.token_start,
-                            hit.token_end,
-                            format!("{open_q}{new_toggle}{close_q}"),
-                        ));
-                    }
-                }
-                "getState" | "setState" | "setStateChanged" => {
-                    if let Some(state_old) = old_name.strip_prefix("__") {
-                        if hit.raw_key == state_old {
-                            let state_new = new_name.strip_prefix("__").unwrap_or(new_name);
-                            edits.push((
-                                hit.token_start,
-                                hit.token_end,
-                                format!("{open_q}{state_new}{close_q}"),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
             }
-        }
-        if edits.is_empty() {
-            return (code.to_string(), 0);
-        }
-        edits.sort_by_key(|e| std::cmp::Reverse(e.0));
-        let mut out = code.to_string();
-        let count = edits.len();
-        for (start, end, rep) in edits {
-            out.replace_range(start..end, &rep);
-        }
-        return (out, count);
-    }
-
-    let esc = regex::escape(old_name);
-    let mut count = 0usize;
-    let Ok(lua_re) = Regex::new(&format!(
-        r#"(\b(?:getChatVar|setChatVar|setChatVarChanged|getGlobalVar)\s*\([^,)]*,\s*['"]){esc}(['"])"#
-    )) else {
-        return (code.to_string(), 0);
-    };
-    let mut out = lua_re
-        .replace_all(code, |caps: &Captures| {
-            count += 1;
-            format!("{}{new_name}{}", &caps[1], &caps[2])
-        })
-        .into_owned();
-
-    if let Ok(toggle_re) = Regex::new(&format!(
-        r#"(\bgetGlobalVar\s*\([^,)]*,\s*['"]){}(['"])"#,
-        regex::escape(&old_toggle)
-    )) {
-        out = toggle_re
-            .replace_all(&out, |caps: &Captures| {
-                count += 1;
-                format!("{}{new_toggle}{}", &caps[1], &caps[2])
-            })
-            .into_owned();
-    }
-
-    if let Some(state_old) = old_name.strip_prefix("__") {
-        let state_new = new_name.strip_prefix("__").unwrap_or(new_name);
-        if let Ok(st_re) = Regex::new(&format!(
-            r#"(\b(?:getState|setState|setStateChanged)\s*\([^,)]*,\s*['"]){}(['"])"#,
-            regex::escape(state_old)
-        )) {
-            out = st_re
-                .replace_all(&out, |caps: &Captures| {
-                    count += 1;
-                    format!("{}{state_new}{}", &caps[1], &caps[2])
-                })
-                .into_owned();
+            "getGlobalVar" if rename_global => {
+                if hit.raw_key == old_name {
+                    edits.push((
+                        hit.token_start,
+                        hit.token_end,
+                        format!("{open_q}{new_name}{close_q}"),
+                    ));
+                } else if hit.raw_key == old_toggle {
+                    edits.push((
+                        hit.token_start,
+                        hit.token_end,
+                        format!("{open_q}{new_toggle}{close_q}"),
+                    ));
+                }
+            }
+            "getState" | "setState" | "setStateChanged" if rename_chat => {
+                if let Some(state_old) = old_name.strip_prefix("__") {
+                    if hit.raw_key == state_old {
+                        let state_new = new_name.strip_prefix("__").unwrap_or(new_name);
+                        edits.push((
+                            hit.token_start,
+                            hit.token_end,
+                            format!("{open_q}{state_new}{close_q}"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    (out, count)
+    if edits.is_empty() {
+        return Ok((code.to_string(), 0));
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut out = code.to_string();
+    let count = edits.len();
+    for (start, end, rep) in edits {
+        out.replace_range(start..end, &rep);
+    }
+    Ok((out, count))
+}
+
+pub fn rename_lua_var(code: &str, old_name: &str, new_name: &str) -> (String, usize) {
+    try_rename_lua_var_scoped(code, old_name, new_name, true, true)
+        .unwrap_or_else(|_| (code.to_string(), 0))
 }
 
 #[cfg(test)]
@@ -1298,7 +1021,7 @@ mod tests {
                 "  elseif k == {i} then\n    local s = 'a' .. 'b' .. 'c' .. 'd' .. 'e' .. tostring({i})\n    setChatVar(id, 'v', s)\n"
             ));
         }
-        script.push_str("  end\nend\nuikobo_chain('onOutput', function(id, data) dispatch(id, 1); return data end)\n");
+        script.push_str("  end\nend\nlistenEdit('editOutput', function(id, data) dispatch(id, 1); return data end)\n");
         assert!(script.len() > 20_000);
 
         let handle = std::thread::Builder::new()
@@ -1314,44 +1037,26 @@ mod tests {
     }
 
     #[test]
-    fn ast_lints_cover_sandbox_shadowing_editdisplay_await_and_hook_chaining() {
-        let shadowed_clean = r#"
-local json = require("json")
-local clock, date = os.time, os.date
-local year = os.date("%Y", clock())
-math.randomseed(os.time())
-log("supported uimori noop log")
-logMain("supported uimori noop logMain")
-local prev_out = _G.onOutput
+    fn ast_lints_cover_vanilla_risu_editdisplay_mutation_and_double_await_without_style_policing() {
+        let clean_vanilla = r#"
+local http = require("http")
+print("debug print is valid in vanilla RisuAI and captured in simulator logs")
+setBackgroundEmbedding(id, "<style>.x{}</style>")
 function onOutput(id)
-  if prev_out then prev_out(id) end
   sleep(id, 50):await()
-  local books = loadLoreBooks(id, 0):await()
   upsertLocalLoreBook(id, "memo", "saved"):await()
-  local img = getCharacterImage(id):await()
-  local pimg = getPersonaImage(id):await()
-  local ok = alertConfirm(
-    id,
-    "Proceed?"
-  ):await()
-  return ok or books or img or pimg
 end
 "#;
-        let clean_rep = analyze_lua_detailed(shadowed_clean).unwrap();
+        let clean_rep = analyze_lua_detailed(clean_vanilla).unwrap();
         assert!(
             clean_rep.lints.is_empty(),
-            "expected zero lints for clean chained/Uimori-supported Lua, got: {:?}",
+            "expected zero lints for valid vanilla RisuAI Lua, got: {:?}",
             clean_rep.lints
         );
 
         let buggy = r#"
-local http = require("http")
-request("https://evil.example")
-print("missing")
 function onStart(id)
   local r = LLM(id, build_prompt(id)):await()
-  alertConfirm(id, "no await")
-  loadLoreBooks(id, 0)
   return r
 end
 local function named_display(id, text)
@@ -1368,33 +1073,9 @@ end))
         let rep = analyze_lua_detailed(buggy).unwrap();
         let codes: Vec<&str> = rep.lints.iter().map(|l| l.code).collect();
         assert_eq!(
-            codes.iter().filter(|&&c| c == "lua.blocked-uimori-api").count(),
-            2,
-            "require(http), request(): {:?}",
-            rep.lints
-        );
-        assert_eq!(
-            codes.iter().filter(|&&c| c == "lua.wasm-missing-global").count(),
-            1,
-            "print(): {:?}",
-            rep.lints
-        );
-        assert_eq!(
-            codes.iter().filter(|&&c| c == "lua.unchained-global-hook").count(),
-            1,
-            "unchained onStart: {:?}",
-            rep.lints
-        );
-        assert_eq!(
             codes.iter().filter(|&&c| c == "lua.double-await-llm").count(),
             1,
             "LLM(id, fn(x)):await(): {:?}",
-            rep.lints
-        );
-        assert_eq!(
-            codes.iter().filter(|&&c| c == "lua.missing-await-promise").count(),
-            2,
-            "alertConfirm + loadLoreBooks without :await(): {:?}",
             rep.lints
         );
         assert_eq!(

@@ -5,6 +5,7 @@ import type {
   DiagnosticFinding,
   LuaTriggerItem,
   SimulateResult,
+  VarLocation,
   WorkspaceDocument,
 } from '../lib/types';
 import { CodeEditor } from './CodeEditor';
@@ -15,23 +16,36 @@ export const LUA_EVENTS = [
   { value: 'output', label: 'AI 출력 (output)' },
   { value: 'input', label: '유저 입력 (input)' },
   { value: 'display', label: '화면 표시 (display)' },
-  { value: 'manual', label: '수동 (manual)' },
   { value: 'request', label: '요청 전처리 (request)' },
+  { value: 'button', label: '버튼 클릭 (button)' },
+  { value: 'form', label: '폼 제출 (form)' },
+  { value: 'manual', label: '수동 (manual)' },
+  { value: 'editdisplay', label: '표시 가공 (editdisplay)' },
+  { value: 'editoutput', label: '출력 가공 (editoutput)' },
+  { value: 'editinput', label: '입력 가공 (editinput)' },
+  { value: 'editprocess', label: '프롬프트 가공 (editprocess)' },
+  { value: 'editrequest', label: '요청 가공 (editrequest)' },
 ] as const;
 
 interface LuaTriggerPaneProps {
   doc: WorkspaceDocument;
   activeLua: LuaTriggerItem;
+  filePath?: string;
   diagnostics?: DiagnosticFinding[];
   focusLine?: { line: number; nonce: number } | null;
+  varReferences?: Record<string, VarLocation[]>;
+  onJumpFile?: (file: string, line?: number) => void;
   onUpdate: (patch: Partial<LuaTriggerItem>) => void;
 }
 
 export function LuaTriggerPane({
   doc,
   activeLua,
+  filePath,
   diagnostics,
   focusLine,
+  varReferences,
+  onJumpFile,
   onUpdate,
 }: LuaTriggerPaneProps) {
   const [luaTestEvent, setLuaTestEvent] = useState('output');
@@ -46,10 +60,18 @@ export function LuaTriggerPane({
     try {
       const modeMap: Record<string, string> = {
         display: 'editdisplay',
+        editdisplay: 'editdisplay',
         output: 'editoutput',
+        editoutput: 'editoutput',
         input: 'editinput',
+        editinput: 'editinput',
         request: 'editprocess',
+        editprocess: 'editprocess',
+        editrequest: 'editprocess',
         start: 'editdisplay',
+        button: 'editdisplay',
+        form: 'editdisplay',
+        manual: 'editdisplay',
       };
       const res = await simulateWorkspace(
         doc.workspace_dir,
@@ -75,7 +97,7 @@ export function LuaTriggerPane({
       <div className="props-panel">
         <div className="props-grid">
           <div className="field-row">
-            <label htmlFor="lua-name">트리거·섹션 이름</label>
+            <label htmlFor="lua-name">트리거 이름</label>
             <input
               id="lua-name"
               className="text-input"
@@ -110,8 +132,11 @@ export function LuaTriggerPane({
         value={activeLua.content}
         onChange={(val) => onUpdate({ content: val })}
         language="lua"
+        filePath={filePath}
+        varReferences={varReferences}
         diagnostics={diagnostics}
         focusLine={focusLine}
+        onJumpFile={onJumpFile}
       />
 
       <div className="lua-tester">
