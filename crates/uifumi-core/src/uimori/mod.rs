@@ -29,6 +29,7 @@ const NATIVE_WORK_FORMAT: &str = "native-work-v1";
 const NATIVE_PERSONA_FORMAT: &str = "native-persona-v1";
 const NATIVE_MODULE_FORMAT: &str = "native-module-v1";
 const NATIVE_CREATIVE_PROGRAM_KIND: &str = "native-semantic";
+const NATIVE_TRANSLATION_PROGRAM_KIND: &str = "native-translation-v1";
 
 pub(super) fn native_content_format(v: &Value) -> Option<&str> {
     v.get("format")
@@ -40,13 +41,15 @@ pub(super) fn is_native_content(v: &Value) -> bool {
     native_content_format(v).is_some()
 }
 
-pub(super) fn is_native_creative_preset(v: &Value) -> bool {
+pub(super) fn native_preset_program_kind(v: &Value) -> Option<&str> {
     v.get("programKind")
         .and_then(Value::as_str)
-        .is_some_and(|k| k == NATIVE_CREATIVE_PROGRAM_KIND)
-        || v.pointer("/program/kind")
-            .and_then(Value::as_str)
-            .is_some_and(|k| k == NATIVE_CREATIVE_PROGRAM_KIND)
+        .or_else(|| v.pointer("/program/kind").and_then(Value::as_str))
+        .filter(|k| matches!(*k, NATIVE_CREATIVE_PROGRAM_KIND | NATIVE_TRANSLATION_PROGRAM_KIND))
+}
+
+pub(super) fn is_native_preset(v: &Value) -> bool {
+    native_preset_program_kind(v).is_some()
 }
 
 pub(super) fn native_content_unsupported_error(target_id: &str, format: &str) -> UifumiError {
@@ -60,9 +63,13 @@ pub(super) fn native_content_unsupported_error(target_id: &str, format: &str) ->
     ))
 }
 
-pub(super) fn native_preset_unsupported_error(target_id: &str) -> UifumiError {
+pub(super) fn native_preset_unsupported_error(target_id: &str, program_kind: &str) -> UifumiError {
+    let label = match program_kind {
+        NATIVE_TRANSLATION_PROGRAM_KIND => "네이티브 번역 프리셋",
+        _ => "네이티브 창작 프리셋",
+    };
     UifumiError::Format(format!(
-        "Uimori 네이티브 창작 프리셋({target_id}, programKind={NATIVE_CREATIVE_PROGRAM_KIND})은 Risu .risup 프리셋이 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch / resource_save)에서 편집해 주세요."
+        "Uimori {label}({target_id}, programKind={program_kind})은 Risu .risup 프리셋이 아니므로 Uifumi에서 가져오거나 동기화할 수 없습니다. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch / resource_save)에서 편집해 주세요."
     ))
 }
 
@@ -86,15 +93,18 @@ fn check_native_pull_rejection(
     let err_code = response_error_code(resp);
     if is_preset {
         if err_code.as_deref() == Some("NATIVE_PRESET_RISUP_UNSUPPORTED") {
-            return Err(native_preset_unsupported_error(target_id));
+            return Err(native_preset_unsupported_error(
+                target_id,
+                NATIVE_CREATIVE_PROGRAM_KIND,
+            ));
         }
         if let Ok(meta_resp) =
             client.get_bytes(&format!("/api/resources/prompt-preset/{target_id}"))
         {
             if (200..300).contains(&meta_resp.status) {
                 if let Ok(meta) = serde_json::from_slice::<Value>(&meta_resp.body) {
-                    if is_native_creative_preset(&meta) {
-                        return Err(native_preset_unsupported_error(target_id));
+                    if let Some(kind) = native_preset_program_kind(&meta) {
+                        return Err(native_preset_unsupported_error(target_id, kind));
                     }
                 }
             }
@@ -358,7 +368,7 @@ pub fn list_uimori_library(
 
     if let Some(presets) = json.get("promptPresets").and_then(|v| v.as_array()) {
         for p in presets {
-            if is_native_creative_preset(p)
+            if is_native_preset(p)
                 || p.get("programKind")
                     .and_then(|v| v.as_str())
                     .is_some_and(|k| k != "risu")
@@ -673,8 +683,8 @@ pub fn preview_push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> 
         let get_resp = client.get_bytes(&remote_path)?;
         let existing = parse_json_or_err(&get_resp, "서재 항목 사전 점검")?;
         if link.resource_kind == "prompt-preset" {
-            if is_native_creative_preset(&existing) {
-                return Err(native_preset_unsupported_error(&link.target_id));
+            if let Some(kind) = native_preset_program_kind(&existing) {
+                return Err(native_preset_unsupported_error(&link.target_id, kind));
             }
             let current_rev =
                 resolve_sync_revision(&link.target_id, req.expected_revision, &existing)?;

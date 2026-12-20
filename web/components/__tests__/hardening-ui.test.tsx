@@ -648,7 +648,9 @@ describe('Studio hardening UI components & hooks', () => {
       root.render(<UimoriPullForm {...props} />);
     });
     expect(container.textContent).toContain('.charx/.risum/.risup');
-    expect(container.textContent).toContain('네이티브 작품·페르소나·모듈·창작 프리셋');
+    expect(container.textContent).toContain(
+      '네이티브 콘텐츠(작품·페르소나·모듈)와 네이티브 프리셋(창작·번역)',
+    );
 
     const loadButton = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('서재 불러오기'),
@@ -684,6 +686,8 @@ describe('Studio hardening UI components & hooks', () => {
     });
     expect(container.textContent).toContain('RisuBot');
     expect(container.textContent).toContain('Risu 항목(.charx/.risum/.risup)만 표시됩니다');
-    expect(container.textContent).toContain('네이티브 작품·페르소나·모듈·창작 프리셋');
+    expect(container.textContent).toContain(
+      '네이티브 콘텐츠(작품·페르소나·모듈)와 네이티브 프리셋(창작·번역)',
+    );
   });
 });

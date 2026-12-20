@@ -17,7 +17,7 @@ const MCP_INSTRUCTIONS: &str = "\
 Uifumi는 RisuAI 아티팩트(.charx/.risum/.risup)를 평문 공방 폴더로 다룹니다.
 - 공방의 마크다운·YAML·Lua·텍스트 파일은 기본 파일 도구로 직접 읽고 수정·추가합니다.
 - 새 파일은 `_order.yaml`을 편집하지 않아도 자동 로드됩니다(순서나 Lua 이벤트·조건 지정 시에만 편집). `.uifumi/raw.json`은 미승격 확장 필드를 자동 보존하므로 직접 수정할 필요가 없습니다.
-- Risu 아카이브 전용이며, Uimori 네이티브 포맷(`native-work-v1`·`native-persona-v1`·`native-module-v1`·`native-semantic`)은 Uimori MCP로 편집합니다.
+- Risu 아카이브 전용이며, Uimori 네이티브 포맷(`native-work-v1`·`native-persona-v1`·`native-module-v1`·`native-semantic`·`native-translation-v1`)은 Uimori MCP로 편집합니다.
 - 모든 경로 인자는 서버 작업 디렉터리와 무관하게 절대 경로를 사용합니다.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,7 +372,7 @@ fn risu_diagnose_tool() -> Value {
                     "enum": ["error", "warning", "info"],
                     "description": "diagnose 결과 findings 심각도 필터"
                 },
-                "section": { "type": "string", "description": "diagnose 결과 findings 섹션 필터 (예: cbs, lua, regex, assets, lorebook)" },
+                "section": { "type": "string", "description": "diagnose 결과 findings 섹션 필터 (예: cbs, lua, regex, lore, assets, variables, toggles, html)" },
                 "limit": { "type": "integer", "description": "diagnose findings 또는 audit warnings 최대 반환 개수 (audit 생략 시 전체 경고 반환)" },
                 "offset": { "type": "integer", "description": "diagnose findings 페이지네이션 시작 오프셋 (기본 0)" },
                 "summary_only": { "type": "boolean", "description": "diagnose 시 findings 배열을 생략하고 요약 카운트만 반환할지 여부 (기본 false)" },
@@ -1199,6 +1199,25 @@ mod tests {
 
         fs::write(ws_a.join("variables.txt"), "hp=100\n").unwrap();
         fs::write(ws_a.join("first-message.md"), "HP={{getvar::hp}}").unwrap();
+        fs::create_dir_all(ws_a.join("lorebook")).unwrap();
+        fs::write(
+            ws_a.join("lorebook").join("note.md"),
+            "---\ncomment: Note\nkeys: note\n---\n@@UnknownDec\nBody\n",
+        )
+        .unwrap();
+
+        let lore_diag = call_tool(
+            "risu_diagnose",
+            &json!({ "action": "diagnose", "workspace_dir": ws_a.to_string_lossy(), "section": "lore" }),
+        )
+        .unwrap();
+        let lore_alias_diag = call_tool(
+            "risu_diagnose",
+            &json!({ "action": "diagnose", "workspace_dir": ws_a.to_string_lossy(), "section": "lorebook" }),
+        )
+        .unwrap();
+        assert_eq!(lore_diag["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(lore_alias_diag["findings"], lore_diag["findings"]);
 
         // inspect 1-call workspace overview
         let inspected = call_tool(

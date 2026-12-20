@@ -14,8 +14,8 @@ RisuAI 캐릭터 카드(`.charx`, PNG, JSON), 모듈(`.risum`), 프롬프트 프
 ```text
 my-bot/
 ├── uifumi.yaml                 # 포맷 v2 매니페스트: 작품 이름, 버전, 태그, 프리셋 파라미터
-├── description.md              # 캐릭터/모듈 설명
-├── first-message.md            # 첫 메시지 (.charx)
+├── description.md              # 캐릭터/모듈 설명 (.risup은 main-prompt.md)
+├── first-message.md            # 첫 메시지 (.charx; .risup은 jailbreak.md)
 ├── personality.md              # 캐릭터 성격 (.charx, 비어 있지 않을 때만 생성)
 ├── scenario.md                 # 시나리오 (.charx, 비어 있지 않을 때만 생성)
 ├── global-note.md              # 글로벌 노트
@@ -56,7 +56,7 @@ my-bot/
 # 로컬 시뮬레이션, 멀티턴 YAML 테스트 실행, 전역 변수 리네임, WebP 최적화
 .\target\release\uifumi.exe simulate .\my-bot --message "도서관에 들어갔다" --mode editdisplay --var hp=100
 .\target\release\uifumi.exe test .\my-bot
-.\target\release\uifumi.exe rename-var .\my-bot hp health
+.\target\release\uifumi.exe rename-var .\my-bot hp health --scope chat
 .\target\release\uifumi.exe optimize-webp .\my-bot
 
 # 로컬/원격 HTTPS Uimori 연동 (기본 UIMORI_ACCESS_TOKEN 사용, --token-env로 변경 가능)
@@ -72,9 +72,9 @@ my-bot/
 ### 기존 작품을 보호하는 방법
 
 - `init`, `unpack`, `pull-uimori`는 비어 있는 폴더나 새 경로를 받습니다. 기존 공방을 의도적으로 교체할 때만 `--overwrite`(MCP의 `overwrite: true`)를 사용하세요. 같은 상위 폴더의 `backup_dir`에 기존 공방 전체가 남습니다. 새 작품에 이전 서재 연결이나 에셋을 물려주지 않습니다.
-- 연결된 공방의 `push-uimori`는 기본적으로 현재 최신 원격 리비전 위에 마찰 없이 곧바로 인플레이스 반영하며(선택적 CAS), 연결된 원격 항목이 사라졌거나(HTTP 404) 로컬 `assets/`가 비어 있는데 원격 항목에 에셋이 남아 있을 때만 안전하게 중단합니다. 엄격한 리비전 충돌 차단이 필요할 때만 `--expected-revision <N>`(MCP `expected_revision`)을 지정하고, 별도 Pull 없이 기존 원격 항목에 바로 연결해 반영할 때는 `--target-id <ID>`(MCP `target_id`/`uimori_id`), 에셋 원본이 없는 환경에서 원격 에셋을 유지할 때는 `--keep-remote-assets`(`keep_remote_assets: true`), 의도적으로 원격 에셋을 모두 비울 때는 `--allow-empty-assets`(`allow_empty_assets: true`), 새 항목으로 별도 등록하고 재연결할 때는 `--create-new`(`create_new: true`), 실제 쓰기·전송 없이 반영 계획만 점검할 때는 `risu_pack`의 `dry_run: true`를 사용하세요. `pull-uimori`와 `audit --uimori-id`에서 `--kind`(`resource_kind`)를 생략하면 `content` 조회 후 HTTP 404 시 `prompt-preset`을 자동으로 판별합니다.
-- Uimori 네이티브 콘텐츠(`format: "native-work-v1" | "native-persona-v1" | "native-module-v1"`)와 네이티브 창작 프리셋(`programKind: "native-semantic"`)은 Risu 아카이브(`.charx`/`.risum`/`.risup`)가 아니므로 `list-uimori`·`audit --all-uimori`·Studio 서재 목록에서 자동 제외되며, 명시적인 `pull-uimori`·인플레이스 `push-uimori` 시 안내 오류와 함께 안전하게 차단됩니다. 해당 항목은 Uimori 스튜디오 또는 Uimori MCP(`resource_read` / `resource_patch` / `resource_save`)에서 편집하세요.
-- `simulate --seed`는 Lua 5.4와 CBS에 재현 가능한 난수를 사용하고 시각을 2000-01-01 00시 UTC로 고정합니다. `--mode edittrans`로 번역 후처리 정규식을 검증하고 `--llm-mock <TEXT>`(MCP `llm_mock`)로 Lua `LLM`/`axLLM`/`simpleLLM` 호출을 오프라인 모의 실행할 수 있습니다. `simulate .\my-bot --cases-stdin --json`은 표준 입력의 JSON 배열(예: `[{"message":"도서관"},{"message":"정원"}]`)을 공방 한 번 로드로 처리합니다. 독립 사례별 결과를 입력 순서로 반환합니다. 상태가 이어지는 시나리오는 `test`를 사용하세요.
+- 연결된 공방의 `push-uimori`는 기본적으로 현재 최신 원격 리비전 위에 마찰 없이 곧바로 인플레이스 반영하며(선택적 CAS), 원격 전용 Uimori 확장 필드를 투명 보존하고 변경된 PNG·JPEG·WebP·GIF·AVIF 에셋(개당 최대 90 MiB)만 증분 업로드합니다. 연결된 원격 항목이 사라졌거나(HTTP 404) 로컬 `assets/`가 비어 있는데 원격 항목에 에셋이 남아 있을 때만 안전하게 중단합니다. 엄격한 리비전 충돌 차단이 필요할 때만 `--expected-revision <N>`(MCP `expected_revision`)을 지정하고, 별도 Pull 없이 기존 원격 항목에 바로 연결해 반영할 때는 `--target-id <ID>`(MCP `target_id`/`uimori_id`), 에셋 원본이 없는 환경에서 원격 에셋을 유지할 때는 `--keep-remote-assets`(`keep_remote_assets: true`), 의도적으로 원격 에셋을 모두 비울 때는 `--allow-empty-assets`(`allow_empty_assets: true`), 새 항목으로 별도 등록하고 재연결할 때는 `--create-new`(`create_new: true`), 실제 쓰기·전송 없이 반영 계획만 점검할 때는 `risu_pack`의 `dry_run: true`를 사용하세요. `pull-uimori`와 `audit --uimori-id`에서 `--kind`(`resource_kind`)를 생략하면 `content` 조회 후 HTTP 404 시 `prompt-preset`을 자동으로 판별합니다.
+- Uimori 네이티브 콘텐츠(`format: "native-work-v1" | "native-persona-v1" | "native-module-v1"`)와 네이티브 프리셋(`programKind: "native-semantic" | "native-translation-v1"`)은 Risu 아카이브(`.charx`/`.risum`/`.risup`)가 아니므로 `list-uimori`·`audit --all-uimori`·Studio 서재 목록에서 자동 제외되며, 명시적인 `pull-uimori`·인플레이스 `push-uimori` 시 안내 오류와 함께 안전하게 차단됩니다. 해당 항목은 Uimori 스튜디오 또는 Uimori MCP(`resource_read` / `resource_patch` / `resource_save`)에서 편집하세요.
+- `simulate --seed`는 Lua 5.4와 CBS에 재현 가능한 난수를 사용하고 시각을 2000-01-01 00시 UTC로 고정합니다. 정규식 메타 플래그(`<order N>`·`<move_top>`·`<move_bottom>`·`<cbs>`), `@@indicator`, `{{rollp}}`, 동적 `upsertLocalLoreBook`, 번역 후처리 정규식 검증(`--mode edittrans`), Lua `LLM`/`axLLM`/`simpleLLM` 오프라인 모의 실행(`--llm-mock <TEXT>` / MCP `llm_mock`)을 지원합니다. `simulate .\my-bot --cases-stdin --json`은 표준 입력의 JSON 배열(예: `[{"message":"도서관"},{"message":"정원"}]`)을 공방 한 번 로드로 처리합니다. 독립 사례별 결과를 입력 순서로 반환합니다. 상태가 이어지는 시나리오는 `test`를 사용하세요.
 
 [코드 구조와 회귀 테스트](REPO-MAP.md)
 

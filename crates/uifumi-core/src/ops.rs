@@ -270,7 +270,14 @@ pub fn format_diagnosis_payload_filtered(
                 .section
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_none_or(|sec| f.section.eq_ignore_ascii_case(sec))
+                .is_none_or(|sec| {
+                    let canonical = if sec.eq_ignore_ascii_case("lorebook") {
+                        "lore"
+                    } else {
+                        sec
+                    };
+                    f.section.eq_ignore_ascii_case(canonical)
+                })
         })
         .collect();
 
