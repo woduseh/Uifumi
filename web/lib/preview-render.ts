@@ -117,23 +117,33 @@ function extractStyles(source: string): { stripped: string; css: string } {
 }
 
 function replaceAssetMacrosInCss(rawCss: string, lookup: Map<string, string>): string {
-  return rawCss.replace(/\{\{(?:raw|image|img|asset)::([^}]+)\}\}/gi, (full, rawName: string) => {
-    const found = lookupAsset(lookup, rawName);
-    return found ?? full;
-  });
+  return rawCss.replace(
+    /\{\{(?:raw|image|img|asset|bg|emotion|path|source)::([^}]+)\}\}/gi,
+    (full, rawName: string) => {
+      const found = lookupAsset(lookup, rawName);
+      return found ?? full;
+    },
+  );
 }
 
 function replaceAssetMacrosInMarkup(source: string, lookup: Map<string, string>): string {
   // Inside HTML attribute quotes or CSS url(...), substitute the resolved URL directly.
   const attrReplaced = source.replace(
-    /((?:src|href|poster)\s*=\s*["']|url\(\s*["']?)\{\{(?:raw|image|img|asset)::([^}]+)\}\}/gi,
+    /((?:src|href|poster)\s*=\s*["']|url\(\s*["']?)\{\{(?:raw|image|img|asset|bg|emotion|path|source)::([^}]+)\}\}/gi,
     (full, prefix: string, rawName: string) => {
       const found = lookupAsset(lookup, rawName);
       return found ? `${prefix}${escapeHtmlAttr(found)}` : full;
     },
   );
-  return attrReplaced.replace(
-    /\{\{(?:raw|image|img|asset)::([^}]+)\}\}/gi,
+  const pathReplaced = attrReplaced.replace(
+    /\{\{(?:path|source)::([^}]+)\}\}/gi,
+    (_m, rawName: string) => {
+      const found = lookupAsset(lookup, rawName);
+      return found ? escapeHtmlAttr(found) : '';
+    },
+  );
+  return pathReplaced.replace(
+    /\{\{(?:raw|image|img|asset|bg|emotion)::([^}]+)\}\}/gi,
     (_m, rawName: string) => {
       const key = rawName.trim();
       const found = lookupAsset(lookup, key);

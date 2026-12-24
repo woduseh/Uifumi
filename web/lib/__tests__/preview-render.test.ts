@@ -100,4 +100,14 @@ describe('preview-render', () => {
     );
     expect(html).toContain('src="asset://localhost/hero.webp"');
   });
+
+  it('substitutes bg, emotion, path, and source asset macros in CSS and markup', () => {
+    const bg = '<style>.stage { background-image: url({{bg::bg.night}}); }</style>';
+    const text = '{{emotion::hero_smile}} <img src="{{path::bg.night}}" /> {{source::hero_smile}}';
+    const { html, rawCss } = renderPreviewHtml(text, bg, 'C:/work/bot', ASSETS);
+    expect(rawCss).toContain('bg.night.png');
+    expect(html).toContain('hero_smile.webp');
+    expect(html).toContain('bg.night.png');
+    expect(html.match(/<img\b/g)?.length).toBe(2);
+  });
 });

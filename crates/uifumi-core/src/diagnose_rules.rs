@@ -47,7 +47,9 @@ pub fn parse_risu_variables(raw: &str) -> BTreeMap<String, String> {
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
             if !key.is_empty() {
-                map.insert(key.to_string(), v.trim().to_string());
+                // RisuAI (`parseKeyValue` + `.find`) and Uimori (#626) keep the first declaration.
+                map.entry(key.to_string())
+                    .or_insert_with(|| v.trim().to_string());
             }
         }
     }
@@ -443,6 +445,76 @@ fn onboarding_forbidden_tag_re() -> &'static Regex {
     })
 }
 
+fn html_open_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<[A-Za-z][A-Za-z0-9-]*\b[^>]*>").unwrap())
+}
+
+fn scan_open_tag_attr_names(tag_slice: &str) -> Vec<(&str, usize, usize)> {
+    let bytes = tag_slice.as_bytes();
+    let len = bytes.len();
+    let mut i = 1usize; // skip '<'
+    // Skip tag name
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
+        i += 1;
+    }
+    let mut out = Vec::new();
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name_end = i;
+        if name_end > name_start {
+            out.push((&tag_slice[name_start..name_end], name_start, name_end));
+        }
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < len && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            } else {
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_onboarding_forbidden_attr(attr_lower: &str) -> bool {
+    matches!(
+        attr_lower,
+        "srcdoc" | "formaction" | "action" | "autofocus" | "nonce"
+    ) || (attr_lower.starts_with("on")
+        && attr_lower.len() >= 4
+        && attr_lower[2..].bytes().all(|b| b.is_ascii_lowercase()))
+}
+
 fn style_open_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)<style\b[^>]*>").unwrap())
@@ -717,6 +789,37 @@ pub(crate) fn scan_onboarding_html(
             });
         }
 
+        for tag_m in html_open_tag_re().find_iter(masked_text) {
+            let tag_slice = tag_m.as_str();
+            for (attr_raw, rel_start, rel_end) in scan_open_tag_attr_names(tag_slice) {
+                let attr = attr_raw.to_ascii_lowercase();
+                if !is_onboarding_forbidden_attr(&attr) {
+                    continue;
+                }
+                let abs_start = tag_m.start() + rel_start;
+                let abs_end = tag_m.start() + rel_end;
+                let (line, column) = line_index.line_col(raw_text, abs_start);
+                let (end_line, end_column) = line_index.line_col(raw_text, abs_end);
+                let message = if attr.starts_with("on") {
+                    format!(
+                        "온보딩 HTML의 인라인 이벤트 속성 '{attr}'은(는) DOMPurify에 의해 제거됩니다. 대신 `risu-change-var-*` 또는 `risu-onboarding-action` 속성을 사용하세요."
+                    )
+                } else {
+                    format!(
+                        "온보딩 HTML의 '{attr}' 속성은 보안 정책(DOMPurify)에 의해 제거됩니다."
+                    )
+                };
+                hazards.push(DomPurifyHazard {
+                    code: "html.onboarding-forbidden-attr",
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    message,
+                });
+            }
+        }
+
         let open_count = style_open_tag_re().find_iter(masked_text).count();
         let close_count = style_close_tag_re().find_iter(masked_text).count();
         if open_count > close_count {
@@ -757,6 +860,52 @@ pub(crate) fn check_onboarding_config(
                 ob.mode
             ),
         });
+    }
+    if ob.enabled {
+        if ob.mode == "html" {
+            if ob.html.trim().is_empty() {
+                findings.push(DiagnosticFinding {
+                    section: "onboarding".into(),
+                    code: "onboarding.empty-content".into(),
+                    severity: Severity::Warning,
+                    file: "onboarding/config.yaml".into(),
+                    line: 1,
+                    column: 1,
+                    end_line: None,
+                    end_column: None,
+                    message: "온보딩이 HTML 모드로 활성화되어 있으나 onboarding/index.html이 비어 있어 RisuAI·Uimori 런타임에서 표시되지 않습니다.".into(),
+                });
+            } else if ob.full_custom_html
+                && !ob
+                    .html
+                    .to_ascii_lowercase()
+                    .contains("risu-onboarding-action")
+            {
+                findings.push(DiagnosticFinding {
+                    section: "onboarding".into(),
+                    code: "onboarding.full-custom-missing-action".into(),
+                    severity: Severity::Warning,
+                    file: "onboarding/index.html".into(),
+                    line: 1,
+                    column: 1,
+                    end_line: None,
+                    end_column: None,
+                    message: "full_custom_html 모드에서는 기본 헤더·완료 버튼이 숨겨집니다. RisuAI에서 닫기·완료가 가능하도록 risu-onboarding-action=\"done|skip|close\" 요소를 포함하세요(Uimori에서는 폴백 액션 바가 표시됩니다).".into(),
+                });
+            }
+        } else if ob.mode == "form" && ob.questions.is_empty() {
+            findings.push(DiagnosticFinding {
+                section: "onboarding".into(),
+                code: "onboarding.empty-content".into(),
+                severity: Severity::Warning,
+                file: "onboarding/config.yaml".into(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                message: "온보딩이 Form 모드로 활성화되어 있으나 질문(questions)이 없어 RisuAI·Uimori 런타임에서 표시되지 않습니다.".into(),
+            });
+        }
     }
     for (idx, q) in ob.questions.iter().enumerate() {
         if !matches!(q.question_type.as_str(), "single" | "multiple" | "text") {

@@ -502,3 +502,230 @@ end
         "Keep <Thoughts>unclosed thought"
     );
 }
+
+#[test]
+fn rapidcbs_panpka_setvar_reset_and_per_entry_lore_decorators_match_uimori_v1_and_risuai_2026_12() {
+    use uifumi_core::workspace::{
+        ArtifactKind, AssetEntry, GreetingItem, LorebookItem, WorkspaceManifest,
+    };
+
+    // 1. Uimori #626 + RapidCBS: first-match defaultVariables, omitted {{setvar::x}} override
+    //    reset vs explicit empty {{setvar::x::}}, Lua setChatVar(id, 'x', nil) fallback, and
+    //    RapidCBS panpka fixes (lazy #when, #func/call::/return, opaque #pure, #code, ms date,
+    //    firstmsgindex, assetlist, messageunixtimearray, metadata, no __proto__ leak).
+    let doc = WorkspaceDocument {
+        kind: ArtifactKind::Charx,
+        manifest: WorkspaceManifest {
+            name: "RapidBot".into(),
+            ai_model: Some("claude-3-5-sonnet".into()),
+            max_context: Some(128_000),
+            ..Default::default()
+        },
+        variables: "x=card_first\nx=card_second\nkeep=default_keep\n".into(),
+        first_message: "Primary".into(),
+        greetings: vec![GreetingItem {
+            id: "g0".into(),
+            file_path: "greetings/01.md".into(),
+            title: "Alt".into(),
+            content: "Alt Zero".into(),
+        }],
+        assets: vec![AssetEntry {
+            name: "bg_hall".into(),
+            path: "assets/other/bg_hall.webp".into(),
+            ext: "webp".into(),
+            aliases: vec![],
+            size_bytes: 16,
+            is_icon: false,
+        }],
+        lua_triggers: vec![LuaTriggerItem {
+            id: "lua_reset".into(),
+            name: "lua_reset".into(),
+            event: "output".into(),
+            content: r#"
+function onOutput(id)
+    setChatVar(id, "lua_before", getChatVar(id, "x"))
+    setChatVar(id, "x", nil)
+    setChatVar(id, "lua_after_nil", getChatVar(id, "x"))
+    setChatVar(id, "lua_missing", getChatVar(id, "never_defined"))
+end
+"#
+            .into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let cbs_probe = concat!(
+        "missing={{getvar::missing}}|",
+        "reset={{setvar::x::over}}{{setvar::x}}{{getvar::x}}|",
+        "empty={{setvar::x::}}[{{getvar::x}}]|",
+        "cond={{setvar::x}}{{setdefaultvar::x}}{{setdefaultvar::keep}}{{getvar::x}}/{{getvar::keep}}|",
+        "lazy={{#when::1}}{{settempvar::t::a}}{{:else}}{{settempvar::t::b}}{{/when}}{{tempvar::t}}|",
+        "func={{#func greet}}Hi {{arg::1}}!{{/func}}{{call::greet::Nia}}|",
+        "pure={{#pure}}{{call::greet::Nia}}{{/pure}}|",
+        "code={{#code}}a\\nb{{/code}}|",
+        "proto={{tempvar::toString}}/{{settempvar::__proto__::ok}}{{tempvar::__proto__}}|",
+        "date={{date::YYYY::1700000000000}}|",
+        "fm={{firstmsgindex}}|",
+        "assets={{assetlist}}|",
+        "times={{messageunixtimearray}}|",
+        "meta={{metadata::major}}/{{prefillsupported}}"
+    );
+
+    let res = simulate_document(
+        &doc,
+        &SimulateRequest {
+            mode: "editoutput".into(),
+            input_text: Some(cbs_probe.into()),
+            greeting_index: Some(0),
+            variables: BTreeMap::from([
+                ("x".into(), "initial_override".into()),
+                ("keep".into(), "yes".into()),
+            ]),
+            chat_history: vec![
+                uifumi_core::simulate::SimChatMessage {
+                    role: "user".into(),
+                    content: "Hi".into(),
+                    id: Some("m1".into()),
+                    time: Some(1_700_000_000_000),
+                },
+                uifumi_core::simulate::SimChatMessage {
+                    role: "char".into(),
+                    content: "Hello".into(),
+                    id: Some("m2".into()),
+                    time: Some(1_700_000_060_000),
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    assert_eq!(res.lua_error, None, "lua_error={:?}", res.lua_error);
+    assert_eq!(
+        res.resolved_variables.get("lua_before").map(String::as_str),
+        Some("initial_override")
+    );
+    assert_eq!(
+        res.resolved_variables
+            .get("lua_after_nil")
+            .map(String::as_str),
+        Some("card_first")
+    );
+    assert_eq!(
+        res.resolved_variables
+            .get("lua_missing")
+            .map(String::as_str),
+        Some("null")
+    );
+    assert_eq!(
+        res.after_cbs,
+        concat!(
+            "missing=null|",
+            "reset=card_first|",
+            "empty=[]|",
+            "cond=card_first/yes|",
+            "lazy=a|",
+            "func=Hi Nia!|",
+            "pure={{call::greet::Nia}}|",
+            "code=a\nb|",
+            "proto=/ok|",
+            "date=2023|",
+            "fm=0|",
+            "assets=[\"bg_hall\"]|",
+            "times=[\"1700000000000\",\"1700000060000\"]|",
+            "meta=2026/1"
+        )
+    );
+
+    // 2. Lorebook PR #1552 (Uimori #642): per-entry @@keep_activate_after_match and
+    //    @@dont_activate_after_match persist across turns without leaking to later entries.
+    let lore_doc = WorkspaceDocument {
+        kind: ArtifactKind::Charx,
+        variables: "x=fallback_val\n".into(),
+        first_message: "Val={{getvar::x}}".into(),
+        lorebook: vec![
+            LorebookItem {
+                id: "lore_ka".into(),
+                file_path: "lorebook/ka.md".into(),
+                comment: "KeepActive".into(),
+                keys: "trigger_ka".into(),
+                insert_order: 10,
+                content: "@@keep_activate_after_match\nSticky lore".into(),
+                ..Default::default()
+            },
+            LorebookItem {
+                id: "lore_da".into(),
+                file_path: "lorebook/da.md".into(),
+                comment: "OneShot".into(),
+                keys: "trigger_da".into(),
+                insert_order: 20,
+                content: "@@dont_activate_after_match\nOne-shot lore".into(),
+                ..Default::default()
+            },
+            LorebookItem {
+                id: "lore_plain".into(),
+                file_path: "lorebook/plain.md".into(),
+                comment: "NormalAfter".into(),
+                keys: "trigger_plain".into(),
+                insert_order: 30,
+                content: "Normal lore".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let scenario = TestScenario {
+        name: "lore_decorators_and_reset".into(),
+        scan_depth: Some(1),
+        variables: BTreeMap::from([("x".into(), "override".into())]),
+        turns: vec![
+            TestTurn {
+                name: Some("turn1_match_all_and_reset_x".into()),
+                user: "trigger_ka trigger_da trigger_plain".into(),
+                input_text: Some("{{setvar::x}}T1={{getvar::x}}".into()),
+                expect: uifumi_core::test_runner::TurnExpectation {
+                    active_lore_contains: vec![
+                        "KeepActive".into(),
+                        "OneShot".into(),
+                        "NormalAfter".into(),
+                    ],
+                    output_contains: vec!["T1=fallback_val".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            TestTurn {
+                name: Some("turn2_ka_stays_da_suppressed_normal_not_leaked".into()),
+                user: "trigger_da unrelated".into(),
+                input_text: Some("T2={{getvar::x}}".into()),
+                expect: uifumi_core::test_runner::TurnExpectation {
+                    active_lore_contains: vec!["KeepActive".into()],
+                    active_lore_not_contains: vec!["OneShot".into(), "NormalAfter".into()],
+                    output_contains: vec!["T2=fallback_val".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let report = run_document_tests(&lore_doc, Path::new("."), None, Some(&[scenario])).unwrap();
+    assert!(
+        report.ok,
+        "expected per-entry lore decorators + setvar reset scenario to pass: {report:#?}"
+    );
+    assert_eq!(report.passed_scenarios, 1);
+    assert!(
+        !report.scenarios[0].turns[0]
+            .resolved_variables
+            .contains_key("__internal_ka_lore_plain"),
+        "keep_activate_after_match must not leak to subsequent entries"
+    );
+    assert!(
+        !report.scenarios[0].turns[0]
+            .resolved_variables
+            .contains_key("__internal_da_lore_plain"),
+        "dont_activate_after_match must not leak to subsequent entries"
+    );
+}

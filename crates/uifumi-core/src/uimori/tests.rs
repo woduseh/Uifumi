@@ -1313,7 +1313,7 @@ fn explicit_pull_and_sync_reject_native_work_and_native_preset_without_create_ne
     .unwrap();
 
     let handle = thread::spawn(move || {
-        for _ in 0..15 {
+        for _ in 0..16 {
             let req = server
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
@@ -1338,6 +1338,10 @@ fn explicit_pull_and_sync_reject_native_work_and_native_preset_without_create_ne
                         r#"{"code":"NATIVE_PRESET_RISUP_UNSUPPORTED"}"#,
                     )
                     .with_status_code(400)
+                }
+                ("GET", "/api/resources/prompt-preset/preset_native_1") => {
+                    tiny_http::Response::from_string(r#"{"code":"NOT_FOUND"}"#)
+                        .with_status_code(404)
                 }
                 ("GET", "/api/prompt-presets/preset_native_2/risu-export") => {
                     tiny_http::Response::from_string(
@@ -1534,9 +1538,9 @@ fn explicit_pull_and_sync_reject_native_persona_module_and_translation_formats()
                 }
                 ("GET", "/api/prompt-presets/preset_trans_1/risu-export") => {
                     tiny_http::Response::from_string(
-                        r#"{"code":"RISU_EXPORT_MODULE_UNSUPPORTED"}"#,
+                        r#"{"code":"NATIVE_PRESET_RISUP_UNSUPPORTED"}"#,
                     )
-                    .with_status_code(409)
+                    .with_status_code(400)
                 }
                 ("GET", "/api/resources/prompt-preset/preset_trans_1") => {
                     tiny_http::Response::from_string(
@@ -2222,5 +2226,101 @@ fn uimori_pull_and_in_place_push_preserve_character_onboarding() {
     .unwrap();
     assert!(pushed.synced_in_place);
     assert_eq!(pushed.revision, Some(5));
+    handle.join().unwrap();
+}
+
+#[test]
+fn in_place_sync_preserves_uimori_v1_linked_modules_and_package_extensions() {
+    let stage = tempfile::tempdir().unwrap();
+    let dir = stage.path().join("linked_v1_bot");
+    init_workspace(&dir, ArtifactKind::Charx, "LinkedV1Bot").unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let handle = thread::spawn(move || {
+        for _ in 0..3 {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("mock uimori v1 linked modules server timed out");
+            let mut body_bytes = Vec::new();
+            let _ = req.as_reader().read_to_end(&mut body_bytes);
+            let resp = match (req.method().as_str(), req.url()) {
+                ("GET", "/api/session") => tiny_http::Response::from_string(
+                    r#"{"required":false,"authenticated":true}"#,
+                ),
+                ("GET", "/api/resources/content/bot_v1_linked") => tiny_http::Response::from_string(
+                    json!({
+                        "id": "bot_v1_linked",
+                        "revision": 7,
+                        "kind": "bot",
+                        "title": "LinkedV1Bot",
+                        "description": "",
+                        "text": "",
+                        "loading": "discoverable",
+                        "relatedIds": [],
+                        "package": {
+                            "version": 2,
+                            "modules": [{"id": "mod_shared_1", "enabled": true}],
+                            "translationGuide": {"glossary": [{"source": "A", "target": "가"}]},
+                            "appearanceProfiles": [{"id": "ap_1", "name": "Hero"}],
+                            "images": [],
+                            "nativeRisu": {
+                                "version": 1,
+                                "card": {
+                                    "name": "LinkedV1Bot",
+                                    "assets": [],
+                                    "extensions": {
+                                        "uimori": {"customFlag": true}
+                                    }
+                                },
+                                "assets": [],
+                                "sourceHash": "old"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/resources/save") => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    assert_eq!(
+                        parsed.pointer("/model/package/modules/0/id"),
+                        Some(&json!("mod_shared_1"))
+                    );
+                    assert_eq!(
+                        parsed.pointer("/model/package/translationGuide/glossary/0/target"),
+                        Some(&json!("가"))
+                    );
+                    assert_eq!(
+                        parsed.pointer("/model/package/appearanceProfiles/0/name"),
+                        Some(&json!("Hero"))
+                    );
+                    assert_eq!(
+                        parsed.pointer("/model/package/nativeRisu/card/extensions/uimori/customFlag"),
+                        Some(&json!(true))
+                    );
+                    tiny_http::Response::from_string(
+                        r#"{"saved":{"id":"bot_v1_linked","revision":8},"created":false}"#,
+                    )
+                }
+                other => panic!("Unexpected request: {other:?}"),
+            };
+            let _ = req.respond(resp);
+        }
+    });
+
+    let res = push_to_uimori(
+        &dir,
+        &UimoriPushRequest {
+            base_url,
+            target_id: Some("bot_v1_linked".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(res.synced_in_place);
+    assert_eq!(res.revision, Some(8));
     handle.join().unwrap();
 }

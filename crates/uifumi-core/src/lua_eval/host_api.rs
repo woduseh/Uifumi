@@ -180,15 +180,24 @@ fn resolve_clamped_chat_pos(len: usize, idx: i64) -> usize {
 }
 
 fn eval_host_cbs(st: &mut LuaHostState, text: &str) -> String {
+    let active_fm = st
+        .active_greeting
+        .as_deref()
+        .unwrap_or(st.first_message.as_str());
     eval_cbs_text_with_env(
         text,
         CbsEnv {
             char_desc: &st.description,
-            first_message: &st.first_message,
+            first_message: active_fm,
             global_note: &st.global_note,
             personality: &st.personality,
             scenario: &st.scenario,
             persona: &st.persona,
+            jailbreak: &st.jailbreak,
+            jailbreak_toggle: st.jailbreak_toggle,
+            fm_index: st.fm_index,
+            asset_names: &st.asset_names,
+            default_vars: &st.default_vars,
             ..CbsEnv::new(&st.char_name, &st.user_name, &mut st.simulation)
         },
         &mut st.vars,
@@ -315,6 +324,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             let g = state_ref(lua)?;
             Ok(g.vars
                 .get(&key)
+                .or_else(|| g.default_vars.get(&key))
                 .cloned()
                 .unwrap_or_else(|| "null".to_string()))
         })?,
@@ -342,7 +352,12 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                 };
             }
             let next = lua_val_to_string(&val);
-            if g.vars.get(&key).map(|s| s.as_str()) == Some(next.as_str()) {
+            let current = g
+                .vars
+                .get(&key)
+                .or_else(|| g.default_vars.get(&key))
+                .map(|s| s.as_str());
+            if current == Some(next.as_str()) {
                 return Ok(LuaValue::Nil);
             }
             set_bounded_var(&mut g, key, next)?;

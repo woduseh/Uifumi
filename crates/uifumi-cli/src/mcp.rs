@@ -220,6 +220,7 @@ fn risu_simulate_tool() -> Value {
             "variables": string_map_schema,
             "toggles": string_map_schema,
             "llm_mock": { "type": "string" },
+            "greeting_index": { "type": "integer" },
             "expect": turn_expect_schema
         }
     });
@@ -377,7 +378,7 @@ fn risu_diagnose_tool() -> Value {
                     "enum": ["error", "warning", "info"],
                     "description": "diagnose 결과 findings 심각도 필터"
                 },
-                "section": { "type": "string", "description": "diagnose 결과 findings 섹션 필터 (예: cbs, lua, regex, lore, assets, variables, toggles, html)" },
+                "section": { "type": "string", "description": "diagnose 결과 findings 섹션 필터 (예: cbs, lua, regex, lore, assets, variables, toggles, html, onboarding)" },
                 "limit": { "type": "integer", "description": "diagnose findings 또는 audit warnings 최대 반환 개수 (audit 생략 시 전체 경고 반환)" },
                 "offset": { "type": "integer", "description": "diagnose findings 페이지네이션 시작 오프셋 (기본 0)" },
                 "summary_only": { "type": "boolean", "description": "diagnose 시 findings 배열을 생략하고 요약 카운트만 반환할지 여부 (기본 false)" },
@@ -404,7 +405,7 @@ fn risu_refactor_tool() -> Value {
     });
     json!({
         "name": McpTool::Refactor.name(),
-        "description": "공방 전체(variables.txt, toggles.txt, CBS, 정규식, Lua AST, 트리거 조건)의 변수명을 안전하게 일괄 변경합니다. dry_run: true로 디스크 수정 없이 영향 파일과 건수를 미리 확인할 수 있습니다.",
+        "description": "공방 전체(variables.txt, toggles.txt, CBS, 정규식, Lua AST, 트리거 조건, 온보딩)의 변수명을 안전하게 일괄 변경합니다. dry_run: true로 디스크 수정 없이 영향 파일과 건수를 미리 확인할 수 있습니다.",
         "annotations": {
             "title": "Refactor Workspace Variables",
             "readOnlyHint": false,

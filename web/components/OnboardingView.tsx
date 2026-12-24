@@ -116,8 +116,8 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
               <span className="flow-step-title">실시간 진단 후 원본 규격 제본</span>
               <span className="flow-step-desc">
                 편집기 밑줄과 우측 인스펙터(또는 F6 전체화면 진단실)로
-                CBS·Lua·정규식·로어북·HTML·에셋 참조를 점검한 뒤 Ctrl+E로 원본 확장 필드가 보존된
-                아카이브를 생성합니다.
+                CBS·Lua·정규식·로어북·HTML·온보딩·에셋 참조를 점검한 뒤 Ctrl+E로 원본 확장 필드가
+                보존된 아카이브를 생성합니다.
               </span>
             </div>
           </div>
@@ -168,14 +168,14 @@ export function OnboardingView({ cliPath, homeDir, onClose, onNotify }: Onboardi
                 <td className="mono-cell">risu_diagnose</td>
                 <td>
                   읽기 전용 공방 구조 요약(inspect), 정적
-                  진단(CBS·Lua·정규식·로어북·HTML·에셋·변수·토글), 무손실 왕복 검증, 통합 감사, 구조
-                  비교
+                  진단(CBS·Lua·정규식·로어북·HTML·온보딩·에셋·변수·토글), 무손실 왕복 검증, 통합
+                  감사, 구조 비교
                 </td>
               </tr>
               <tr>
                 <td className="mono-cell">risu_refactor</td>
                 <td>
-                  공방 전체(variables·toggles·CBS·정규식·Lua AST·트리거)의
+                  공방 전체(variables·toggles·CBS·정규식·Lua AST·트리거·온보딩)의
                   스코프별(all/chat/temp/toggle) 변수명 안전 일괄 변경 및 dry_run 사전 확인
                 </td>
               </tr>

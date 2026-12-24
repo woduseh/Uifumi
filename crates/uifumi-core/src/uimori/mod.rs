@@ -92,12 +92,8 @@ fn check_native_pull_rejection(
 ) -> Result<()> {
     let err_code = response_error_code(resp);
     if is_preset {
-        if err_code.as_deref() == Some("NATIVE_PRESET_RISUP_UNSUPPORTED") {
-            return Err(native_preset_unsupported_error(
-                target_id,
-                NATIVE_CREATIVE_PROGRAM_KIND,
-            ));
-        }
+        // Probe resource metadata first so native-translation-v1 vs native-semantic is reported accurately
+        // even when Uimori returns the shared 400 NATIVE_PRESET_RISUP_UNSUPPORTED code.
         if let Ok(meta_resp) =
             client.get_bytes(&format!("/api/resources/prompt-preset/{target_id}"))
         {
@@ -109,16 +105,13 @@ fn check_native_pull_rejection(
                 }
             }
         }
-    } else {
-        if matches!(
-            err_code.as_deref(),
-            Some("NATIVE_WORK_RISU_UNSUPPORTED" | "NATIVE_WORK_EXPORT_UNSUPPORTED")
-        ) {
-            return Err(native_content_unsupported_error(
+        if err_code.as_deref() == Some("NATIVE_PRESET_RISUP_UNSUPPORTED") {
+            return Err(native_preset_unsupported_error(
                 target_id,
-                NATIVE_WORK_FORMAT,
+                NATIVE_CREATIVE_PROGRAM_KIND,
             ));
         }
+    } else {
         if let Ok(meta_resp) = client.get_bytes(&format!("/api/resources/content/{target_id}")) {
             if (200..300).contains(&meta_resp.status) {
                 if let Ok(meta) = serde_json::from_slice::<Value>(&meta_resp.body) {
@@ -127,6 +120,15 @@ fn check_native_pull_rejection(
                     }
                 }
             }
+        }
+        if matches!(
+            err_code.as_deref(),
+            Some("NATIVE_WORK_RISU_UNSUPPORTED" | "NATIVE_WORK_EXPORT_UNSUPPORTED")
+        ) {
+            return Err(native_content_unsupported_error(
+                target_id,
+                NATIVE_WORK_FORMAT,
+            ));
         }
     }
     Ok(())

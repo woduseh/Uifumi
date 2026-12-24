@@ -1,5 +1,5 @@
 use crate::{
-    simulate::{simulate_turn, SimChatMessage, SimulateRequest, SimulationState},
+    simulate::{simulate_turn_with_overrides, SimChatMessage, SimulateRequest, SimulationState},
     workspace::{load_workspace, WorkspaceDocument},
     Result, UifumiError,
 };
@@ -301,10 +301,10 @@ fn run_single_scenario(
                 .llm_mock
                 .clone()
                 .or_else(|| scenario.llm_mock.clone()),
-            greeting_index: scenario.greeting_index,
+            greeting_index: turn.greeting_index.or(scenario.greeting_index),
         };
 
-        let res = simulate_turn(doc, &sim_req, &mut state);
+        let (res, next_overrides) = simulate_turn_with_overrides(doc, &sim_req, &mut state);
         let mut failures = Vec::new();
         let exp = &turn.expect;
 
@@ -408,7 +408,7 @@ fn run_single_scenario(
             failed_turns += 1;
         }
 
-        running_vars = res.resolved_variables.clone();
+        running_vars = next_overrides;
         if !turn.user.is_empty() {
             history.push(SimChatMessage {
                 role: "user".into(),

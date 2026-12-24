@@ -57,10 +57,15 @@ pub(super) struct LuaHostState {
     pub first_message: String,
     pub alternate_greetings: Vec<String>,
     pub active_greeting: Option<String>,
+    pub fm_index: i64,
+    pub asset_names: Vec<String>,
+    pub jailbreak: String,
+    pub jailbreak_toggle: bool,
     pub background_html: String,
     pub global_note: String,
     pub lorebook: Vec<LorebookItem>,
     pub event: String,
+    pub default_vars: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
     pub toggles: BTreeMap<String, String>,
     pub messages: Vec<LuaChatMessage>,
@@ -150,6 +155,7 @@ fn compare_values(lhs: &str, rhs: &str, op: &str) -> bool {
 pub(crate) fn eval_trigger_conditions(
     conditions: &[JsonValue],
     vars: &BTreeMap<String, String>,
+    default_vars: &BTreeMap<String, String>,
     chat_len: usize,
     user_msg: &str,
 ) -> Result<(), String> {
@@ -178,7 +184,11 @@ pub(crate) fn eval_trigger_conditions(
         match ctype.as_str() {
             "var" | "value" => {
                 let var_name = obj.get("var").and_then(|v| v.as_str()).unwrap_or("");
-                let actual = vars.get(var_name).map(|s| s.as_str()).unwrap_or("");
+                let actual = vars
+                    .get(var_name)
+                    .or_else(|| default_vars.get(var_name))
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
                 if !compare_values(actual, &rhs, op) {
                     return Err(format!("condition-false:{var_name}({actual}) {op} {rhs}"));
                 }
@@ -208,6 +218,7 @@ fn apply_non_lua_triggers(
     chat_len: usize,
     user_msg: &str,
     vars: &mut BTreeMap<String, String>,
+    default_vars: &BTreeMap<String, String>,
     traces: &mut Vec<TriggerTrace>,
 ) {
     for trig in triggers {
@@ -244,7 +255,9 @@ fn apply_non_lua_triggers(
             .and_then(|v| v.as_array())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        if let Err(reason) = eval_trigger_conditions(conditions, vars, chat_len, user_msg) {
+        if let Err(reason) =
+            eval_trigger_conditions(conditions, vars, default_vars, chat_len, user_msg)
+        {
             traces.push(TriggerTrace {
                 name,
                 event: trig_event,
@@ -282,6 +295,7 @@ fn apply_non_lua_triggers(
                         "+=" | "-=" => {
                             let cur = vars
                                 .get(var_name)
+                                .or_else(|| default_vars.get(var_name))
                                 .and_then(|s| s.parse::<f64>().ok())
                                 .unwrap_or(0.0);
                             let delta = val_str.parse::<f64>().unwrap_or(0.0);
@@ -391,6 +405,7 @@ pub fn run_sandboxed_lua_with_history(
     toggles: &BTreeMap<String, String>,
     chat_history: &[SimChatMessage],
 ) -> LuaRunOutput {
+    let default_vars = crate::diagnose_rules::parse_risu_variables(&doc.variables);
     run_lua_turn(
         doc,
         LuaTurn {
@@ -402,6 +417,8 @@ pub fn run_sandboxed_lua_with_history(
             chat_history,
             llm_mock: None,
             active_greeting: None,
+            fm_index: -1,
+            default_vars: &default_vars,
         },
         vars,
         toggles,
@@ -418,6 +435,8 @@ pub(crate) struct LuaTurn<'a> {
     pub chat_history: &'a [SimChatMessage],
     pub llm_mock: Option<&'a str>,
     pub active_greeting: Option<&'a str>,
+    pub fm_index: i64,
+    pub default_vars: &'a BTreeMap<String, String>,
 }
 
 pub(crate) fn run_lua_turn(
@@ -436,6 +455,8 @@ pub(crate) fn run_lua_turn(
         chat_history,
         llm_mock,
         active_greeting,
+        fm_index,
+        default_vars,
     } = turn;
     let effective_greeting = active_greeting.unwrap_or(doc.first_message.as_str());
     let mut messages = Vec::new();
@@ -483,6 +504,7 @@ pub(crate) fn run_lua_turn(
         messages.len(),
         user_message,
         &mut vars,
+        default_vars,
         &mut traces,
     );
 
@@ -490,9 +512,13 @@ pub(crate) fn run_lua_turn(
     let mut runnable_chunks: Vec<(String, String)> = Vec::new();
 
     for grp in all_groups {
-        if let Err(reason) =
-            eval_trigger_conditions(&grp.conditions, &vars, messages.len(), user_message)
-        {
+        if let Err(reason) = eval_trigger_conditions(
+            &grp.conditions,
+            &vars,
+            default_vars,
+            messages.len(),
+            user_message,
+        ) {
             traces.push(TriggerTrace {
                 name: grp.label,
                 event: grp.event,
@@ -553,10 +579,20 @@ pub(crate) fn run_lua_turn(
         first_message: doc.first_message.clone(),
         alternate_greetings: doc.greetings.iter().map(|g| g.content.clone()).collect(),
         active_greeting: active_greeting.map(str::to_string),
+        fm_index,
+        asset_names: doc.assets.iter().map(|a| a.name.clone()).collect(),
+        jailbreak: if doc.kind == crate::workspace::ArtifactKind::Risup {
+            doc.first_message.clone()
+        } else {
+            String::new()
+        },
+        jailbreak_toggle: doc.kind == crate::workspace::ArtifactKind::Risup
+            && !doc.first_message.is_empty(),
         background_html: doc.background_html.clone(),
         global_note: doc.global_note.clone(),
         lorebook: doc.lorebook.clone(),
         event: event.to_string(),
+        default_vars: default_vars.clone(),
         vars,
         toggles: toggles.clone(),
         messages,
