@@ -1,4 +1,4 @@
-use super::{is_display_event, lua_val_to_string, LuaHostState};
+use super::{is_display_event, lua_val_to_string, LuaChatMessage, LuaHostState};
 use crate::simulate::{
     cbs_eval::{eval_cbs_text_with_env, CbsEnv},
     estimate_tokens,
@@ -10,7 +10,10 @@ use mlua::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::Ordering;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::Ordering,
+};
 
 const MAX_LUA_LOGS: usize = 1_000;
 const MAX_LUA_LOG_BYTES: usize = 4 * 1024 * 1024;
@@ -121,15 +124,29 @@ fn check_message_budget(st: &LuaHostState, replace_idx: Option<usize>, next_len:
     }
     let prev_len = replace_idx
         .and_then(|i| st.messages.get(i))
-        .map(|(_, d)| d.len())
+        .map(|m| m.data.len())
         .unwrap_or(0);
-    let cur_total: usize = st.messages.iter().map(|(_, d)| d.len()).sum();
+    let cur_total: usize = st.messages.iter().map(|m| m.data.len()).sum();
     if cur_total.saturating_sub(prev_len).saturating_add(next_len) > MAX_LUA_MESSAGE_BYTES {
         return Err(mlua::Error::RuntimeError(
             "Lua 채팅 메시지 총 용량 한도(64 MiB)를 초과했습니다.".into(),
         ));
     }
     Ok(())
+}
+
+fn expose_lua_message(lua: &Lua, msg: &LuaChatMessage) -> mlua::Result<Table> {
+    let tbl = lua.create_table()?;
+    tbl.set("role", msg.role.as_str())?;
+    tbl.set("data", msg.data.as_str())?;
+    if let Some(ref id) = msg.id {
+        tbl.set("id", id.as_str())?;
+        tbl.set("chatId", id.as_str())?;
+    }
+    if let Some(time) = msg.time {
+        tbl.set("time", time)?;
+    }
+    Ok(tbl)
 }
 
 fn ensure_chat_writable(st: &LuaHostState) -> mlua::Result<()> {
@@ -377,7 +394,40 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
     )?;
     globals.set(
         "getCharacterFirstMessage",
-        lua.create_function(|lua, _id: LuaValue| Ok(state_ref(lua)?.first_message.clone()))?,
+        lua.create_function(|lua, (_id, index): (LuaValue, Option<LuaValue>)| {
+            let g = state_ref(lua)?;
+            match index {
+                None | Some(LuaValue::Nil) => Ok(g.first_message.clone()),
+                Some(LuaValue::Integer(n)) => {
+                    if n == -1 {
+                        Ok(g.first_message.clone())
+                    } else if n < 0 {
+                        Ok(String::new())
+                    } else {
+                        Ok(g.alternate_greetings
+                            .get(n as usize)
+                            .cloned()
+                            .unwrap_or_default())
+                    }
+                }
+                Some(LuaValue::Number(f)) => {
+                    if !f.is_finite() {
+                        return Ok(String::new());
+                    }
+                    if f == -1.0 {
+                        return Ok(g.first_message.clone());
+                    }
+                    if f < 0.0 {
+                        return Ok(String::new());
+                    }
+                    Ok(g.alternate_greetings
+                        .get(f.floor() as usize)
+                        .cloned()
+                        .unwrap_or_default())
+                }
+                _ => Ok(String::new()),
+            }
+        })?,
     )?;
     globals.set(
         "getBackgroundEmbedding",
@@ -501,11 +551,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             let Some(pos) = resolve_chat_index(g.messages.len(), idx) else {
                 return Ok(LuaValue::Nil);
             };
-            let (role, data) = &g.messages[pos];
-            let tbl = lua.create_table()?;
-            tbl.set("role", role.as_str())?;
-            tbl.set("data", data.as_str())?;
-            Ok(LuaValue::Table(tbl))
+            Ok(LuaValue::Table(expose_lua_message(lua, &g.messages[pos])?))
         })?,
     )?;
     globals.set(
@@ -513,7 +559,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (_id, idx): (LuaValue, i64)| {
             let g = state_ref(lua)?;
             Ok(resolve_chat_index(g.messages.len(), idx)
-                .map(|pos| g.messages[pos].1.clone())
+                .map(|pos| g.messages[pos].data.clone())
                 .unwrap_or_default())
         })?,
     )?;
@@ -522,7 +568,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (_id, idx): (LuaValue, i64)| {
             let g = state_ref(lua)?;
             Ok(resolve_chat_index(g.messages.len(), idx)
-                .map(|pos| g.messages[pos].0.clone())
+                .map(|pos| g.messages[pos].role.clone())
                 .unwrap_or_default())
         })?,
     )?;
@@ -531,11 +577,8 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, _id: LuaValue| {
             let g = state_ref(lua)?;
             let arr = lua.create_table()?;
-            for (i, (role, data)) in g.messages.iter().enumerate() {
-                let item = lua.create_table()?;
-                item.set("role", role.as_str())?;
-                item.set("data", data.as_str())?;
-                arr.set(i + 1, item)?;
+            for (i, msg) in g.messages.iter().enumerate() {
+                arr.set(i + 1, expose_lua_message(lua, msg)?)?;
             }
             Ok(arr)
         })?,
@@ -547,11 +590,8 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             let n = count.unwrap_or(0).max(0) as usize;
             let start = g.messages.len().saturating_sub(n);
             let arr = lua.create_table()?;
-            for (i, (role, data)) in g.messages[start..].iter().enumerate() {
-                let item = lua.create_table()?;
-                item.set("role", role.as_str())?;
-                item.set("data", data.as_str())?;
-                arr.set(i + 1, item)?;
+            for (i, msg) in g.messages[start..].iter().enumerate() {
+                arr.set(i + 1, expose_lua_message(lua, msg)?)?;
             }
             Ok(arr)
         })?,
@@ -563,8 +603,8 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             Ok(g.messages
                 .iter()
                 .rev()
-                .find(|(r, _)| r == "user")
-                .map(|(_, d)| d.clone())
+                .find(|m| m.role == "user")
+                .map(|m| m.data.clone())
                 .unwrap_or_default())
         })?,
     )?;
@@ -575,9 +615,13 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             Ok(g.messages
                 .iter()
                 .rev()
-                .find(|(r, _)| r == "char")
-                .map(|(_, d)| d.clone())
-                .unwrap_or_else(|| g.first_message.clone()))
+                .find(|m| m.role == "char")
+                .map(|m| m.data.clone())
+                .unwrap_or_else(|| {
+                    g.active_greeting
+                        .clone()
+                        .unwrap_or_else(|| g.first_message.clone())
+                }))
         })?,
     )?;
     globals.set(
@@ -588,7 +632,12 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             let data = data.unwrap_or_default();
             check_message_budget(&g, None, data.len())?;
             let norm_role = if role == "user" { "user" } else { "char" };
-            g.messages.push((norm_role.into(), data));
+            g.messages.push(LuaChatMessage {
+                role: norm_role.into(),
+                data,
+                id: None,
+                time: None,
+            });
             Ok(())
         })?,
     )?;
@@ -600,7 +649,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             let data = data.unwrap_or_default();
             if let Some(pos) = resolve_chat_index(g.messages.len(), idx) {
                 check_message_budget(&g, Some(pos), data.len())?;
-                g.messages[pos].1 = data;
+                g.messages[pos].data = data;
             }
             Ok(())
         })?,
@@ -611,7 +660,7 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             let mut g = state_mut(lua)?;
             ensure_chat_writable(&g)?;
             if let Some(pos) = resolve_chat_index(g.messages.len(), idx) {
-                g.messages[pos].0 = if role == "user" { "user".into() } else { "char".into() };
+                g.messages[pos].role = if role == "user" { "user".into() } else { "char".into() };
             }
             Ok(())
         })?,
@@ -625,7 +674,15 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
             check_message_budget(&g, None, data.len())?;
             let pos = resolve_clamped_chat_pos(g.messages.len(), idx);
             let norm_role = if role == "user" { "user" } else { "char" };
-            g.messages.insert(pos, (norm_role.into(), data));
+            g.messages.insert(
+                pos,
+                LuaChatMessage {
+                    role: norm_role.into(),
+                    data,
+                    id: None,
+                    time: None,
+                },
+            );
             Ok(())
         })?,
     )?;
@@ -661,6 +718,15 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (_id, list): (LuaValue, Table)| {
             let mut g = state_mut(lua)?;
             ensure_chat_writable(&g)?;
+            let mut prior_by_id: HashMap<String, Option<i64>> = HashMap::new();
+            for prev in &g.messages {
+                if let Some(ref pid) = prev.id {
+                    if !pid.is_empty() {
+                        prior_by_id.insert(pid.clone(), prev.time);
+                    }
+                }
+            }
+            let mut seen_ids: HashSet<String> = HashSet::new();
             let mut next_msgs = Vec::new();
             let mut total_bytes = 0usize;
             for item in list.sequence_values::<Table>() {
@@ -689,7 +755,28 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
                         "Lua 채팅 메시지 총 용량 한도(64 MiB)를 초과했습니다.".into(),
                     ));
                 }
-                next_msgs.push((role, data));
+                let id_val = tbl.get::<LuaValue>("id").unwrap_or(LuaValue::Nil);
+                let chat_id_val = tbl.get::<LuaValue>("chatId").unwrap_or(LuaValue::Nil);
+                let candidate_id = match id_val {
+                    LuaValue::String(s) => s.to_str().ok().map(|v| v.to_string()),
+                    _ => match chat_id_val {
+                        LuaValue::String(s) => s.to_str().ok().map(|v| v.to_string()),
+                        _ => None,
+                    },
+                };
+                let (resolved_id, resolved_time) = match candidate_id {
+                    Some(cid) if !cid.is_empty() && seen_ids.insert(cid.clone()) => {
+                        let prior_time = prior_by_id.get(&cid).copied().flatten();
+                        (Some(cid), prior_time)
+                    }
+                    _ => (None, None),
+                };
+                next_msgs.push(LuaChatMessage {
+                    role,
+                    data,
+                    id: resolved_id,
+                    time: resolved_time,
+                });
             }
             g.messages = next_msgs;
             Ok(())
@@ -725,16 +812,54 @@ pub(super) fn register_risu_host_api(lua: &Lua) -> mlua::Result<()> {
     )?;
     globals.set(
         "__uifumi_interact",
-        lua.create_function(|lua, (kind, val): (String, LuaValue)| {
-            let mut g = state_mut(lua)?;
-            ensure_interaction_allowed(&g)?;
-            push_bounded_log(&mut g, format!("[{kind}] {}", lua_val_to_string(&val)))?;
-            match kind.as_str() {
-                "alertConfirm" => Ok(LuaValue::Boolean(true)),
-                "alertSelect" => Ok(LuaValue::String(lua.create_string("0")?)),
-                _ => Ok(LuaValue::String(lua.create_string("")?)),
-            }
-        })?,
+        lua.create_function(
+            |lua, (kind, val, default_val): (String, LuaValue, Option<LuaValue>)| {
+                let mut g = state_mut(lua)?;
+                ensure_interaction_allowed(&g)?;
+                let default_str = if kind == "alertInput" {
+                    match default_val {
+                        None | Some(LuaValue::Nil) => None,
+                        Some(LuaValue::String(s)) => {
+                            let st = s.to_str()?.to_string();
+                            if st.chars().count() > 10_000 {
+                                return Err(mlua::Error::RuntimeError(
+                                    "alertInput defaultValue 길이 한도(10,000자)를 초과했습니다."
+                                        .into(),
+                                ));
+                            }
+                            Some(st)
+                        }
+                        Some(v @ (LuaValue::Integer(_) | LuaValue::Number(_) | LuaValue::Boolean(_))) => {
+                            Some(lua_val_to_string(&v))
+                        }
+                        Some(_) => {
+                            return Err(mlua::Error::RuntimeError(
+                                "alertInput defaultValue는 문자열·숫자·불리언이어야 합니다."
+                                    .into(),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(ref def) = default_str {
+                    push_bounded_log(
+                        &mut g,
+                        format!("[{kind}] {} (default={def})", lua_val_to_string(&val)),
+                    )?;
+                } else {
+                    push_bounded_log(&mut g, format!("[{kind}] {}", lua_val_to_string(&val)))?;
+                }
+                match kind.as_str() {
+                    "alertConfirm" => Ok(LuaValue::Boolean(true)),
+                    "alertSelect" => Ok(LuaValue::String(lua.create_string("0")?)),
+                    "alertInput" => Ok(LuaValue::String(
+                        lua.create_string(default_str.as_deref().unwrap_or(""))?,
+                    )),
+                    _ => Ok(LuaValue::String(lua.create_string("")?)),
+                }
+            },
+        )?,
     )?;
     globals.set(
         "__uifumi_model",

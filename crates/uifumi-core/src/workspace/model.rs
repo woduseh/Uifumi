@@ -59,6 +59,18 @@ fn deserialize_prompt_type<'de, D: Deserializer<'de>>(
     deserialize_null_or(deserializer, default_prompt_type)
 }
 
+fn deserialize_onboarding_mode<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    deserialize_null_or(deserializer, default_onboarding_mode)
+}
+
+fn deserialize_onboarding_question_type<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    deserialize_null_or(deserializer, default_onboarding_question_type)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
@@ -256,6 +268,12 @@ pub(crate) fn default_regex_type() -> String {
 }
 pub(crate) fn default_prompt_type() -> String {
     "plain".into()
+}
+pub(crate) fn default_onboarding_mode() -> String {
+    "form".into()
+}
+pub(crate) fn default_onboarding_question_type() -> String {
+    "single".into()
 }
 
 #[derive(Debug, Serialize)]
@@ -830,6 +848,233 @@ impl PromptFrontmatter {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct OnboardingOption {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable, type = "Record<string, unknown>"))]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(crate) struct OnboardingOptionFile {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub value: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra: Map<String, Value>,
+}
+
+impl From<OnboardingOptionFile> for OnboardingOption {
+    fn from(o: OnboardingOptionFile) -> Self {
+        Self {
+            label: o.label,
+            value: o.value,
+            extra: o.extra,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct OnboardingQuestion {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub description: String,
+    #[serde(rename = "type", default = "default_onboarding_question_type")]
+    pub question_type: String,
+    #[serde(default)]
+    pub var_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub placeholder: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub options: Vec<OnboardingOption>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable, type = "Record<string, unknown>"))]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(crate) struct OnboardingQuestionFile {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
+    #[serde(
+        rename = "type",
+        default = "default_onboarding_question_type",
+        deserialize_with = "deserialize_onboarding_question_type"
+    )]
+    pub question_type: String,
+    #[serde(
+        default,
+        alias = "varName",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub var_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub required: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub placeholder: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub options: Vec<OnboardingOptionFile>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra: Map<String, Value>,
+}
+
+impl From<OnboardingQuestionFile> for OnboardingQuestion {
+    fn from(q: OnboardingQuestionFile) -> Self {
+        Self {
+            id: q.id,
+            title: q.title,
+            description: q.description,
+            question_type: q.question_type,
+            var_name: q.var_name,
+            required: q.required,
+            placeholder: q.placeholder,
+            options: q.options.into_iter().map(Into::into).collect(),
+            extra: q.extra,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CharacterOnboarding {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_onboarding_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub questions: Vec<OnboardingQuestion>,
+    #[serde(default)]
+    pub html: String,
+    #[serde(default)]
+    pub full_custom_html: bool,
+    #[serde(default)]
+    pub floating_button: bool,
+    #[serde(default)]
+    pub floating_button_html: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable, type = "Record<string, unknown>"))]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OnboardingConfigFileRef<'a> {
+    pub enabled: bool,
+    pub mode: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub title: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub description: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full_custom_html: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub floating_button: bool,
+    #[serde(skip_serializing_if = "<[OnboardingQuestion]>::is_empty")]
+    pub questions: &'a [OnboardingQuestion],
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub extra: &'a Map<String, Value>,
+}
+
+impl CharacterOnboarding {
+    pub(crate) fn as_config_file_ref(&self) -> OnboardingConfigFileRef<'_> {
+        OnboardingConfigFileRef {
+            enabled: self.enabled,
+            mode: &self.mode,
+            title: &self.title,
+            description: &self.description,
+            full_custom_html: self.full_custom_html,
+            floating_button: self.floating_button,
+            questions: &self.questions,
+            extra: &self.extra,
+        }
+    }
+
+    pub(crate) fn config_eq(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.mode == other.mode
+            && self.title == other.title
+            && self.description == other.description
+            && self.full_custom_html == other.full_custom_html
+            && self.floating_button == other.floating_button
+            && self.questions == other.questions
+            && self.extra == other.extra
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(crate) struct OnboardingConfigFile {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub enabled: bool,
+    #[serde(
+        default = "default_onboarding_mode",
+        deserialize_with = "deserialize_onboarding_mode"
+    )]
+    pub mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
+    #[serde(
+        default,
+        alias = "fullCustomHTML",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub full_custom_html: bool,
+    #[serde(
+        default,
+        alias = "floatingButton",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub floating_button: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub questions: Vec<OnboardingQuestionFile>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra: Map<String, Value>,
+}
+
+impl OnboardingConfigFile {
+    pub(crate) fn into_onboarding(
+        self,
+        html: String,
+        floating_button_html: String,
+    ) -> CharacterOnboarding {
+        CharacterOnboarding {
+            enabled: self.enabled,
+            mode: self.mode,
+            title: self.title,
+            description: self.description,
+            questions: self.questions.into_iter().map(Into::into).collect(),
+            html,
+            full_custom_html: self.full_custom_html,
+            floating_button: self.floating_button,
+            floating_button_html,
+            extra: self.extra,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AssetEntry {
@@ -862,6 +1107,9 @@ pub struct WorkspaceDocument {
     pub variables: String,
     pub toggles: String,
     pub background_html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub onboarding: Option<CharacterOnboarding>,
     pub greetings: Vec<GreetingItem>,
     pub lorebook: Vec<LorebookItem>,
     pub lua_triggers: Vec<LuaTriggerItem>,
@@ -973,6 +1221,11 @@ pub enum WorkspacePatch {
         field: RootTextField,
         value: String,
     },
+    SetOnboarding {
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable))]
+        onboarding: Option<CharacterOnboarding>,
+    },
     SetGreetings {
         greetings: Vec<GreetingItem>,
     },
@@ -1030,6 +1283,7 @@ impl WorkspacePatch {
                 RootTextField::Toggles => doc.toggles = value,
                 RootTextField::BackgroundHtml => doc.background_html = value,
             },
+            WorkspacePatch::SetOnboarding { onboarding } => doc.onboarding = onboarding,
             WorkspacePatch::SetGreetings { greetings } => doc.greetings = greetings,
             WorkspacePatch::UpsertGreeting { index, item } => {
                 if index < doc.greetings.len() {

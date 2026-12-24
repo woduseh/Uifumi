@@ -76,6 +76,8 @@ pub struct TestTurn {
     pub lua_event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_mock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeting_index: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
     pub variables: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
@@ -107,6 +109,8 @@ pub struct TestScenario {
     pub run_lua: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_mock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeting_index: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
     pub variables: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_yaml_string_map")]
@@ -297,6 +301,7 @@ fn run_single_scenario(
                 .llm_mock
                 .clone()
                 .or_else(|| scenario.llm_mock.clone()),
+            greeting_index: scenario.greeting_index,
         };
 
         let res = simulate_turn(doc, &sim_req, &mut state);
@@ -408,6 +413,7 @@ fn run_single_scenario(
             history.push(SimChatMessage {
                 role: "user".into(),
                 content: turn.user.clone(),
+                ..Default::default()
             });
         }
         let assistant_msg = turn
@@ -418,6 +424,7 @@ fn run_single_scenario(
             history.push(SimChatMessage {
                 role: "assistant".into(),
                 content: assistant_msg,
+                ..Default::default()
             });
         }
 

@@ -2,12 +2,14 @@ use crate::{
     codec_charx::normalize_zip_path,
     frontmatter::{deserialize_yaml_safe, normalize_lf, parse_frontmatter_with_flag},
     workspace::{
+        mappers::parse_risu_onboarding,
         materialize::load_raw_sidecar,
         model::{
-            ArtifactKind, AssetEntry, GreetingItem, GreetingOrderFile, LoreFolderRecord,
-            LoreFrontmatter, LoreOrderFile, LorebookItem, LuaOrderFile, LuaTriggerItem,
-            ManifestFile, PromptBlockItem, PromptFrontmatter, RegexFile, RegexItem,
-            SimpleOrderFile, WorkspaceDocument, WorkspaceManifest, WORKSPACE_FORMAT_VERSION,
+            default_onboarding_mode, ArtifactKind, AssetEntry, CharacterOnboarding, GreetingItem,
+            GreetingOrderFile, LoreFolderRecord, LoreFrontmatter, LoreOrderFile, LorebookItem,
+            LuaOrderFile, LuaTriggerItem, ManifestFile, OnboardingConfigFile, PromptBlockItem,
+            PromptFrontmatter, RegexFile, RegexItem, SimpleOrderFile, WorkspaceDocument,
+            WorkspaceManifest, WORKSPACE_FORMAT_VERSION,
         },
         slug::is_legacy_numbered_stem,
     },
@@ -125,6 +127,17 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
     } else {
         String::new()
     };
+    let onboarding = if kind == ArtifactKind::Charx {
+        match load_onboarding_dir(workspace_dir)? {
+            Some(ob) => Some(ob),
+            None if !raw.present_keys.contains("card.risuai.onboarding") => card
+                .and_then(|c| c.pointer("/extensions/risuai/onboarding"))
+                .and_then(parse_risu_onboarding),
+            None => None,
+        }
+    } else {
+        None
+    };
 
     Ok(WorkspaceDocument {
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
@@ -140,6 +153,7 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
         variables,
         toggles,
         background_html,
+        onboarding,
         greetings,
         lorebook,
         lua_triggers,
@@ -171,6 +185,9 @@ pub fn reload_workspace_paths(
     let mut reload_regex_all = false;
     let mut reload_prompts_all = false;
     let mut reload_assets = false;
+    let mut reload_ob_config = false;
+    let mut reload_ob_html = false;
+    let mut reload_ob_fab = false;
 
     let mut single_greetings: Vec<String> = Vec::new();
     let mut single_lorebook: Vec<String> = Vec::new();
@@ -241,6 +258,15 @@ pub fn reload_workspace_paths(
             }
             "personality.md" if next.kind == ArtifactKind::Charx => {
                 next.personality = read_text_opt(&workspace_dir.join("personality.md"))?;
+            }
+            "onboarding/config.yaml" if next.kind == ArtifactKind::Charx => {
+                reload_ob_config = true;
+            }
+            "onboarding/index.html" if next.kind == ArtifactKind::Charx => {
+                reload_ob_html = true;
+            }
+            "onboarding/floating-button.html" if next.kind == ArtifactKind::Charx => {
+                reload_ob_fab = true;
             }
             "scripts/triggers.json" => {
                 next.trigger_scripts = load_triggers_file(workspace_dir)?;
@@ -448,7 +474,116 @@ pub fn reload_workspace_paths(
         next.assets = scan_assets(workspace_dir)?;
     }
 
+    if reload_ob_config || reload_ob_html || reload_ob_fab {
+        let ob_dir = workspace_dir.join("onboarding");
+        let cfg_path = ob_dir.join("config.yaml");
+        let html_path = ob_dir.join("index.html");
+        let fab_path = ob_dir.join("floating-button.html");
+
+        if reload_ob_config {
+            let next_html = if reload_ob_html {
+                read_text_opt(&html_path)?
+            } else {
+                next.onboarding
+                    .as_ref()
+                    .map(|o| o.html.clone())
+                    .unwrap_or_default()
+            };
+            let next_fab = if reload_ob_fab {
+                read_text_opt(&fab_path)?
+            } else {
+                next.onboarding
+                    .as_ref()
+                    .map(|o| o.floating_button_html.clone())
+                    .unwrap_or_default()
+            };
+            if cfg_path.is_file() {
+                let mut cfg: OnboardingConfigFile =
+                    read_optional_yaml(&cfg_path, "onboarding/config.yaml")?;
+                if cfg.mode.is_empty() {
+                    cfg.mode = default_onboarding_mode();
+                }
+                next.onboarding = Some(cfg.into_onboarding(next_html, next_fab));
+            } else if next_html.is_empty() && next_fab.is_empty() {
+                next.onboarding = None;
+            } else {
+                next.onboarding = Some(CharacterOnboarding {
+                    mode: if !next_html.is_empty() {
+                        "html".into()
+                    } else {
+                        default_onboarding_mode()
+                    },
+                    html: next_html,
+                    floating_button: !next_fab.is_empty(),
+                    floating_button_html: next_fab,
+                    ..Default::default()
+                });
+            }
+        } else {
+            let html_opt = if reload_ob_html {
+                Some(read_text_opt(&html_path)?)
+            } else {
+                None
+            };
+            let fab_opt = if reload_ob_fab {
+                Some(read_text_opt(&fab_path)?)
+            } else {
+                None
+            };
+            if let Some(ref mut ob) = next.onboarding {
+                if let Some(h) = html_opt {
+                    ob.html = h;
+                }
+                if let Some(f) = fab_opt {
+                    ob.floating_button_html = f;
+                }
+                if !cfg_path.is_file()
+                    && ob.html.is_empty()
+                    && ob.floating_button_html.is_empty()
+                {
+                    next.onboarding = None;
+                }
+            } else if html_path.is_file() || fab_path.is_file() {
+                next.onboarding = load_onboarding_dir(workspace_dir)?;
+            }
+        }
+    }
+
     Ok(next)
+}
+
+fn load_onboarding_dir(workspace_dir: &Path) -> Result<Option<CharacterOnboarding>> {
+    let dir = workspace_dir.join("onboarding");
+    let cfg_path = dir.join("config.yaml");
+    let html_path = dir.join("index.html");
+    let fab_path = dir.join("floating-button.html");
+
+    let has_cfg = cfg_path.is_file();
+    let has_html = html_path.is_file();
+    let has_fab = fab_path.is_file();
+    if !has_cfg && !has_html && !has_fab {
+        return Ok(None);
+    }
+
+    let html = read_text_opt(&html_path)?;
+    let fab_html = read_text_opt(&fab_path)?;
+    let mut cfg: OnboardingConfigFile = if has_cfg {
+        read_optional_yaml(&cfg_path, "onboarding/config.yaml")?
+    } else {
+        OnboardingConfigFile {
+            mode: if !html.is_empty() {
+                "html".into()
+            } else {
+                default_onboarding_mode()
+            },
+            floating_button: !fab_html.is_empty(),
+            ..Default::default()
+        }
+    };
+    if cfg.mode.is_empty() {
+        cfg.mode = default_onboarding_mode();
+    }
+    Ok(Some(cfg.into_onboarding(html, fab_html)))
 }
 
 fn load_greetings_dir(workspace_dir: &Path, is_legacy_v1: bool) -> Result<Vec<GreetingItem>> {

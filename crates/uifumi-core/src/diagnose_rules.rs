@@ -1,7 +1,7 @@
 use crate::{
     cbs::{LineIndex, Severity},
     diagnose::DiagnosticFinding,
-    workspace::WorkspaceDocument,
+    workspace::{CharacterOnboarding, WorkspaceDocument},
 };
 use regex::Regex;
 use serde::Deserialize;
@@ -408,7 +408,7 @@ fn risu_uri_attr_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"\b(risu-(?:btn|trigger|form))\s*=\s*["']\s*([A-Za-z][A-Za-z0-9+.-]*:[^"']*)["']"#,
+            r#"(?i)(?:^|[\s/])(risu-(?:btn|trigger|form))\s*=\s*["']\s*([A-Za-z][A-Za-z0-9+.-]*:[^"']*)["']"#,
         )
         .unwrap()
     })
@@ -421,7 +421,36 @@ fn form_control_tag_re() -> &'static Regex {
 
 fn name_or_id_attr_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)\b(name|id)\s*=\s*(?:"([^"<>]+)"|'([^'<>]+)')"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[\s/])(name|id)\s*=\s*(?:"([^"<>]+)"|'([^'<>]+)')"#).unwrap()
+    })
+}
+
+fn onboarding_binding_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:^|[\s/])(risu-change-var-name|risu-change-var-value|risu-change-var-mode|risu-onboarding-action)\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)')"#,
+        )
+        .unwrap()
+    })
+}
+
+fn onboarding_forbidden_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)<\s*(script|iframe|frame|object|embed|base|meta|link)\b").unwrap()
+    })
+}
+
+fn style_open_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)<style\b[^>]*>").unwrap())
+}
+
+fn style_close_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)</style\s*>").unwrap())
 }
 
 fn is_risu_dom_clobber_name(val: &str) -> bool {
@@ -508,12 +537,15 @@ pub(crate) fn scan_risu_dompurify_hazards(
         let Some(full) = cap.get(0) else {
             continue;
         };
-        let attr = cap[1].trim();
+        let Some(attr_m) = cap.get(1) else {
+            continue;
+        };
+        let attr = attr_m.as_str().trim();
         let val = cap[2].trim();
         if val.contains("..") || val.contains("{{") {
             continue;
         }
-        let (line, column) = line_index.line_col(raw_text, full.start());
+        let (line, column) = line_index.line_col(raw_text, attr_m.start());
         let (end_line, end_column) = line_index.line_col(raw_text, full.end());
         out.push(DomPurifyHazard {
             code: "html.dompurify-uri-scheme",
@@ -530,10 +562,13 @@ pub(crate) fn scan_risu_dompurify_hazards(
     for tag_m in form_control_tag_re().find_iter(masked_text) {
         let tag_slice = tag_m.as_str();
         for cap in name_or_id_attr_re().captures_iter(tag_slice) {
-            let Some(attr_m) = cap.get(0) else {
+            let Some(full_m) = cap.get(0) else {
                 continue;
             };
-            let attr_key = &cap[1];
+            let Some(key_m) = cap.get(1) else {
+                continue;
+            };
+            let attr_key = key_m.as_str();
             let val = cap
                 .get(2)
                 .or_else(|| cap.get(3))
@@ -543,8 +578,8 @@ pub(crate) fn scan_risu_dompurify_hazards(
                 continue;
             }
             if is_risu_dom_clobber_name(val) {
-                let abs_start = tag_m.start() + attr_m.start();
-                let abs_end = tag_m.start() + attr_m.end();
+                let abs_start = tag_m.start() + key_m.start();
+                let abs_end = tag_m.start() + full_m.end();
                 let (line, column) = line_index.line_col(raw_text, abs_start);
                 let (end_line, end_column) = line_index.line_col(raw_text, abs_end);
                 out.push(DomPurifyHazard {
@@ -562,4 +597,201 @@ pub(crate) fn scan_risu_dompurify_hazards(
     }
 
     out
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OnboardingVarWrite {
+    pub name: String,
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+}
+
+pub(crate) fn scan_onboarding_html(
+    raw_text: &str,
+    masked_text: &str,
+    line_index: &LineIndex,
+) -> (Vec<OnboardingVarWrite>, Vec<DomPurifyHazard>) {
+    let mut writes = Vec::new();
+    let mut hazards = Vec::new();
+
+    if masked_text.contains("risu-") {
+        for cap in onboarding_binding_attr_re().captures_iter(masked_text) {
+            let Some(full_m) = cap.get(0) else {
+                continue;
+            };
+            let Some(key_m) = cap.get(1) else {
+                continue;
+            };
+            let attr_lower = key_m.as_str().to_ascii_lowercase();
+            let val_m = cap.get(2).or_else(|| cap.get(3));
+            let val = val_m.map(|m| m.as_str().trim()).unwrap_or("");
+
+            match attr_lower.as_str() {
+                "risu-change-var-name" => {
+                    if val.is_empty() {
+                        let (line, column) = line_index.line_col(raw_text, key_m.start());
+                        let (end_line, end_column) = line_index.line_col(raw_text, full_m.end());
+                        hazards.push(DomPurifyHazard {
+                            code: "html.onboarding-empty-var-name",
+                            line,
+                            column,
+                            end_line,
+                            end_column,
+                            message: "`risu-change-var-name` 속성의 대상 변수 이름이 비어 있습니다."
+                                .into(),
+                        });
+                    } else if !val.contains("{{") {
+                        let span_start = val_m.map(|m| m.start()).unwrap_or(key_m.start());
+                        let span_end = val_m.map(|m| m.end()).unwrap_or(full_m.end());
+                        let (line, column) = line_index.line_col(raw_text, span_start);
+                        let (end_line, end_column) = line_index.line_col(raw_text, span_end);
+                        writes.push(OnboardingVarWrite {
+                            name: val.to_string(),
+                            line,
+                            column,
+                            end_line,
+                            end_column,
+                        });
+                    }
+                }
+                "risu-change-var-mode"
+                    if !val.is_empty()
+                        && !val.contains("{{")
+                        && !matches!(val.to_ascii_lowercase().as_str(), "set" | "toggle") =>
+                {
+                    let (line, column) = line_index.line_col(raw_text, key_m.start());
+                    let (end_line, end_column) = line_index.line_col(raw_text, full_m.end());
+                    hazards.push(DomPurifyHazard {
+                        code: "html.onboarding-invalid-attr",
+                        line,
+                        column,
+                        end_line,
+                        end_column,
+                        message: format!(
+                            "`risu-change-var-mode` 값은 'set' 또는 'toggle'이어야 합니다(현재: '{val}')."
+                        ),
+                    });
+                }
+                "risu-onboarding-action"
+                    if !val.is_empty()
+                        && !val.contains("{{")
+                        && !matches!(val.to_ascii_lowercase().as_str(), "done" | "skip" | "close") =>
+                {
+                    let (line, column) = line_index.line_col(raw_text, key_m.start());
+                    let (end_line, end_column) = line_index.line_col(raw_text, full_m.end());
+                    hazards.push(DomPurifyHazard {
+                        code: "html.onboarding-invalid-attr",
+                        line,
+                        column,
+                        end_line,
+                        end_column,
+                        message: format!(
+                            "`risu-onboarding-action` 값은 'done', 'skip', 'close' 중 하나여야 합니다(현재: '{val}')."
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if masked_text.contains('<') {
+        for cap in onboarding_forbidden_tag_re().captures_iter(masked_text) {
+            let Some(full_m) = cap.get(0) else {
+                continue;
+            };
+            let tag = cap[1].to_ascii_lowercase();
+            let (line, column) = line_index.line_col(raw_text, full_m.start());
+            let (end_line, end_column) = line_index.line_col(raw_text, full_m.end());
+            hazards.push(DomPurifyHazard {
+                code: "html.onboarding-forbidden-tag",
+                line,
+                column,
+                end_line,
+                end_column,
+                message: format!(
+                    "온보딩 HTML의 <{tag}> 태그는 보안 정책(DOMPurify)에 의해 제거됩니다."
+                ),
+            });
+        }
+
+        let open_count = style_open_tag_re().find_iter(masked_text).count();
+        let close_count = style_close_tag_re().find_iter(masked_text).count();
+        if open_count > close_count {
+            if let Some(m) = style_open_tag_re().find_iter(masked_text).last() {
+                let (line, column) = line_index.line_col(raw_text, m.start());
+                let (end_line, end_column) = line_index.line_col(raw_text, m.end());
+                hazards.push(DomPurifyHazard {
+                    code: "html.unclosed-style",
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    message: "닫히지 않은 <style> 태그가 있습니다(</style> 필요).".into(),
+                });
+            }
+        }
+    }
+
+    (writes, hazards)
+}
+
+pub(crate) fn check_onboarding_config(
+    ob: &CharacterOnboarding,
+    findings: &mut Vec<DiagnosticFinding>,
+) {
+    if !matches!(ob.mode.as_str(), "form" | "html") {
+        findings.push(DiagnosticFinding {
+            section: "onboarding".into(),
+            code: "onboarding.invalid-mode".into(),
+            severity: Severity::Warning,
+            file: "onboarding/config.yaml".into(),
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            message: format!(
+                "알 수 없는 온보딩 모드 '{}'입니다('form' 또는 'html'만 지원).",
+                ob.mode
+            ),
+        });
+    }
+    for (idx, q) in ob.questions.iter().enumerate() {
+        if !matches!(q.question_type.as_str(), "single" | "multiple" | "text") {
+            findings.push(DiagnosticFinding {
+                section: "onboarding".into(),
+                code: "onboarding.invalid-question-type".into(),
+                severity: Severity::Warning,
+                file: "onboarding/config.yaml".into(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                message: format!(
+                    "온보딩 질문 #{}의 타입 '{}'이(가) 유효하지 않습니다('single', 'multiple', 'text'만 지원).",
+                    idx + 1,
+                    q.question_type
+                ),
+            });
+        }
+        if ob.enabled && ob.mode == "form" && q.var_name.trim().is_empty() {
+            findings.push(DiagnosticFinding {
+                section: "onboarding".into(),
+                code: "onboarding.empty-var-name".into(),
+                severity: Severity::Warning,
+                file: "onboarding/config.yaml".into(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                message: format!(
+                    "온보딩 질문 #{}('{}')에 var_name이 비어 있어 런타임에서 무시됩니다.",
+                    idx + 1,
+                    if q.title.is_empty() { &q.id } else { &q.title }
+                ),
+            });
+        }
+    }
 }

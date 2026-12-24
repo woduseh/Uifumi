@@ -10,7 +10,10 @@ use crate::{
     codec_risup::{parse_risup, RisupArchive, RisupCompressionMode},
     diagnose::parallel_map,
     workspace::{
-        mappers::{parse_prompt_blocks, parse_regex_entries, parse_risu_lore_entries},
+        mappers::{
+            parse_prompt_blocks, parse_regex_entries, parse_risu_lore_entries,
+            parse_risu_onboarding,
+        },
         materialize::{save_workspace_incremental, write_raw_sidecar},
         model::{
             ArtifactKind, GreetingItem, PromptBlockItem, RawSidecar, RisumAssetRecord,
@@ -121,6 +124,7 @@ pub fn init_workspace(
         variables: String::new(),
         toggles: String::new(),
         background_html: String::new(),
+        onboarding: None,
         greetings: Vec::new(),
         lorebook: Vec::new(),
         lua_triggers: Vec::new(),
@@ -437,6 +441,7 @@ fn unpack_charx_metadata(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        onboarding: risu_ext.get("onboarding").and_then(parse_risu_onboarding),
         greetings: alt_greetings,
         lorebook: parsed_lore,
         lua_triggers,
@@ -682,6 +687,7 @@ fn unpack_risum_metadata(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        onboarding: None,
         greetings: Vec::new(),
         lorebook: parsed_lore,
         lua_triggers,
@@ -863,6 +869,7 @@ pub(crate) fn unpack_risup_archive(
             .unwrap_or("")
             .to_string(),
         background_html: String::new(),
+        onboarding: None,
         greetings: Vec::new(),
         lorebook: Vec::new(),
         lua_triggers: Vec::new(),

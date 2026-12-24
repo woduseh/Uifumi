@@ -2,9 +2,9 @@ use crate::{
     cbs::{analyze_cbs_with_cst, CbsNode, LineIndex, Severity},
     codec_charx::normalize_regex_type,
     diagnose_rules::{
-        check_lore_folder_integrity, check_lore_order_dangling_folders,
+        check_lore_folder_integrity, check_lore_order_dangling_folders, check_onboarding_config,
         check_toggles_and_variables, parse_risu_regex_flag, parse_risu_variables,
-        scan_risu_dompurify_hazards, DomPurifyHazard,
+        scan_onboarding_html, scan_risu_dompurify_hazards, DomPurifyHazard,
     },
     lua_analysis::{analyze_lua_detailed, LuaVarWritePattern},
     simulate::{compile_cached_regex, parse_lore_decorators, parse_lore_regex_spec},
@@ -66,6 +66,11 @@ const MAX_WORKSPACE_WALK_DEPTH: usize = 32;
 fn img_src_attr_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"(?i)<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']"#).unwrap())
+}
+
+fn embedded_asset_uri_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"embedd?ed://assets/[^\s"'<>)}\]]+"#).unwrap())
 }
 
 fn strip_final_extension(path: &str) -> Option<&str> {
@@ -234,6 +239,7 @@ pub fn diagnose_workspaces_parallel(dirs: &[PathBuf]) -> Vec<(PathBuf, Result<Di
 enum TextCheckMode {
     Markdown,
     Html,
+    OnboardingHtml,
     RegexOut,
 }
 
@@ -477,6 +483,7 @@ fn text_unit_hash(text: &str, mode: TextCheckMode) -> u64 {
         TextCheckMode::Markdown => 1u64,
         TextCheckMode::Html => 2u64,
         TextCheckMode::RegexOut => 3u64,
+        TextCheckMode::OnboardingHtml => 4u64,
     };
     fnv1a_64(text.as_bytes()) ^ (mode_tag.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
@@ -585,6 +592,7 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
         });
     }
 
+    let mut seen_asset_spans: HashSet<(usize, usize)> = HashSet::new();
     if masked.contains("<img") || masked.contains("<IMG") {
         for cap in img_src_attr_re().captures_iter(&masked) {
             let Some(src_m) = cap.get(1) else {
@@ -594,6 +602,7 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
             if is_ignored_asset_target(raw, mode) {
                 continue;
             }
+            seen_asset_spans.insert((src_m.start(), src_m.end()));
             let (line, column) = line_index.line_col(text, src_m.start());
             let (end_line, end_column) = line_index.line_col(text, src_m.end());
             asset_refs.push(ScannedAssetRef {
@@ -607,7 +616,53 @@ fn analyze_text_unit(file: &str, text: &str, mode: TextCheckMode) -> CachedTextU
         }
     }
 
-    let dompurify_hazards = scan_risu_dompurify_hazards(text, &masked, &line_index);
+    if matches!(mode, TextCheckMode::Html | TextCheckMode::OnboardingHtml)
+        && masked.contains("embed")
+    {
+        for m in embedded_asset_uri_re().find_iter(&masked) {
+            if seen_asset_spans
+                .iter()
+                .any(|&(s, e)| m.start() >= s && m.end() <= e)
+            {
+                continue;
+            }
+            let raw = m.as_str().trim();
+            if is_ignored_asset_target(raw, mode) {
+                continue;
+            }
+            let (line, column) = line_index.line_col(text, m.start());
+            let (end_line, end_column) = line_index.line_col(text, m.end());
+            asset_refs.push(ScannedAssetRef {
+                line,
+                column,
+                end_line,
+                end_column,
+                normalized: normalize_asset_ref(raw),
+                raw: raw.to_string(),
+            });
+        }
+    }
+
+    let mut dompurify_hazards = scan_risu_dompurify_hazards(text, &masked, &line_index);
+    if mode == TextCheckMode::OnboardingHtml {
+        let (ob_writes, ob_hazards) = scan_onboarding_html(text, &masked, &line_index);
+        for write in ob_writes {
+            defined_chat_vars.push(write.name.clone());
+            var_refs.push(TrackedVarRef {
+                name: write.name,
+                loc: VarLocation {
+                    file: file.to_string(),
+                    line: write.line,
+                    scope: "chat".into(),
+                    access: "write".into(),
+                },
+                column: write.column,
+                end_line: Some(write.end_line),
+                end_column: Some(write.end_column),
+            });
+        }
+        dompurify_hazards.extend(ob_hazards);
+    }
 
     CachedTextUnit {
         hash,
@@ -870,6 +925,46 @@ fn diagnose_document_inner(
         );
     }
     check_toggles_and_variables(&doc.toggles, &doc.variables, &mut acc.findings);
+
+    if let Some(ref ob) = doc.onboarding {
+        check_onboarding_config(ob, &mut acc.findings);
+        for q in &ob.questions {
+            let var_name = q.var_name.trim();
+            if !var_name.is_empty() {
+                acc.defined_chat_vars.insert(var_name.to_string());
+                acc.record_var_ref(TrackedVarRef {
+                    name: var_name.to_string(),
+                    loc: VarLocation {
+                        file: "onboarding/config.yaml".into(),
+                        line: 1,
+                        scope: "chat".into(),
+                        access: "write".into(),
+                    },
+                    column: 1,
+                    end_line: None,
+                    end_column: None,
+                });
+            }
+        }
+        check_text_block_cached(
+            "onboarding:index.html".into(),
+            "onboarding/index.html".into(),
+            &ob.html,
+            TextCheckMode::OnboardingHtml,
+            &asset_keys,
+            cache.as_deref_mut(),
+            &mut acc,
+        );
+        check_text_block_cached(
+            "onboarding:floating-button.html".into(),
+            "onboarding/floating-button.html".into(),
+            &ob.floating_button_html,
+            TextCheckMode::OnboardingHtml,
+            &asset_keys,
+            cache.as_deref_mut(),
+            &mut acc,
+        );
+    }
 
     for (idx, g) in doc.greetings.iter().enumerate() {
         check_text_block_cached(
@@ -1500,5 +1595,163 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "lore.folder-order-mismatch" && f.file == "lorebook/_order.yaml"));
+    }
+
+    #[test]
+    fn diagnoses_character_onboarding_html_vars_assets_and_config() {
+        use crate::workspace::{CharacterOnboarding, OnboardingOption, OnboardingQuestion};
+
+        // 1. Valid onboarding: question varName + risu-change-var-name prevent undefined-read,
+        //    onboarding attributes with clobber-like names or colons do NOT false-positive,
+        //    and valid assets across CBS, <img>, and embeded:// are resolved.
+        let clean_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            first_message: "Class={{getvar::hero_class}} / Title={{getvar::title}}".into(),
+            assets: vec![
+                AssetEntry {
+                    aliases: vec![],
+                    name: "hero".into(),
+                    path: "assets/other/hero.png".into(),
+                    ext: "png".into(),
+                    size_bytes: 16,
+                    is_icon: false,
+                },
+                AssetEntry {
+                    aliases: vec![],
+                    name: "banner".into(),
+                    path: "assets/other/banner.png".into(),
+                    ext: "png".into(),
+                    size_bytes: 16,
+                    is_icon: false,
+                },
+                AssetEntry {
+                    aliases: vec![],
+                    name: "fab_icon".into(),
+                    path: "assets/other/fab_icon.webp".into(),
+                    ext: "webp".into(),
+                    size_bytes: 16,
+                    is_icon: false,
+                },
+            ],
+            onboarding: Some(CharacterOnboarding {
+                enabled: true,
+                mode: "form".into(),
+                title: "Start".into(),
+                description: "Choose".into(),
+                questions: vec![OnboardingQuestion {
+                    id: "q1".into(),
+                    title: "Class".into(),
+                    question_type: "single".into(),
+                    var_name: "hero_class".into(),
+                    options: vec![OnboardingOption {
+                        label: "Knight".into(),
+                        value: "knight".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                html: concat!(
+                    "<div style=\"background:url(embeded://assets/other/hero.png)\">",
+                    "<img src=\"banner.png\">{{img::hero}}",
+                    "<button risu-change-var-name=\"title\" risu-change-var-value=\"route:harbor\" ",
+                    "risu-change-var-mode=\"set\" risu-onboarding-action=\"done\">Begin</button>",
+                    "</div>"
+                )
+                .into(),
+                full_custom_html: false,
+                floating_button: true,
+                floating_button_html: "<button>{{img::fab_icon}}</button>".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let clean_rep = diagnose_document(&clean_doc);
+        assert!(
+            clean_rep.findings.is_empty(),
+            "expected zero findings on clean onboarding, got: {:?}",
+            clean_rep.findings
+        );
+        assert!(clean_rep.var_references.contains_key("hero_class"));
+        assert!(clean_rep.var_references.contains_key("title"));
+
+        // 2. Broken onboarding: catches invalid config, bad onboarding attributes, forbidden tags,
+        //    unclosed <style>, CBS errors, and missing assets in html & floatingButtonHTML.
+        let broken_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            onboarding: Some(CharacterOnboarding {
+                enabled: true,
+                mode: "wizard".into(),
+                questions: vec![OnboardingQuestion {
+                    id: "q_bad".into(),
+                    title: "Broken".into(),
+                    question_type: "slider".into(),
+                    var_name: "".into(),
+                    ..Default::default()
+                }],
+                html: concat!(
+                    "<style>.card{color:red}\n",
+                    "<script>alert(1)</script>\n",
+                    "<button risu-change-var-name=\"\" risu-change-var-mode=\"append\" risu-onboarding-action=\"reset\">X</button>\n",
+                    "{{img::ghost}} url(embeded://assets/other/nope.png) {{#when::1}}unclosed"
+                )
+                .into(),
+                floating_button: true,
+                floating_button_html: "<img src=\"missing_fab.png\">".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let broken_rep = diagnose_document(&broken_doc);
+        assert!(!broken_rep.ok);
+        let has = |code: &str, file: &str| {
+            broken_rep
+                .findings
+                .iter()
+                .any(|f| f.code == code && f.file == file)
+        };
+        assert!(has("onboarding.invalid-mode", "onboarding/config.yaml"));
+        assert!(has("onboarding.invalid-question-type", "onboarding/config.yaml"));
+        assert!(has("html.onboarding-empty-var-name", "onboarding/index.html"));
+        assert_eq!(
+            broken_rep
+                .findings
+                .iter()
+                .filter(|f| f.code == "html.onboarding-invalid-attr"
+                    && f.file == "onboarding/index.html")
+                .count(),
+            2,
+            "findings={:?}",
+            broken_rep.findings
+        );
+        assert!(has("html.onboarding-forbidden-tag", "onboarding/index.html"));
+        assert!(has("html.unclosed-style", "onboarding/index.html"));
+        assert!(has("assets.missing-reference", "onboarding/index.html"));
+        assert!(has("assets.missing-reference", "onboarding/floating-button.html"));
+        assert!(broken_rep
+            .findings
+            .iter()
+            .any(|f| f.section == "cbs" && f.file == "onboarding/index.html"));
+
+        // 3. Active form mode with empty question var_name emits onboarding.empty-var-name.
+        let empty_var_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            onboarding: Some(CharacterOnboarding {
+                enabled: true,
+                mode: "form".into(),
+                questions: vec![OnboardingQuestion {
+                    id: "q_empty".into(),
+                    title: "MissingVar".into(),
+                    question_type: "text".into(),
+                    var_name: " ".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let empty_var_rep = diagnose_document(&empty_var_doc);
+        assert!(empty_var_rep.findings.iter().any(|f| {
+            f.code == "onboarding.empty-var-name" && f.file == "onboarding/config.yaml"
+        }));
     }
 }

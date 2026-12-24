@@ -95,7 +95,7 @@ fn diff_json_values(
                 match (em.get(k), am.get(k)) {
                     (Some(ev), Some(av)) => diff_json_values(&child_ptr, ev, av, drifts, max_drifts),
                     (Some(ev), None) => {
-                        if !is_benign_empty_default(k, ev) {
+                        if !is_benign_empty_default_at(&child_ptr, k, ev) {
                             drifts.push(RoundtripDrift {
                                 pointer: child_ptr,
                                 expected: summarize_val(ev),
@@ -104,7 +104,7 @@ fn diff_json_values(
                         }
                     }
                     (None, Some(av)) => {
-                        if !is_benign_empty_default(k, av) {
+                        if !is_benign_empty_default_at(&child_ptr, k, av) {
                             drifts.push(RoundtripDrift {
                                 pointer: child_ptr,
                                 expected: "<없음>".into(),
@@ -160,6 +160,24 @@ fn diff_json_values(
             });
         }
     }
+}
+
+fn is_benign_empty_default_at(pointer: &str, key: &str, val: &Value) -> bool {
+    if pointer.contains("/extensions/risuai/onboarding") {
+        let onboarding_benign = match (key, val) {
+            (
+                "title" | "description" | "html" | "floatingButtonHTML" | "placeholder",
+                Value::String(s),
+            ) => s.is_empty(),
+            ("fullCustomHTML" | "floatingButton" | "required", Value::Bool(false)) => true,
+            ("questions" | "options", Value::Array(a)) => a.is_empty(),
+            _ => false,
+        };
+        if onboarding_benign {
+            return true;
+        }
+    }
+    is_benign_empty_default(key, val)
 }
 
 fn is_benign_empty_default(key: &str, val: &Value) -> bool {

@@ -266,3 +266,239 @@ fn lua_llm_awaitable_on_form_submit_stop_chat_edittrans_and_cbs_asset_tags_match
     );
     assert_eq!(trans_res.applied_regex, vec!["Translate post-process"]);
 }
+
+#[test]
+fn lua_v2026_12_parity_greetings_alert_input_chat_ids_and_chatml_thoughts() {
+    use uifumi_core::{
+        simulate::SimChatMessage,
+        workspace::{ArtifactKind, GreetingItem, LorebookItem, PromptBlockItem, WorkspaceManifest},
+    };
+
+    // 1. getCharacterFirstMessage(id, index?), getCharacterLastMessage(id) fallback to selected
+    //    alternate greeting, @@is_greeting parity, alertInput defaultValue, and chatId aliasing.
+    let doc = WorkspaceDocument {
+        kind: ArtifactKind::Charx,
+        manifest: WorkspaceManifest {
+            name: "RisuV2026Bot".into(),
+            ..Default::default()
+        },
+        first_message: "Primary Greeting".into(),
+        greetings: vec![
+            GreetingItem {
+                id: "g1".into(),
+                file_path: "greetings/01.md".into(),
+                title: "Alt 0".into(),
+                content: "Alt Greeting Zero".into(),
+            },
+            GreetingItem {
+                id: "g2".into(),
+                file_path: "greetings/02.md".into(),
+                title: "Alt 1".into(),
+                content: "Alt Greeting One".into(),
+            },
+        ],
+        lorebook: vec![LorebookItem {
+            id: "l_greet".into(),
+            file_path: "lorebook/alt1.md".into(),
+            comment: "Alt1Lore".into(),
+            always_active: true,
+            content: "@@is_greeting 2\nALT1_ACTIVE".into(),
+            ..Default::default()
+        }],
+        lua_triggers: vec![LuaTriggerItem {
+            id: "lua_v2026".into(),
+            file_path: "scripts/lua/v2026.lua".into(),
+            name: "v2026".into(),
+            event: "output".into(),
+            low_level_access: true,
+            content: r#"
+function onOutput(id)
+    local fm_def = getCharacterFirstMessage(id)
+    local fm_m1 = getCharacterFirstMessage(id, -1)
+    local fm_0 = getCharacterFirstMessage(id, 0)
+    local fm_1 = getCharacterFirstMessage(id, 1)
+    local fm_floor = getCharacterFirstMessage(id, 1.9)
+    local fm_oob = getCharacterFirstMessage(id, 5)
+    local fm_neg = getCharacterFirstMessage(id, -2)
+    local fm_bad = getCharacterFirstMessage(id, "nope")
+    setChatVar(id, "fm_summary", table.concat({
+        fm_def, fm_m1, fm_0, fm_1, fm_floor,
+        fm_oob == "" and "EMPTY" or fm_oob,
+        fm_neg == "" and "EMPTY" or fm_neg,
+        fm_bad == "" and "EMPTY" or fm_bad
+    }, "|"))
+
+    -- History has only user messages, so getCharacterLastMessage falls back to active greeting (Alt 1)
+    setChatVar(id, "last_before", getCharacterLastMessage(id))
+
+    -- alertInput with string default, number default, and omitted default
+    local inp_str = alertInput(id, "Hero Name?", "Aria"):await()
+    local inp_num = alertInput(id, "Age?", 21):await()
+    local inp_empty = alertInput(id, "Optional?"):await()
+    setChatVar(id, "inputs", inp_str .. "|" .. inp_num .. "|" .. (inp_empty == "" and "EMPTY" or inp_empty))
+
+    -- getChat / getFullChat / getRecentChats expose Risu-compatible chatId alias alongside id/time
+    local full = getFullChat(id)
+    local first_msg = getChat(id, 0)
+    local recent = getRecentChats(id, 2)
+    setChatVar(id, "chat_meta", table.concat({
+        tostring(first_msg.id),
+        tostring(first_msg.chatId),
+        tostring(first_msg.time),
+        tostring(full[1].chatId),
+        tostring(recent[1].chatId),
+        tostring(recent[2].id == recent[2].chatId and recent[2].chatId ~= nil)
+    }, "|"))
+
+    -- setFullChat: match via chatId (ignoring forged time), reject duplicate chatId aliasing, and accept new msg
+    setFullChat(id, {
+        { role = "user", data = "first-edited", chatId = "msg-u1", time = 999999 },
+        { role = "char", data = "dup-alias", chatId = "msg-u1", time = 888888 },
+        { role = "char", data = "brand-new" }
+    })
+    local after = getFullChat(id)
+    setChatVar(id, "after_set", table.concat({
+        tostring(after[1].id),
+        tostring(after[1].chatId),
+        tostring(after[1].time),
+        tostring(after[2].id),
+        tostring(after[2].chatId),
+        tostring(after[2].time),
+        tostring(after[3].id),
+        tostring(after[3].chatId),
+        getCharacterLastMessage(id)
+    }, "|"))
+
+    -- Emptying chat restores fallback to active greeting
+    cutChat(id, 0, 0)
+    setChatVar(id, "last_after_cut", getCharacterLastMessage(id))
+end
+"#
+            .into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let res = simulate_document(
+        &doc,
+        &SimulateRequest {
+            mode: "editoutput".into(),
+            message: "hello".into(),
+            greeting_index: Some(1),
+            chat_history: vec![SimChatMessage {
+                role: "user".into(),
+                content: "user-only-turn".into(),
+                id: Some("msg-u1".into()),
+                time: Some(1_700_000_000_000),
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(res.lua_error, None, "lua_error={:?}", res.lua_error);
+    assert!(
+        res.active_lore.iter().any(|l| l.comment == "Alt1Lore"),
+        "expected @@is_greeting 2 lore active: {:?}",
+        res.active_lore
+    );
+    assert_eq!(
+        res.resolved_variables.get("fm_summary").map(String::as_str),
+        Some("Primary Greeting|Primary Greeting|Alt Greeting Zero|Alt Greeting One|Alt Greeting One|EMPTY|EMPTY|EMPTY")
+    );
+    assert_eq!(
+        res.resolved_variables.get("last_before").map(String::as_str),
+        Some("Alt Greeting One")
+    );
+    assert_eq!(
+        res.resolved_variables.get("inputs").map(String::as_str),
+        Some("Aria|21|EMPTY")
+    );
+    assert!(
+        res.lua_logs
+            .iter()
+            .any(|l| l.contains("[alertInput] Hero Name? (default=Aria)")),
+        "expected alertInput default log: {:?}",
+        res.lua_logs
+    );
+    assert_eq!(
+        res.resolved_variables.get("chat_meta").map(String::as_str),
+        Some("msg-u1|msg-u1|1700000000000|msg-u1|msg-u1|true")
+    );
+    assert_eq!(
+        res.resolved_variables.get("after_set").map(String::as_str),
+        Some("msg-u1|msg-u1|1700000000000|nil|nil|nil|nil|nil|brand-new")
+    );
+    assert_eq!(
+        res.resolved_variables.get("last_after_cut").map(String::as_str),
+        Some("Alt Greeting One")
+    );
+
+    // 2. alertInput rejects non-primitive defaultValue (table) cleanly.
+    let bad_input_doc = WorkspaceDocument {
+        kind: ArtifactKind::Charx,
+        lua_triggers: vec![LuaTriggerItem {
+            id: "lua_bad_inp".into(),
+            file_path: "scripts/lua/bad.lua".into(),
+            name: "bad".into(),
+            event: "output".into(),
+            content: r#"function onOutput(id) alertInput(id, "Prompt", { a = 1 }) end"#.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bad_res = simulate_document(
+        &bad_input_doc,
+        &SimulateRequest {
+            mode: "editoutput".into(),
+            message: "hi".into(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        bad_res
+            .lua_error
+            .as_deref()
+            .is_some_and(|e| e.contains("defaultValue")),
+        "expected defaultValue type error, got: {:?}",
+        bad_res.lua_error
+    );
+
+    // 3. chatML balanced nested <Thoughts> removal matches upstream RisuAI/Uimori.
+    let chatml_doc = WorkspaceDocument {
+        kind: ArtifactKind::Risup,
+        prompts: vec![PromptBlockItem {
+            id: "p_chatml".into(),
+            file_path: "prompts/chatml.md".into(),
+            block_type: "chatML".into(),
+            role: Some("system".into()),
+            text: concat!(
+                "<|im_start|>assistant\n",
+                "<Thoughts>outer<Thoughts>inner</Thoughts>tail</Thoughts>Hello",
+                "<Thoughts></Thoughts> World",
+                "<|im_end|>\n",
+                "<|im_start|>user\n",
+                "Keep <Thoughts>unclosed thought",
+                "<|im_end|>"
+            )
+            .into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let chatml_res = simulate_document(
+        &chatml_doc,
+        &SimulateRequest {
+            mode: "editoutput".into(),
+            message: "test".into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(chatml_res.compiled_messages.len(), 2);
+    assert_eq!(chatml_res.compiled_messages[0].role, "assistant");
+    assert_eq!(chatml_res.compiled_messages[0].content, "Hello World");
+    assert_eq!(chatml_res.compiled_messages[1].role, "user");
+    assert_eq!(
+        chatml_res.compiled_messages[1].content,
+        "Keep <Thoughts>unclosed thought"
+    );
+}

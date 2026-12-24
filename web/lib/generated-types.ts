@@ -31,6 +31,19 @@ export interface AssetRenameReport {
   occurrences: number;
 }
 
+export interface CharacterOnboarding {
+  enabled: boolean;
+  mode: string;
+  title: string;
+  description: string;
+  questions: Array<OnboardingQuestion>;
+  html: string;
+  full_custom_html: boolean;
+  floating_button: boolean;
+  floating_button_html: string;
+  extra?: Record<string, unknown>;
+}
+
 export interface CompiledPromptMessage {
   role: string;
   content: string;
@@ -163,6 +176,24 @@ export interface ManageAssetsParams {
   items?: Array<UploadedAssetBytes>;
   relPath?: string;
   newName?: string;
+}
+
+export interface OnboardingOption {
+  label: string;
+  value: string;
+  extra?: Record<string, unknown>;
+}
+
+export interface OnboardingQuestion {
+  id: string;
+  title: string;
+  description?: string;
+  type: string;
+  var_name: string;
+  required?: boolean;
+  placeholder?: string;
+  options?: Array<OnboardingOption>;
+  extra?: Record<string, unknown>;
 }
 
 export interface OpenInOsParams {
@@ -339,6 +370,8 @@ export type Severity = 'error' | 'warning' | 'info';
 export interface SimChatMessage {
   role: string;
   content: string;
+  id?: string | null;
+  time?: number | null;
 }
 
 export interface SimSingleRegexParams {
@@ -374,6 +407,7 @@ export interface SimulateRequest {
   enable_recursion?: boolean;
   seed?: number;
   llm_mock?: string | null;
+  greeting_index?: number | null;
 }
 
 export interface SimulateResult {
@@ -565,6 +599,7 @@ export interface WorkspaceDocument {
   variables: string;
   toggles: string;
   background_html: string;
+  onboarding?: CharacterOnboarding | null;
   greetings: Array<GreetingItem>;
   lorebook: Array<LorebookItem>;
   lua_triggers: Array<LuaTriggerItem>;
@@ -597,6 +632,7 @@ export interface WorkspaceManifest {
 export type WorkspacePatch =
   | { op: 'set_manifest'; manifest: WorkspaceManifest }
   | { op: 'set_root_field'; field: RootTextField; value: string }
+  | { op: 'set_onboarding'; onboarding?: CharacterOnboarding | null }
   | { op: 'set_greetings'; greetings: Array<GreetingItem> }
   | { op: 'upsert_greeting'; index: number; item: GreetingItem }
   | { op: 'set_lorebook'; lorebook: Array<LorebookItem> }

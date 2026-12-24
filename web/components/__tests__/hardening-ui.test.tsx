@@ -73,6 +73,7 @@ vi.mock('../../lib/api', async (importOriginal) => {
 import { useUimoriSync } from '../../hooks/useUimoriSync';
 import { useWorkspaceSession } from '../../hooks/useWorkspaceSession';
 import { recordConfirmedServerDoc } from '../../lib/api';
+import { CharacterOnboardingStudio } from '../CharacterOnboardingStudio';
 import { ConflictModal } from '../ConflictModal';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { Modal } from '../Modal';
@@ -689,5 +690,56 @@ describe('Studio hardening UI components & hooks', () => {
     expect(container.textContent).toContain(
       '네이티브 콘텐츠(작품·페르소나·모듈)와 네이티브 프리셋(창작·번역)',
     );
+  });
+
+  it('CharacterOnboardingStudio creates, edits questions/HTML, and removes onboarding cleanly', async () => {
+    let currentDoc = makeCharxDoc();
+    const renderStudio = async () => {
+      await act(async () => {
+        root.render(
+          <CharacterOnboardingStudio
+            doc={currentDoc}
+            onChange={(updater) => {
+              currentDoc = updater(currentDoc);
+            }}
+            onJumpFile={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    await renderStudio();
+    expect(container.textContent).toContain('아직 온보딩이 설정되지 않은 캐릭터입니다.');
+
+    const createBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('캐릭터 온보딩 만들기'),
+    );
+    expect(createBtn).toBeDefined();
+    await act(async () => {
+      createBtn?.click();
+    });
+    expect(currentDoc.onboarding?.enabled).toBe(true);
+    expect(currentDoc.onboarding?.mode).toBe('form');
+
+    await renderStudio();
+    const addQuestionBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('질문 추가'),
+    );
+    expect(addQuestionBtn).toBeDefined();
+    await act(async () => {
+      addQuestionBtn?.click();
+    });
+    expect(currentDoc.onboarding?.questions).toHaveLength(1);
+    expect(currentDoc.onboarding?.questions[0].id).toBe('q_1');
+
+    await renderStudio();
+    const removeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('온보딩 제거'),
+    );
+    expect(removeBtn).toBeDefined();
+    await act(async () => {
+      removeBtn?.click();
+    });
+    expect(currentDoc.onboarding).toBeUndefined();
   });
 });

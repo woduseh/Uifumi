@@ -98,6 +98,26 @@ pub(crate) fn strip_promoted_charx(
                     present_keys.insert("card.risuai.empty_moduleNamespace".into());
                 }
             }
+            if risu.get("onboarding").is_some_and(Value::is_object) {
+                if let Some(Value::Object(ob)) = risu.remove("onboarding") {
+                    present_keys.insert("card.risuai.onboarding".into());
+                    for sub in [
+                        "enabled",
+                        "mode",
+                        "title",
+                        "description",
+                        "questions",
+                        "html",
+                        "fullCustomHTML",
+                        "floatingButton",
+                        "floatingButtonHTML",
+                    ] {
+                        if ob.contains_key(sub) {
+                            present_keys.insert(format!("card.risuai.onboarding.{sub}"));
+                        }
+                    }
+                }
+            }
         }
     }
 

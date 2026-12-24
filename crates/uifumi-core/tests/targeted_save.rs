@@ -216,3 +216,63 @@ fn order_reload_does_not_accept_external_edits_to_dirty_files() {
     assert_eq!(result.conflicts[0].baseline, "base");
     assert_eq!(fs::read_to_string(dir.join(rel)).unwrap(), "theirs");
 }
+
+#[test]
+fn onboarding_targeted_save_preserves_hand_authored_config_comments() {
+    let stage = tempfile::tempdir().unwrap();
+    let dir = stage.path();
+    let ws = dir.to_str().unwrap();
+    init_workspace(dir, ArtifactKind::Charx, "OnboardingTargeted").unwrap();
+
+    let raw_config = "# custom creator comment\nenabled: true\nmode: html\ntitle: Intro\n";
+    put(dir, "onboarding/config.yaml", raw_config);
+    put(dir, "onboarding/index.html", "<div>v1</div>");
+
+    let store = WorkspaceStore::new();
+    let mut doc = store.load_into_store(ws).unwrap();
+    assert_eq!(
+        doc.onboarding.as_ref().map(|o| o.html.as_str()),
+        Some("<div>v1</div>")
+    );
+
+    // Editing only HTML must write only onboarding/index.html and leave config.yaml comments intact.
+    doc.onboarding.as_mut().unwrap().html = "<div>v2</div>".into();
+    let res = store
+        .apply_patches(
+            ws,
+            vec![WorkspacePatch::SetOnboarding {
+                onboarding: doc.onboarding.clone(),
+            }],
+            true,
+            vec![],
+        )
+        .unwrap();
+    assert!(res.conflicts.is_empty());
+    assert_eq!(res.written, vec!["onboarding/index.html".to_string()]);
+    assert_eq!(
+        fs::read_to_string(dir.join("onboarding/config.yaml")).unwrap(),
+        raw_config
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("onboarding/index.html")).unwrap(),
+        "<div>v2</div>"
+    );
+
+    // Editing description.md must not rewrite onboarding files.
+    let res2 = store
+        .apply_patches(
+            ws,
+            vec![WorkspacePatch::SetRootField {
+                field: uifumi_core::workspace::RootTextField::Description,
+                value: "Updated desc".into(),
+            }],
+            true,
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(res2.written, vec!["description.md".to_string()]);
+    assert_eq!(
+        fs::read_to_string(dir.join("onboarding/config.yaml")).unwrap(),
+        raw_config
+    );
+}

@@ -11,6 +11,7 @@ export type {
   ActivatedLore,
   ArtifactKind,
   AssetEntry,
+  CharacterOnboarding,
   CompiledPromptMessage,
   DiagnosisReport,
   DiagnosticFinding,
@@ -20,6 +21,8 @@ export type {
   GreetingItem,
   LorebookItem,
   LuaTriggerItem,
+  OnboardingOption,
+  OnboardingQuestion,
   PackReport,
   PatchWorkspaceResponse,
   PromptBlockItem,
@@ -115,6 +118,7 @@ export interface RecentWorkspace {
 export type StudioSection =
   | 'overview'
   | 'greetings'
+  | 'onboarding'
   | 'lorebook'
   | 'scripts'
   | 'styles'

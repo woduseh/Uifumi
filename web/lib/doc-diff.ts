@@ -1,10 +1,24 @@
 import type {
   ArtifactKind,
+  CharacterOnboarding,
   ResolvedFilePath,
   RootTextField,
   WorkspaceDocument,
   WorkspacePatch,
 } from './types';
+
+export function onboardingConfigPart(ob: CharacterOnboarding) {
+  return {
+    enabled: ob.enabled,
+    mode: ob.mode,
+    title: ob.title,
+    description: ob.description,
+    full_custom_html: ob.full_custom_html,
+    floating_button: ob.floating_button,
+    questions: ob.questions,
+    extra: ob.extra,
+  };
+}
 
 export function deepEq(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
@@ -100,6 +114,7 @@ export function computeWorkspacePatches(
       full.push({ op: 'set_root_field', field, value: next[key] });
     }
     full.push(
+      { op: 'set_onboarding', onboarding: next.onboarding ?? null },
       { op: 'set_greetings', greetings: next.greetings },
       { op: 'set_lorebook', lorebook: next.lorebook },
       { op: 'set_lua_triggers', lua_triggers: next.lua_triggers },
@@ -120,6 +135,10 @@ export function computeWorkspacePatches(
     if (prev[key] !== next[key]) {
       patches.push({ op: 'set_root_field', field, value: next[key] });
     }
+  }
+
+  if ((prev.onboarding ?? null) !== (next.onboarding ?? null)) {
+    patches.push({ op: 'set_onboarding', onboarding: next.onboarding ?? null });
   }
 
   if (prev.greetings !== next.greetings) {
@@ -288,6 +307,20 @@ export function computeDirtyPaths(
   }
   if (!deepEq(base.trigger_scripts, curr.trigger_scripts)) {
     out.add('scripts/triggers.json');
+  }
+
+  const baseOb = base.onboarding ?? null;
+  const currOb = curr.onboarding ?? null;
+  if (baseOb || currOb) {
+    if (!baseOb || !currOb || !deepEq(onboardingConfigPart(baseOb), onboardingConfigPart(currOb))) {
+      out.add('onboarding/config.yaml');
+    }
+    if ((baseOb?.html ?? '') !== (currOb?.html ?? '')) {
+      out.add('onboarding/index.html');
+    }
+    if ((baseOb?.floating_button_html ?? '') !== (currOb?.floating_button_html ?? '')) {
+      out.add('onboarding/floating-button.html');
+    }
   }
 
   collectDirtyArrayPaths(

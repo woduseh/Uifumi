@@ -60,6 +60,12 @@ pub struct SimChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
+    pub time: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,6 +124,9 @@ pub struct SimulateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub llm_mock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
+    pub greeting_index: Option<i64>,
 }
 
 impl Default for SimulateRequest {
@@ -139,6 +148,7 @@ impl Default for SimulateRequest {
             enable_recursion: false,
             seed: None,
             llm_mock: None,
+            greeting_index: None,
         }
     }
 }
@@ -216,6 +226,8 @@ pub struct SimulateCaseOverride {
     pub seed: Option<u64>,
     #[serde(default)]
     pub llm_mock: Option<String>,
+    #[serde(default)]
+    pub greeting_index: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -875,6 +887,7 @@ pub fn simulate_document_batch(
                 enable_recursion: c.enable_recursion.unwrap_or(base_req.enable_recursion),
                 seed: c.seed.or(base_req.seed),
                 llm_mock: c.llm_mock.clone().or_else(|| base_req.llm_mock.clone()),
+                greeting_index: c.greeting_index.or(base_req.greeting_index),
             };
             let label = if c.label.trim().is_empty() {
                 format!("case_{}", idx + 1)
@@ -1031,6 +1044,60 @@ fn parse_example_messages(raw: &str, char_name: &str, user_name: &str) -> Vec<(S
     out
 }
 
+fn match_thought_block(data: &str, open_idx: usize) -> Option<usize> {
+    const OPEN: &str = "<Thoughts>";
+    const CLOSE: &str = "</Thoughts>";
+    let mut depth = 1usize;
+    let mut cursor = open_idx + OPEN.len();
+    while cursor < data.len() {
+        let next_open = data[cursor..].find(OPEN).map(|r| cursor + r);
+        let next_close = data[cursor..].find(CLOSE).map(|r| cursor + r);
+        let Some(close_idx) = next_close else {
+            break;
+        };
+        if let Some(oi) = next_open {
+            if oi < close_idx {
+                depth += 1;
+                cursor = oi + OPEN.len();
+                continue;
+            }
+        }
+        depth -= 1;
+        cursor = close_idx + CLOSE.len();
+        if depth == 0 {
+            return Some(cursor);
+        }
+    }
+    data[open_idx + OPEN.len()..]
+        .find(CLOSE)
+        .map(|r| open_idx + OPEN.len() + r + CLOSE.len())
+}
+
+// Balanced nested `<Thoughts>...</Thoughts>` stripping matching upstream RisuAI PR #1664
+// (`src/ts/parser/chatML.ts`) and Uimori (`core/risu-native-messages.ts`).
+fn strip_balanced_thought_blocks(data: &str) -> String {
+    const OPEN: &str = "<Thoughts>";
+    if !data.contains(OPEN) {
+        return data.to_string();
+    }
+    let mut out = String::with_capacity(data.len());
+    let mut cursor = 0usize;
+    while cursor < data.len() {
+        let Some(rel) = data[cursor..].find(OPEN) else {
+            out.push_str(&data[cursor..]);
+            break;
+        };
+        let open_idx = cursor + rel;
+        let Some(end) = match_thought_block(data, open_idx) else {
+            out.push_str(&data[cursor..]);
+            break;
+        };
+        out.push_str(&data[cursor..open_idx]);
+        cursor = end;
+    }
+    out
+}
+
 fn parse_chatml_messages(rendered: &str) -> Option<Vec<(String, String)>> {
     let trimmed = rendered.trim();
     if !trimmed.starts_with("<|im_start|>") {
@@ -1055,7 +1122,8 @@ fn parse_chatml_messages(rendered: &str) -> Option<Vec<(String, String)>> {
         let norm_role = normalize_prompt_role(raw_role);
         let body_raw = part[skip..].trim();
         let body_no_end = body_raw.strip_suffix("<|im_end|>").unwrap_or(body_raw);
-        out.push((norm_role.to_string(), body_no_end.trim().to_string()));
+        let cleaned = strip_balanced_thought_blocks(body_no_end);
+        out.push((norm_role.to_string(), cleaned.trim().to_string()));
     }
     Some(out)
 }
@@ -1101,6 +1169,7 @@ fn match_lore_entry(
     hay: &str,
     lower_hay: &str,
     chat_length: usize,
+    fm_index: i64,
 ) -> Option<String> {
     if dec.force_activate == Some(false) {
         return None;
@@ -1116,7 +1185,7 @@ fn match_lore_entry(
         }
     }
     if let Some(greet) = dec.is_greeting {
-        if greet != 0 {
+        if greet != fm_index + 1 {
             return None;
         }
     }
@@ -1408,6 +1477,38 @@ pub(crate) fn simulate_turn(
         };
     }
 
+    let fm_index = if doc.kind == ArtifactKind::Charx {
+        if let Some(idx) = req.greeting_index {
+            if idx < 0 { -1 } else { idx }
+        } else if let Some(ref explicit) = req.input_text {
+            if *explicit != doc.first_message {
+                doc.greetings
+                    .iter()
+                    .position(|g| g.content == *explicit)
+                    .map(|i| i as i64)
+                    .unwrap_or(-1)
+            } else {
+                -1
+            }
+        } else {
+            -1
+        }
+    } else {
+        -1
+    };
+    let active_greeting = if doc.kind == ArtifactKind::Charx {
+        if fm_index < 0 {
+            doc.first_message.as_str()
+        } else {
+            doc.greetings
+                .get(fm_index as usize)
+                .map(|g| g.content.as_str())
+                .unwrap_or("")
+        }
+    } else {
+        first_msg_str
+    };
+
     let use_risup_prompts = doc.kind == ArtifactKind::Risup
         && req.input_text.is_none()
         && !doc.prompts.is_empty();
@@ -1438,8 +1539,8 @@ pub(crate) fn simulate_turn(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
-    } else if !doc.first_message.is_empty() {
-        doc.first_message.clone()
+    } else if !active_greeting.is_empty() {
+        active_greeting.to_string()
     } else if doc.kind == ArtifactKind::Risum
         && req.message.is_empty()
         && !doc.background_html.is_empty()
@@ -1461,6 +1562,7 @@ pub(crate) fn simulate_turn(
                     persona,
                     chat_history: &req.chat_history,
                     llm_mock: req.llm_mock.as_deref(),
+                    active_greeting: (doc.kind == ArtifactKind::Charx).then_some(active_greeting),
                 },
                 vars,
                 &toggles,
@@ -1551,7 +1653,7 @@ pub(crate) fn simulate_turn(
         };
         let lower_hay = hay.to_lowercase();
 
-        if let Some(reason) = match_lore_entry(lore, dec, &hay, &lower_hay, chat_length) {
+        if let Some(reason) = match_lore_entry(lore, dec, &hay, &lower_hay, chat_length, fm_index) {
             if !lore_passes_probability(lore, dec.probability, seed) {
                 continue;
             }
@@ -1592,7 +1694,7 @@ pub(crate) fn simulate_turn(
                     continue;
                 }
                 if let Some(reason) =
-                    match_lore_entry(lore, dec, &rec_hay, &rec_lower, chat_length)
+                    match_lore_entry(lore, dec, &rec_hay, &rec_lower, chat_length, fm_index)
                 {
                     if !lore_passes_probability(lore, dec.probability, seed) {
                         continue;
@@ -2582,10 +2684,12 @@ mod tests {
                 SimChatMessage {
                     role: "user".into(),
                     content: "Hello".into(),
+                    ..Default::default()
                 },
                 SimChatMessage {
                     role: "assistant".into(),
                     content: "Welcome back".into(),
+                    ..Default::default()
                 },
             ],
             seed: Some(42),
@@ -2696,10 +2800,12 @@ mod tests {
                     SimChatMessage {
                         role: "user".into(),
                         content: "Mentioned ancient_seal long ago".into(),
+                        ..Default::default()
                     },
                     SimChatMessage {
                         role: "assistant".into(),
                         content: "Middle turn".into(),
+                        ..Default::default()
                     },
                 ],
                 scan_depth: Some(2),
@@ -2791,10 +2897,12 @@ mod tests {
                     SimChatMessage {
                         role: "user".into(),
                         content: "Turn 1".into(),
+                        ..Default::default()
                     },
                     SimChatMessage {
                         role: "assistant".into(),
                         content: "Turn 2".into(),
+                        ..Default::default()
                     },
                 ],
                 ..Default::default()
@@ -2953,7 +3061,7 @@ mod tests {
         assert_eq!(chatml_msgs[0].role, "user");
         assert_eq!(chatml_msgs[0].content, "Ping");
         assert_eq!(chatml_msgs[1].role, "assistant");
-        assert_eq!(chatml_msgs[1].content, "<Thoughts>hidden</Thoughts>Pong");
+        assert_eq!(chatml_msgs[1].content, "Pong");
 
         let ex_msgs: Vec<_> = res
             .compiled_messages

@@ -1,8 +1,12 @@
 use crate::{
     codec_charx::{normalize_regex_entry, normalize_regex_type},
-    workspace::model::{LorebookItem, PromptBlockItem, RegexItem},
+    workspace::model::{
+        CharacterOnboarding, LorebookItem, OnboardingOption, OnboardingQuestion, PromptBlockItem,
+        RegexItem,
+    },
 };
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 
 fn value_as_key_string(val: Option<&Value>) -> String {
     match val {
@@ -411,5 +415,249 @@ pub(crate) fn prompt_block_to_value(item: &PromptBlockItem) -> Value {
     {
         map.insert("text".into(), Value::String(item.text.clone()));
     }
+    Value::Object(map)
+}
+
+pub(crate) fn parse_risu_onboarding(raw: &Value) -> Option<CharacterOnboarding> {
+    let obj = raw.as_object()?;
+    let known = [
+        "enabled",
+        "mode",
+        "title",
+        "description",
+        "questions",
+        "html",
+        "fullCustomHTML",
+        "floatingButton",
+        "floatingButtonHTML",
+    ];
+    let mut extra = Map::new();
+    for (k, v) in obj {
+        if !known.contains(&k.as_str()) {
+            extra.insert(k.clone(), v.clone());
+        }
+    }
+
+    let q_known = [
+        "id",
+        "title",
+        "description",
+        "type",
+        "varName",
+        "required",
+        "placeholder",
+        "options",
+    ];
+    let opt_known = ["label", "value"];
+
+    let questions: Vec<OnboardingQuestion> = obj
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .map(|qo| {
+                    let mut q_extra = Map::new();
+                    for (k, v) in qo {
+                        if !q_known.contains(&k.as_str()) {
+                            q_extra.insert(k.clone(), v.clone());
+                        }
+                    }
+                    let options: Vec<OnboardingOption> = qo
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|oarr| {
+                            oarr.iter()
+                                .filter_map(Value::as_object)
+                                .map(|oo| {
+                                    let mut o_extra = Map::new();
+                                    for (k, v) in oo {
+                                        if !opt_known.contains(&k.as_str()) {
+                                            o_extra.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                    OnboardingOption {
+                                        label: oo
+                                            .get("label")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        value: oo
+                                            .get("value")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        extra: o_extra,
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    OnboardingQuestion {
+                        id: qo
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        title: qo
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        description: qo
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        question_type: qo
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("single")
+                            .to_string(),
+                        var_name: qo
+                            .get("varName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        required: qo
+                            .get("required")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        placeholder: qo
+                            .get("placeholder")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        options,
+                        extra: q_extra,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(CharacterOnboarding {
+        enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        mode: obj
+            .get("mode")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("form")
+            .to_string(),
+        title: obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        description: obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        questions,
+        html: obj
+            .get("html")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        full_custom_html: obj
+            .get("fullCustomHTML")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        floating_button: obj
+            .get("floatingButton")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        floating_button_html: obj
+            .get("floatingButtonHTML")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        extra,
+    })
+}
+
+pub(crate) fn onboarding_to_value(
+    ob: &CharacterOnboarding,
+    present_keys: &BTreeSet<String>,
+) -> Value {
+    let had_orig = present_keys.contains("card.risuai.onboarding");
+    let mut map = ob.extra.clone();
+
+    if ob.enabled || !had_orig || present_keys.contains("card.risuai.onboarding.enabled") {
+        map.insert("enabled".into(), Value::Bool(ob.enabled));
+    }
+    if (!ob.mode.is_empty() && ob.mode != "form")
+        || !had_orig
+        || present_keys.contains("card.risuai.onboarding.mode")
+    {
+        map.insert("mode".into(), Value::String(ob.mode.clone()));
+    }
+    if !ob.title.is_empty() || present_keys.contains("card.risuai.onboarding.title") {
+        map.insert("title".into(), Value::String(ob.title.clone()));
+    }
+    if !ob.description.is_empty() || present_keys.contains("card.risuai.onboarding.description") {
+        map.insert("description".into(), Value::String(ob.description.clone()));
+    }
+    if !ob.questions.is_empty()
+        || present_keys.contains("card.risuai.onboarding.questions")
+        || (!had_orig && ob.mode != "html")
+    {
+        let q_vals: Vec<Value> = ob
+            .questions
+            .iter()
+            .map(|q| {
+                let mut qm = q.extra.clone();
+                qm.insert("id".into(), Value::String(q.id.clone()));
+                qm.insert("title".into(), Value::String(q.title.clone()));
+                if !q.description.is_empty() {
+                    qm.insert("description".into(), Value::String(q.description.clone()));
+                }
+                qm.insert("type".into(), Value::String(q.question_type.clone()));
+                qm.insert("varName".into(), Value::String(q.var_name.clone()));
+                if q.required {
+                    qm.insert("required".into(), Value::Bool(true));
+                }
+                if !q.placeholder.is_empty() {
+                    qm.insert("placeholder".into(), Value::String(q.placeholder.clone()));
+                }
+                if !q.options.is_empty() {
+                    let o_vals: Vec<Value> = q
+                        .options
+                        .iter()
+                        .map(|o| {
+                            let mut om = o.extra.clone();
+                            om.insert("label".into(), Value::String(o.label.clone()));
+                            om.insert("value".into(), Value::String(o.value.clone()));
+                            Value::Object(om)
+                        })
+                        .collect();
+                    qm.insert("options".into(), Value::Array(o_vals));
+                }
+                Value::Object(qm)
+            })
+            .collect();
+        map.insert("questions".into(), Value::Array(q_vals));
+    }
+    if !ob.html.is_empty() || present_keys.contains("card.risuai.onboarding.html") {
+        map.insert("html".into(), Value::String(ob.html.clone()));
+    }
+    if ob.full_custom_html || present_keys.contains("card.risuai.onboarding.fullCustomHTML") {
+        map.insert("fullCustomHTML".into(), Value::Bool(ob.full_custom_html));
+    }
+    if ob.floating_button || present_keys.contains("card.risuai.onboarding.floatingButton") {
+        map.insert("floatingButton".into(), Value::Bool(ob.floating_button));
+    }
+    if !ob.floating_button_html.is_empty()
+        || present_keys.contains("card.risuai.onboarding.floatingButtonHTML")
+    {
+        map.insert(
+            "floatingButtonHTML".into(),
+            Value::String(ob.floating_button_html.clone()),
+        );
+    }
+
     Value::Object(map)
 }

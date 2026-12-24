@@ -1105,6 +1105,34 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
             }));
         }
     }
+    if let Some(ref ob) = doc.onboarding {
+        let cfg_path = dir.join("onboarding").join("config.yaml");
+        let cfg_text = fs::read_to_string(&cfg_path).unwrap_or_default();
+        if cfg_path.is_file() || !cfg_text.is_empty() {
+            root_files.push(json!({
+                "file_path": "onboarding/config.yaml",
+                "bytes": cfg_text.len(),
+                "lines": if cfg_text.is_empty() { 0 } else { cfg_text.lines().count() }
+            }));
+        }
+        for (rel, text) in [
+            ("onboarding/index.html", ob.html.as_str()),
+            (
+                "onboarding/floating-button.html",
+                ob.floating_button_html.as_str(),
+            ),
+        ] {
+            if !text.is_empty()
+                || dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)).is_file()
+            {
+                root_files.push(json!({
+                    "file_path": rel,
+                    "bytes": text.len(),
+                    "lines": if text.is_empty() { 0 } else { text.lines().count() }
+                }));
+            }
+        }
+    }
 
     let greetings: Vec<Value> = doc
         .greetings
@@ -1203,6 +1231,19 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
         manifest_obj.insert("ai_model".into(), json!(v));
     }
 
+    let onboarding_summary = doc.onboarding.as_ref().map(|ob| {
+        json!({
+            "enabled": ob.enabled,
+            "mode": ob.mode,
+            "title": ob.title,
+            "question_count": ob.questions.len(),
+            "full_custom_html": ob.full_custom_html,
+            "floating_button": ob.floating_button,
+            "has_html": !ob.html.trim().is_empty(),
+            "has_floating_button_html": !ob.floating_button_html.trim().is_empty()
+        })
+    });
+
     Ok(json!({
         "workspace_dir": doc.workspace_dir,
         "kind": doc.kind,
@@ -1216,8 +1257,10 @@ fn inspect_single_workspace(dir: &Path) -> Result<Value, String> {
             "trigger_scripts": doc.trigger_scripts.len(),
             "prompts": doc.prompts.len(),
             "assets": doc.assets.len(),
-            "test_suites": test_suites.len()
+            "test_suites": test_suites.len(),
+            "onboarding_questions": doc.onboarding.as_ref().map(|o| o.questions.len()).unwrap_or(0)
         },
+        "onboarding": onboarding_summary,
         "root_files": root_files,
         "greetings": greetings,
         "lorebook": lorebook,
@@ -1790,6 +1833,8 @@ pub struct SimulateCaseInput {
     pub seed: Option<u64>,
     #[serde(default)]
     pub llm_mock: Option<String>,
+    #[serde(default)]
+    pub greeting_index: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1848,6 +1893,8 @@ pub struct SimulateOpRequest {
     pub seed: Option<u64>,
     #[serde(default)]
     pub llm_mock: Option<String>,
+    #[serde(default)]
+    pub greeting_index: Option<i64>,
     #[serde(default)]
     pub include_all_stages: bool,
     #[serde(default)]
@@ -1953,6 +2000,7 @@ pub fn execute_simulate_op(req: SimulateOpRequest) -> Result<Value, String> {
                 enable_recursion: req.enable_recursion,
                 seed: req.seed,
                 llm_mock: req.llm_mock,
+                greeting_index: req.greeting_index,
             };
 
             if let Some(cases_arr) = req.cases {
@@ -1979,6 +2027,7 @@ pub fn execute_simulate_op(req: SimulateOpRequest) -> Result<Value, String> {
                         enable_recursion: c.enable_recursion,
                         seed: c.seed,
                         llm_mock: c.llm_mock,
+                        greeting_index: c.greeting_index,
                     })
                     .collect();
                 let batch = simulate_workspace_batch(ws, &base_req, &parsed_cases)
