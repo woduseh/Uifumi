@@ -21,6 +21,7 @@ const FOLDER_TREE = `my-bot/
 ├── variables.txt            # 기본 변수 (key=value)
 ├── toggles.txt              # 커스텀 토글 정의
 ├── greetings/               # 대체 인사말 (.md) + _order.yaml
+├── onboarding/              # 캐릭터 온보딩 (config.yaml, index.html, floating-button.html, 존재 시)
 ├── lorebook/                # 폴더 = OS 하위 디렉터리, 항목 = YAML 프론트매터 .md + _order.yaml
 ├── prompts/                 # 프롬프트 템플릿 블록 (.risup) + _order.yaml
 ├── scripts/

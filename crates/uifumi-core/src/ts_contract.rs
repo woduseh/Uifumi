@@ -23,9 +23,10 @@ use crate::{
         UimoriPushRequest, UimoriPushResult,
     },
     workspace::{
-        ArtifactKind, AssetEntry, GreetingItem, LorebookItem, LuaTriggerItem, PackReport,
-        PromptBlockItem, RegexItem, RootTextField, SaveConflict, WorkspaceDocument,
-        WorkspaceManifest, WorkspacePatch, WorkspaceSummary,
+        ArtifactKind, AssetEntry, CharacterOnboarding, GreetingItem, LorebookItem, LuaTriggerItem,
+        OnboardingOption, OnboardingQuestion, PackReport, PromptBlockItem, RegexItem,
+        RootTextField, SaveConflict, WorkspaceDocument, WorkspaceManifest, WorkspacePatch,
+        WorkspaceSummary,
     },
 };
 use std::{env, fs, path::PathBuf};
@@ -221,6 +222,7 @@ fn render_generated_types() -> String {
     push_decl::<AssetEntry>(&mut entries);
     push_decl::<AssetImportReport>(&mut entries);
     push_decl::<AssetRenameReport>(&mut entries);
+    push_decl::<CharacterOnboarding>(&mut entries);
     push_decl::<CompiledPromptMessage>(&mut entries);
     push_decl::<DiagnoseParams>(&mut entries);
     push_decl::<DiagnosisReport>(&mut entries);
@@ -237,6 +239,8 @@ fn render_generated_types() -> String {
     push_decl::<LorebookItem>(&mut entries);
     push_decl::<LuaTriggerItem>(&mut entries);
     push_decl::<ManageAssetsParams>(&mut entries);
+    push_decl::<OnboardingOption>(&mut entries);
+    push_decl::<OnboardingQuestion>(&mut entries);
     push_decl::<OpenInOsParams>(&mut entries);
     push_decl::<PackParams>(&mut entries);
     push_decl::<PackReport>(&mut entries);

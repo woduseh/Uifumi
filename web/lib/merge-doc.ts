@@ -1,5 +1,11 @@
-import { ROOT_FIELD_KEYS, type RootTextFieldKey, deepEq, rootFieldPath } from './doc-diff';
-import type { RootTextField, WorkspaceDocument } from './types';
+import {
+  ROOT_FIELD_KEYS,
+  type RootTextFieldKey,
+  deepEq,
+  onboardingConfigPart,
+  rootFieldPath,
+} from './doc-diff';
+import type { CharacterOnboarding, RootTextField, WorkspaceDocument } from './types';
 
 const ROOT_FIELD_LABELS: Record<RootTextField, string> = {
   description: '설명',
@@ -130,11 +136,73 @@ export function mergeExternalWorkspace(
     mergedRootFields[key] = mergeScalar(key, ROOT_FIELD_LABELS[field]);
   }
 
+  const mergeOnboarding = (): CharacterOnboarding | null | undefined => {
+    const b = base.onboarding ?? null;
+    const c = current.onboarding ?? null;
+    const d = disk.onboarding ?? null;
+    if (deepEq(c, b)) {
+      if (!deepEq(d, b)) updatedLabels.push('온보딩');
+      return disk.onboarding;
+    }
+    if (deepEq(d, b)) {
+      return current.onboarding;
+    }
+    if (b && c && d) {
+      let configSrc = c;
+      const bCfg = onboardingConfigPart(b);
+      const cCfg = onboardingConfigPart(c);
+      const dCfg = onboardingConfigPart(d);
+      if (deepEq(cCfg, bCfg)) {
+        if (!deepEq(dCfg, bCfg)) {
+          configSrc = d;
+          updatedLabels.push('온보딩 설정');
+        }
+      } else if (!deepEq(dCfg, bCfg) && !deepEq(cCfg, dCfg)) {
+        conflicts.push('온보딩 설정');
+      }
+
+      let mergedHtml = c.html;
+      if (c.html === b.html) {
+        if (d.html !== b.html) {
+          mergedHtml = d.html;
+          updatedLabels.push('온보딩 HTML');
+        }
+      } else if (d.html !== b.html && c.html !== d.html) {
+        conflicts.push('온보딩 HTML');
+      }
+
+      let mergedFab = c.floating_button_html;
+      if (c.floating_button_html === b.floating_button_html) {
+        if (d.floating_button_html !== b.floating_button_html) {
+          mergedFab = d.floating_button_html;
+          updatedLabels.push('온보딩 플로팅 버튼');
+        }
+      } else if (
+        d.floating_button_html !== b.floating_button_html &&
+        c.floating_button_html !== d.floating_button_html
+      ) {
+        conflicts.push('온보딩 플로팅 버튼');
+      }
+
+      return {
+        ...configSrc,
+        html: mergedHtml,
+        floating_button_html: mergedFab,
+      };
+    }
+
+    if (!deepEq(c, d)) {
+      conflicts.push('온보딩');
+    }
+    return current.onboarding;
+  };
+
   const merged: WorkspaceDocument = {
     workspace_dir: disk.workspace_dir,
     kind: disk.kind,
     manifest: mergeScalar('manifest', 'uifumi.yaml'),
     ...mergedRootFields,
+    onboarding: mergeOnboarding(),
     greetings: mergeKeyedArray(
       base.greetings,
       current.greetings,
@@ -287,6 +355,50 @@ export function mergeAcceptedDiskPaths(
   }
   if (accepted.has('scripts/triggers.json')) {
     next.trigger_scripts = disk.trigger_scripts;
+  }
+
+  const acceptObConfig = accepted.has('onboarding/config.yaml');
+  const acceptObHtml = accepted.has('onboarding/index.html');
+  const acceptObFab = accepted.has('onboarding/floating-button.html');
+  if (acceptObConfig || acceptObHtml || acceptObFab) {
+    const diskOb = disk.onboarding ?? null;
+    const currOb = current.onboarding ?? null;
+    if (!diskOb) {
+      if (acceptObConfig) {
+        next.onboarding = undefined;
+      } else if (currOb) {
+        next.onboarding = {
+          ...currOb,
+          html: acceptObHtml ? '' : currOb.html,
+          floating_button_html: acceptObFab ? '' : currOb.floating_button_html,
+        };
+      }
+    } else {
+      const baseOb: CharacterOnboarding = currOb
+        ? { ...currOb }
+        : {
+            ...diskOb,
+            html: '',
+            floating_button_html: '',
+          };
+      if (acceptObConfig) {
+        baseOb.enabled = diskOb.enabled;
+        baseOb.mode = diskOb.mode;
+        baseOb.title = diskOb.title;
+        baseOb.description = diskOb.description;
+        baseOb.full_custom_html = diskOb.full_custom_html;
+        baseOb.floating_button = diskOb.floating_button;
+        baseOb.questions = diskOb.questions;
+        baseOb.extra = diskOb.extra;
+      }
+      if (acceptObHtml) {
+        baseOb.html = diskOb.html;
+      }
+      if (acceptObFab) {
+        baseOb.floating_button_html = diskOb.floating_button_html;
+      }
+      next.onboarding = baseOb;
+    }
   }
 
   next.greetings = mergeAcceptedArray(

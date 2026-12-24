@@ -88,6 +88,31 @@ export function CommandPalette({ doc, onSelect, onOpenDiagnostics, onClose }: Co
           file: g.file_path,
         });
       });
+      list.push({
+        id: 'sec-onboarding',
+        title: '캐릭터 온보딩',
+        subtitle: doc.onboarding ? 'onboarding/config.yaml' : '초기 설정 폼 / 커스텀 HTML',
+        section: 'onboarding',
+        file: 'onboarding/config.yaml',
+      });
+      if (doc.onboarding?.html) {
+        list.push({
+          id: 'sec-onboarding-html',
+          title: '온보딩 HTML',
+          subtitle: 'onboarding/index.html',
+          section: 'onboarding',
+          file: 'onboarding/index.html',
+        });
+      }
+      if (doc.onboarding?.floating_button_html) {
+        list.push({
+          id: 'sec-onboarding-fab',
+          title: '온보딩 플로팅 버튼 HTML',
+          subtitle: 'onboarding/floating-button.html',
+          section: 'onboarding',
+          file: 'onboarding/floating-button.html',
+        });
+      }
     } else if (doc.kind === 'risum') {
       list.push({
         id: 'sec-vars',

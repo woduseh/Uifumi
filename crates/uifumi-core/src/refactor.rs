@@ -90,6 +90,14 @@ fn embedded_ref_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"embedd?ed://[^\s"'<>)}\]]+"#).unwrap())
 }
 
+fn onboarding_var_name_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[\s/])risu-change-var-name\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)')"#)
+            .unwrap()
+    })
+}
+
 fn root_doc_labels(kind: ArtifactKind) -> (&'static str, &'static str) {
     match kind {
         ArtifactKind::Risup => ("main-prompt.md", "jailbreak.md"),
@@ -304,6 +312,22 @@ pub fn rewrite_asset_refs_in_doc(
         &mut updated,
         &mut total,
     );
+    if let Some(ref mut ob) = doc.onboarding {
+        apply_text_field(
+            "onboarding/index.html",
+            &mut ob.html,
+            &xform,
+            &mut updated,
+            &mut total,
+        );
+        apply_text_field(
+            "onboarding/floating-button.html",
+            &mut ob.floating_button_html,
+            &xform,
+            &mut updated,
+            &mut total,
+        );
+    }
 
     for g in &mut doc.greetings {
         let label = g.file_path.clone();
@@ -375,6 +399,84 @@ fn rewrite_var_in_cbs_text(
                 }
             }
             _ => {}
+        }
+    }
+    apply_span_edits(text, edits)
+}
+
+fn mask_cbs_comments_in_buf(nodes: &[CbsNode], buf: &mut [u8]) {
+    for node in nodes {
+        match node {
+            CbsNode::Comment { span, .. } => {
+                let end = span.end.min(buf.len());
+                for b in &mut buf[span.start.min(end)..end] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+            }
+            CbsNode::Block {
+                header_segments,
+                then_body,
+                else_body,
+                ..
+            } => {
+                for seg in header_segments {
+                    mask_cbs_comments_in_buf(&seg.nodes, buf);
+                }
+                mask_cbs_comments_in_buf(then_body, buf);
+                if let Some(eb) = else_body {
+                    mask_cbs_comments_in_buf(eb, buf);
+                }
+            }
+            CbsNode::Macro { segments, .. } => {
+                for seg in segments {
+                    mask_cbs_comments_in_buf(&seg.nodes, buf);
+                }
+            }
+            CbsNode::Text { .. } | CbsNode::StrayCloser { .. } | CbsNode::StrayElse { .. } => {}
+        }
+    }
+}
+
+fn rewrite_onboarding_var_attr(text: &str, old_name: &str, new_name: &str) -> (String, usize) {
+    if text.is_empty() || !text.to_ascii_lowercase().contains("risu-change-var-name") {
+        return (text.to_string(), 0);
+    }
+    let mut buf = text.as_bytes().to_vec();
+    if text.contains("{{") {
+        let nodes = parse_cbs_cst(text);
+        mask_cbs_comments_in_buf(&nodes, &mut buf);
+    }
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("<!--") {
+        let start = cursor + rel;
+        let end = text[start + 4..]
+            .find("-->")
+            .map(|c| start + 4 + c + 3)
+            .unwrap_or(text.len());
+        let end_clamped = end.min(buf.len());
+        for b in &mut buf[start..end_clamped] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        cursor = end;
+    }
+    let masked = String::from_utf8(buf).unwrap_or_else(|_| text.to_string());
+
+    let mut edits = Vec::new();
+    for cap in onboarding_var_name_attr_re().captures_iter(&masked) {
+        let Some(val_m) = cap.get(1).or_else(|| cap.get(2)) else {
+            continue;
+        };
+        let raw_val = val_m.as_str();
+        if raw_val.trim() == old_name {
+            let lead = raw_val.len() - raw_val.trim_start().len();
+            let trail = raw_val.len() - raw_val.trim_end().len();
+            let start = val_m.start() + lead;
+            let end = val_m.end().saturating_sub(trail).max(start);
+            edits.push((Span { start, end }, new_name.to_string()));
         }
     }
     apply_span_edits(text, edits)
@@ -561,6 +663,46 @@ pub fn rename_variable_in_doc_scoped(
         &mut updated,
         &mut total,
     );
+
+    if let Some(ref mut ob) = doc.onboarding {
+        if scope.includes_chat() {
+            let mut config_hits = 0usize;
+            for q in &mut ob.questions {
+                if q.var_name.trim() == old_trimmed {
+                    q.var_name = new_trimmed.to_string();
+                    config_hits += 1;
+                }
+            }
+            if config_hits > 0 {
+                total += config_hits;
+                updated.insert("onboarding/config.yaml".into());
+            }
+        }
+        let ob_html_fn = |s: &str| {
+            let (after_cbs, cbs_n) = rewrite_var_in_cbs_text(s, old_trimmed, new_trimmed, scope);
+            if scope.includes_chat() {
+                let (after_attr, attr_n) =
+                    rewrite_onboarding_var_attr(&after_cbs, old_trimmed, new_trimmed);
+                (after_attr, cbs_n + attr_n)
+            } else {
+                (after_cbs, cbs_n)
+            }
+        };
+        apply_text_field(
+            "onboarding/index.html",
+            &mut ob.html,
+            &ob_html_fn,
+            &mut updated,
+            &mut total,
+        );
+        apply_text_field(
+            "onboarding/floating-button.html",
+            &mut ob.floating_button_html,
+            &ob_html_fn,
+            &mut updated,
+            &mut total,
+        );
+    }
 
     for g in &mut doc.greetings {
         let label = g.file_path.clone();
@@ -784,5 +926,114 @@ mod tests {
             out,
             "{{img::alpha}} {{bg::alpha}} {{emotion::alpha}} <img src=\"b.webp\"> url(embeded://assets/other/alpha.webp)"
         );
+    }
+
+    #[test]
+    fn renames_variables_and_assets_across_character_onboarding() {
+        use crate::workspace::{CharacterOnboarding, OnboardingQuestion};
+
+        let mut doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            first_message: "Class={{getvar::hero_class}}".into(),
+            onboarding: Some(CharacterOnboarding {
+                enabled: true,
+                mode: "form".into(),
+                questions: vec![OnboardingQuestion {
+                    id: "q1".into(),
+                    title: "Class".into(),
+                    question_type: "single".into(),
+                    var_name: "hero_class".into(),
+                    ..Default::default()
+                }],
+                html: concat!(
+                    "<!-- <button risu-change-var-name=\"hero_class\">ignored</button> -->",
+                    "{{// {{getvar::hero_class}} }}",
+                    "<button risu-change-var-name=\"hero_class\" risu-change-var-value=\"knight\">",
+                    "{{getvar::hero_class}} {{getglobalvar::toggle_hero_class}}",
+                    "<img src=\"hero.png\"> {{img::hero}} url(embeded://assets/other/hero.png)",
+                    "</button>"
+                )
+                .into(),
+                floating_button: true,
+                floating_button_html:
+                    "<button data-cur=\"{{getvar::hero_class}}\">{{img::hero}} <img src=\"hero.png\"></button>"
+                        .into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Toggle-only scope must not touch question var_name or risu-change-var-name.
+        let toggle_rep = rename_variable_in_doc_scoped(
+            &mut doc,
+            "hero_class",
+            "hero_toggle",
+            RenameScope::Toggle,
+        )
+        .unwrap();
+        assert_eq!(toggle_rep.occurrences, 1);
+        assert_eq!(
+            doc.onboarding.as_ref().unwrap().questions[0].var_name,
+            "hero_class"
+        );
+        assert!(doc
+            .onboarding
+            .as_ref()
+            .unwrap()
+            .html
+            .contains("{{getglobalvar::toggle_hero_toggle}}"));
+
+        // Chat scope renames question var_name, risu-change-var-name, and CBS refs in both HTML files.
+        let chat_rep = rename_variable_in_doc_scoped(
+            &mut doc,
+            "hero_class",
+            "player_class",
+            RenameScope::Chat,
+        )
+        .unwrap();
+        assert_eq!(chat_rep.occurrences, 5, "chat_rep={chat_rep:?}");
+        assert!(chat_rep
+            .updated_files
+            .contains(&"onboarding/config.yaml".to_string()));
+        assert!(chat_rep
+            .updated_files
+            .contains(&"onboarding/index.html".to_string()));
+        assert!(chat_rep
+            .updated_files
+            .contains(&"onboarding/floating-button.html".to_string()));
+
+        let ob = doc.onboarding.as_ref().unwrap();
+        assert_eq!(ob.questions[0].var_name, "player_class");
+        assert!(ob
+            .html
+            .contains("<!-- <button risu-change-var-name=\"hero_class\">ignored</button> -->"));
+        assert!(ob.html.contains("{{// {{getvar::hero_class}} }}"));
+        assert!(ob.html.contains("risu-change-var-name=\"player_class\""));
+        assert!(ob.html.contains("{{getvar::player_class}}"));
+        assert!(ob
+            .floating_button_html
+            .contains("data-cur=\"{{getvar::player_class}}\""));
+
+        // Asset rewrite updates both onboarding HTML files.
+        let (asset_files, asset_count) = rewrite_asset_refs_in_doc(
+            &mut doc,
+            &[AssetRefReplacement {
+                old_stem: "hero".into(),
+                new_stem: "knight".into(),
+                old_filename: "hero.png".into(),
+                new_filename: "knight.webp".into(),
+                old_rel: "assets/other/hero.png".into(),
+                new_rel: "assets/other/knight.webp".into(),
+            }],
+        );
+        assert_eq!(asset_count, 5);
+        assert!(asset_files.contains(&"onboarding/index.html".to_string()));
+        assert!(asset_files.contains(&"onboarding/floating-button.html".to_string()));
+        let ob = doc.onboarding.as_ref().unwrap();
+        assert!(ob.html.contains("<img src=\"knight.webp\">"));
+        assert!(ob.html.contains("{{img::knight}}"));
+        assert!(ob.html.contains("url(embeded://assets/other/knight.webp)"));
+        assert!(ob.floating_button_html.contains("{{img::knight}}"));
+        assert!(ob.floating_button_html.contains("<img src=\"knight.webp\">"));
     }
 }

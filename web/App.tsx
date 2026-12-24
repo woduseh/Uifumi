@@ -51,6 +51,11 @@ const OverviewEditor = lazy(() =>
 const GreetingsStudio = lazy(() =>
   import('./components/GreetingsStudio').then((m) => ({ default: m.GreetingsStudio })),
 );
+const CharacterOnboardingStudio = lazy(() =>
+  import('./components/CharacterOnboardingStudio').then((m) => ({
+    default: m.CharacterOnboardingStudio,
+  })),
+);
 const LorebookStudio = lazy(() =>
   import('./components/LorebookStudio').then((m) => ({ default: m.LorebookStudio })),
 );
@@ -482,7 +487,8 @@ export function App() {
           const idx = docRef.current?.greetings.findIndex((g) => g.file_path === file) ?? -1;
           setActiveGreetingIdx(idx);
           setSection('greetings');
-        } else if (file.startsWith('scripts/')) setSection('scripts');
+        } else if (file.startsWith('onboarding/')) setSection('onboarding');
+        else if (file.startsWith('scripts/')) setSection('scripts');
         else if (file.startsWith('styles/')) setSection('styles');
         else if (file.startsWith('assets/')) setSection('assets');
         else if (file.startsWith('prompts/')) setSection('prompts');
@@ -767,6 +773,11 @@ export function App() {
               <SectionRail
                 kind={doc.kind}
                 greetingsCount={doc.greetings.length}
+                onboardingCount={
+                  doc.onboarding && doc.onboarding.questions.length > 0
+                    ? doc.onboarding.questions.length
+                    : undefined
+                }
                 lorebookCount={lorebookEntryCount}
                 scriptsCount={doc.lua_triggers.length + doc.regex_scripts.length}
                 regexCount={doc.regex_scripts.length}
@@ -803,6 +814,17 @@ export function App() {
                           setDiagnosticsOpen(false);
                           setPreviewMode('fullscreen');
                         }}
+                        onChange={mutateDoc}
+                        varReferences={diagnosis?.var_references}
+                        onJumpFile={handleJumpFile}
+                        onNotifyUndo={showUndoToast}
+                      />
+                    )}
+                    {section === 'onboarding' && (
+                      <CharacterOnboardingStudio
+                        doc={doc}
+                        focusRequest={focusRequest}
+                        findings={diagnosis?.findings}
                         onChange={mutateDoc}
                         varReferences={diagnosis?.var_references}
                         onJumpFile={handleJumpFile}

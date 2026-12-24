@@ -144,12 +144,14 @@ fn lua_event_schema(description: Option<&str>) -> Value {
 fn risu_simulate_tool() -> Value {
     let chat_history_schema = json!({
         "type": "array",
-        "description": "멀티턴 대화 이력([{ role, content }])",
+        "description": "멀티턴 대화 이력([{ role, content, id?, time? }])",
         "items": {
             "type": "object",
             "properties": {
                 "role": { "type": "string" },
-                "content": { "type": "string" }
+                "content": { "type": "string" },
+                "id": { "type": "string" },
+                "time": { "type": "integer" }
             },
             "required": ["role", "content"]
         }
@@ -184,7 +186,8 @@ fn risu_simulate_tool() -> Value {
                 "scan_depth": { "type": "integer" },
                 "enable_recursion": { "type": "boolean" },
                 "seed": { "type": "integer" },
-                "llm_mock": { "type": "string", "description": "Lua LLM/axLLM/simpleLLM 호출 모의 응답 문자열" }
+                "llm_mock": { "type": "string", "description": "Lua LLM/axLLM/simpleLLM 호출 모의 응답 문자열" },
+                "greeting_index": { "type": "integer", "description": "선택된 첫 메시지 인덱스 (-1: first_mes, 0 이상: alternate_greetings[index])" }
             }
         }
     });
@@ -235,6 +238,7 @@ fn risu_simulate_tool() -> Value {
                 "enable_recursion": { "type": "boolean" },
                 "seed": { "type": "integer" },
                 "llm_mock": { "type": "string" },
+                "greeting_index": { "type": "integer" },
                 "run_lua": { "type": "boolean" },
                 "variables": string_map_schema,
                 "toggles": string_map_schema,
@@ -306,6 +310,7 @@ fn risu_simulate_tool() -> Value {
                 "enable_recursion": { "type": "boolean", "description": "로어북 재귀 스캔 활성화 여부 (기본 false)" },
                 "seed": { "type": "integer", "description": "결정적 난수·주사위·로어북 확률용 시드 (명시하면 시각을 2000-01-01 UTC로 고정)" },
                 "llm_mock": { "type": "string", "description": "Lua LLM/axLLM/simpleLLM 호출 시 반환할 오프라인 모의 응답 문자열 (생략 시 빈 문자열)" },
+                "greeting_index": { "type": "integer", "description": "선택된 첫 메시지 인덱스 (-1 또는 생략: first_mes, 0 이상: alternate_greetings[index])" },
                 "include_all_stages": { "type": "boolean", "description": "변화가 없는 중간 텍스트 단계(before_text/after_lua/after_cbs)까지 모두 포함할지 여부 (기본 false)" },
                 "suite_path": { "type": "string", "description": "action=test 시 특정 스위트 YAML 파일 또는 폴더 경로 (생략 시 .uifumi/tests/*.yaml 자동 탐색)" },
                 "scenarios": scenarios_schema,

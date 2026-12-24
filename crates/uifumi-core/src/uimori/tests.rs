@@ -2075,3 +2075,152 @@ fn sync_content_surfaces_actionable_errors_for_unsupported_or_rejected_assets() 
     );
     handle.join().unwrap();
 }
+
+#[test]
+fn uimori_pull_and_in_place_push_preserve_character_onboarding() {
+    let charx_bytes = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+        card: json!({
+            "spec": "chara_card_v3",
+            "spec_version": "3.0",
+            "data": {
+                "name": "SyncOnboardingBot",
+                "description": "Desc",
+                "first_mes": "Hello!",
+                "extensions": {
+                    "risuai": {
+                        "onboarding": {
+                            "enabled": true,
+                            "mode": "form",
+                            "title": "초기 설정",
+                            "questions": [{
+                                "id": "q1",
+                                "title": "난이도",
+                                "type": "single",
+                                "varName": "difficulty",
+                                "options": [{ "label": "보통", "value": "normal" }]
+                            }],
+                            "html": "<button risu-change-var-name=\"difficulty\" risu-change-var-value=\"hard\">Hard</button>",
+                            "floatingButton": true,
+                            "floatingButtonHTML": "<button>Open</button>",
+                            "customVendorKey": "keep-me"
+                        }
+                    }
+                }
+            }
+        }),
+        module_json: None,
+        risum_assets: vec![],
+        assets: vec![],
+        x_meta: Default::default(),
+        extra_entries: vec![],
+    })
+    .unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let handle = thread::spawn(move || {
+        for _ in 0..5 {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("mock onboarding sync server timed out");
+            let url = req.url().to_string();
+            let mut body_bytes = Vec::new();
+            let _ = req.as_reader().read_to_end(&mut body_bytes);
+            let resp = match (req.method().as_str(), url.as_str()) {
+                ("GET", "/api/session") => tiny_http::Response::from_string(
+                    r#"{"required":false,"authenticated":true}"#,
+                ),
+                ("GET", "/api/content/bot_ob/risu-export") => {
+                    tiny_http::Response::from_data(charx_bytes.clone())
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"X-Uimori-Revision"[..], &b"4"[..])
+                                .unwrap(),
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Content-Disposition"[..],
+                                &b"attachment; filename=\"sync.charx\""[..],
+                            )
+                            .unwrap(),
+                        )
+                }
+                ("GET", "/api/resources/content/bot_ob") => tiny_http::Response::from_string(
+                    json!({
+                        "id": "bot_ob",
+                        "revision": 4,
+                        "kind": "bot",
+                        "title": "SyncOnboardingBot",
+                        "description": "",
+                        "text": "",
+                        "package": {
+                            "version": 2,
+                            "images": [],
+                            "nativeRisu": {
+                                "version": 1,
+                                "card": { "name": "SyncOnboardingBot", "assets": [] },
+                                "assets": []
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/resources/save") => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let ob = parsed
+                        .pointer("/model/package/nativeRisu/card/extensions/risuai/onboarding")
+                        .expect("pushed onboarding payload");
+                    assert_eq!(ob["enabled"], true);
+                    assert_eq!(ob["title"], "업데이트된 설정");
+                    assert_eq!(ob["questions"][0]["varName"], "difficulty");
+                    assert_eq!(ob["floatingButton"], true);
+                    assert_eq!(ob["floatingButtonHTML"], "<button>Open</button>");
+                    assert_eq!(ob["customVendorKey"], "keep-me");
+                    assert_eq!(ob["html"], "<div>Updated Onboarding</div>");
+                    tiny_http::Response::from_string(
+                        r#"{"saved":{"id":"bot_ob","revision":5},"created":false}"#,
+                    )
+                }
+                other => panic!("Unexpected request: {other:?}"),
+            };
+            let _ = req.respond(resp);
+        }
+    });
+
+    let stage = tempfile::tempdir().unwrap();
+    let ws_dir = stage.path().join("pulled_ob");
+    pull_from_uimori(
+        &UimoriPullRequest {
+            base_url: base_url.clone(),
+            access_token: None,
+            resource_kind: "content".into(),
+            target_id: "bot_ob".into(),
+        },
+        &ws_dir,
+    )
+    .unwrap();
+
+    assert!(ws_dir.join("onboarding/config.yaml").is_file());
+    assert!(ws_dir.join("onboarding/index.html").is_file());
+    assert!(ws_dir.join("onboarding/floating-button.html").is_file());
+
+    let mut doc = load_workspace(&ws_dir).unwrap();
+    let ob = doc.onboarding.as_mut().expect("pulled onboarding");
+    ob.title = "업데이트된 설정".into();
+    ob.html = "<div>Updated Onboarding</div>".into();
+    save_workspace(&ws_dir, &doc).unwrap();
+
+    let pushed = push_to_uimori(
+        &ws_dir,
+        &UimoriPushRequest {
+            base_url,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(pushed.synced_in_place);
+    assert_eq!(pushed.revision, Some(5));
+    handle.join().unwrap();
+}

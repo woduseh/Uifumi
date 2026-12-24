@@ -132,4 +132,60 @@ describe('doc-diff', () => {
     };
     expect(computeDirtyPaths(risupBase, risupEdited)).toEqual(['jailbreak.md', 'main-prompt.md']);
   });
+
+  it('tracks set_onboarding patches and 3-file onboarding dirty paths', () => {
+    const base = makeDoc();
+    const ob = {
+      enabled: true,
+      mode: 'form',
+      title: 'Intro',
+      description: '',
+      questions: [],
+      html: '<div>hi</div>',
+      full_custom_html: false,
+      floating_button: false,
+      floating_button_html: '',
+    };
+    const withOb: WorkspaceDocument = {
+      ...base,
+      onboarding: ob,
+    };
+    expect(computeWorkspacePatches(base, withOb)).toEqual([
+      { op: 'set_onboarding', onboarding: ob },
+    ]);
+    expect(computeDirtyPaths(base, withOb)).toEqual([
+      'onboarding/config.yaml',
+      'onboarding/index.html',
+    ]);
+
+    const htmlOnly: WorkspaceDocument = {
+      ...withOb,
+      onboarding: {
+        ...ob,
+        html: '<div>edited</div>',
+      },
+    };
+    expect(computeDirtyPaths(withOb, htmlOnly)).toEqual(['onboarding/index.html']);
+
+    const fabOnly: WorkspaceDocument = {
+      ...withOb,
+      onboarding: {
+        ...ob,
+        floating_button_html: '<button>Open</button>',
+      },
+    };
+    expect(computeDirtyPaths(withOb, fabOnly)).toEqual(['onboarding/floating-button.html']);
+
+    const removed: WorkspaceDocument = {
+      ...withOb,
+      onboarding: undefined,
+    };
+    expect(computeWorkspacePatches(withOb, removed)).toEqual([
+      { op: 'set_onboarding', onboarding: null },
+    ]);
+    expect(computeDirtyPaths(withOb, removed)).toEqual([
+      'onboarding/config.yaml',
+      'onboarding/index.html',
+    ]);
+  });
 });

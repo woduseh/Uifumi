@@ -36,9 +36,10 @@ pub(crate) use materialize::{
     read_raw_bytes, save_delta_files_with_cas, workspace_changes, FileDelta,
 };
 pub use model::{
-    ArtifactKind, AssetEntry, GreetingItem, IncrementalSaveReport, LorebookItem, LuaTriggerItem,
-    PackReport, PromptBlockItem, RawSidecar, RegexItem, RisumAssetRecord, RootTextField,
-    SaveConflict, WorkspaceDocument, WorkspaceManifest, WorkspacePatch, WorkspaceSummary,
+    ArtifactKind, AssetEntry, CharacterOnboarding, GreetingItem, IncrementalSaveReport,
+    LorebookItem, LuaTriggerItem, OnboardingOption, OnboardingQuestion, PackReport,
+    PromptBlockItem, RawSidecar, RegexItem, RisumAssetRecord, RootTextField, SaveConflict,
+    WorkspaceDocument, WorkspaceManifest, WorkspacePatch, WorkspaceSummary,
     RESIDUAL_FORMAT_VERSION, WORKSPACE_FORMAT_VERSION,
 };
 pub use pack::{
@@ -934,5 +935,193 @@ mod tests {
             risum_parsed.module_json.pointer("/module/lowLevelAccess"),
             Some(&Value::Bool(true))
         );
+    }
+
+    #[test]
+    fn charx_onboarding_roundtrip_preserves_fields_extras_and_omits_files_when_absent() {
+        let stage = tempfile::tempdir().unwrap();
+
+        // 1. Card without onboarding must not create onboarding/ directory or files.
+        let plain_charx =
+            crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+                card: json!({
+                    "spec": "chara_card_v3",
+                    "spec_version": "3.0",
+                    "data": {
+                        "name": "NoOnboarding",
+                        "description": "Plain card",
+                        "first_mes": "Hello!",
+                        "extensions": { "risuai": {} }
+                    }
+                }),
+                module_json: None,
+                risum_assets: vec![],
+                assets: vec![],
+                x_meta: Default::default(),
+                extra_entries: vec![],
+            })
+            .unwrap();
+        let plain_ws = stage.path().join("plain_ws");
+        unpack_bytes_to_dir("charx", "plain", &plain_charx, &plain_ws).unwrap();
+        assert!(!plain_ws.join("onboarding").exists());
+        let plain_doc = load_workspace(&plain_ws).unwrap();
+        assert!(plain_doc.onboarding.is_none());
+        let plain_dr =
+            crate::doctor::verify_archive_bytes_roundtrip("charx", "plain.charx", &plain_charx)
+                .unwrap();
+        assert!(plain_dr.ok, "plain card drifts: {:?}", plain_dr.drifts);
+
+        // 2. Full onboarding with questions, HTML, floating button, and unknown extension fields.
+        let ob_charx = crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "OnboardingHero",
+                    "description": "Hero card",
+                    "first_mes": "Welcome, {{getvar::hero_class}}!",
+                    "extensions": {
+                        "risuai": {
+                            "onboarding": {
+                                "enabled": true,
+                                "mode": "form",
+                                "title": "모험 시작 설정",
+                                "description": "초기 설정을 선택하세요.",
+                                "questions": [
+                                    {
+                                        "id": "q_class",
+                                        "title": "직업",
+                                        "description": "시작 직업",
+                                        "type": "single",
+                                        "varName": "hero_class",
+                                        "required": true,
+                                        "options": [
+                                            { "label": "검사", "value": "knight", "icon": "sword" },
+                                            { "label": "마법사", "value": "mage" }
+                                        ],
+                                        "xQuestionFlag": 42
+                                    },
+                                    {
+                                        "id": "q_alias",
+                                        "title": "별명",
+                                        "type": "text",
+                                        "varName": "hero_alias",
+                                        "placeholder": "별명을 입력하세요"
+                                    }
+                                ],
+                                "html": "<button risu-change-var-name=\"hero_class\" risu-change-var-value=\"knight\" risu-onboarding-action=\"done\">Start</button>",
+                                "fullCustomHTML": true,
+                                "floatingButton": true,
+                                "floatingButtonHTML": "<button class=\"fab\">설정</button>",
+                                "vendorTheme": { "accent": "#f59e0b" }
+                            }
+                        }
+                    }
+                }
+            }),
+            module_json: None,
+            risum_assets: vec![],
+            assets: vec![],
+            x_meta: Default::default(),
+            extra_entries: vec![],
+        })
+        .unwrap();
+
+        let ob_ws = stage.path().join("ob_ws");
+        unpack_bytes_to_dir("charx", "ob", &ob_charx, &ob_ws).unwrap();
+        assert!(ob_ws.join("onboarding/config.yaml").is_file());
+        assert!(ob_ws.join("onboarding/index.html").is_file());
+        assert!(ob_ws.join("onboarding/floating-button.html").is_file());
+
+        let raw = read_raw_sidecar(&ob_ws);
+        assert!(raw.present_keys.contains("card.risuai.onboarding"));
+        assert!(raw
+            .card
+            .as_ref()
+            .and_then(|v| v.pointer("/data/extensions/risuai/onboarding"))
+            .is_none());
+
+        let doc = load_workspace(&ob_ws).unwrap();
+        let ob = doc.onboarding.as_ref().expect("loaded onboarding");
+        assert!(ob.enabled);
+        assert_eq!(ob.mode, "form");
+        assert_eq!(ob.title, "모험 시작 설정");
+        assert!(ob.full_custom_html);
+        assert!(ob.floating_button);
+        assert_eq!(ob.questions.len(), 2);
+        assert_eq!(ob.questions[0].var_name, "hero_class");
+        assert_eq!(ob.questions[0].extra.get("xQuestionFlag"), Some(&json!(42)));
+        assert_eq!(
+            ob.questions[0].options[0].extra.get("icon"),
+            Some(&json!("sword"))
+        );
+        assert_eq!(
+            ob.extra.get("vendorTheme"),
+            Some(&json!({ "accent": "#f59e0b" }))
+        );
+
+        let inspected = crate::ops::execute_diagnose_op(crate::ops::DiagnoseOpRequest {
+            action: "inspect".into(),
+            workspace_dir: Some(ob_ws.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(inspected["counts"]["onboarding_questions"], 2);
+        assert_eq!(inspected["onboarding"]["enabled"], true);
+
+        let dr = crate::doctor::verify_archive_bytes_roundtrip("charx", "ob.charx", &ob_charx)
+            .unwrap();
+        assert!(dr.ok, "onboarding roundtrip drifts: {:?}", dr.drifts);
+
+        // 3. Clearing html removes onboarding/index.html and does not resurrect on repack.
+        let mut edited = doc.clone();
+        edited.onboarding.as_mut().unwrap().html.clear();
+        save_workspace(&ob_ws, &edited).unwrap();
+        assert!(!ob_ws.join("onboarding/index.html").exists());
+        assert!(ob_ws.join("onboarding/floating-button.html").is_file());
+        let (_, _, repacked_bytes) = pack_to_bytes(&ob_ws).unwrap();
+        let repacked = crate::codec_charx::parse_charx_bytes(&repacked_bytes).unwrap();
+        assert_eq!(
+            repacked
+                .card
+                .pointer("/data/extensions/risuai/onboarding/html"),
+            Some(&Value::String(String::new()))
+        );
+        assert_eq!(
+            repacked
+                .card
+                .pointer("/data/extensions/risuai/onboarding/vendorTheme/accent"),
+            Some(&json!("#f59e0b"))
+        );
+
+        // 4. Removing onboarding cleans up onboarding/ directory and strips card field on repack.
+        edited.onboarding = None;
+        save_workspace(&ob_ws, &edited).unwrap();
+        assert!(!ob_ws.join("onboarding").exists());
+        let (_, _, stripped_bytes) = pack_to_bytes(&ob_ws).unwrap();
+        let stripped = crate::codec_charx::parse_charx_bytes(&stripped_bytes).unwrap();
+        assert!(stripped
+            .card
+            .pointer("/data/extensions/risuai/onboarding")
+            .is_none());
+
+        // 5. Legacy workspace where onboarding remained in raw.json without present_keys marker.
+        let legacy_ws = stage.path().join("legacy_ob_ws");
+        init_workspace(&legacy_ws, ArtifactKind::Charx, "LegacyOb").unwrap();
+        let raw_path = legacy_ws.join(".uifumi").join("raw.json");
+        let mut legacy_raw: Value =
+            serde_json::from_str(&fs::read_to_string(&raw_path).unwrap()).unwrap();
+        legacy_raw["card"]["data"]["extensions"]["risuai"]["onboarding"] = json!({
+            "enabled": true,
+            "mode": "html",
+            "html": "<div>Legacy</div>"
+        });
+        fs::write(&raw_path, serde_json::to_string_pretty(&legacy_raw).unwrap()).unwrap();
+        let legacy_doc = load_workspace(&legacy_ws).unwrap();
+        let legacy_ob = legacy_doc
+            .onboarding
+            .expect("legacy onboarding loaded from raw.json");
+        assert_eq!(legacy_ob.mode, "html");
+        assert_eq!(legacy_ob.html, "<div>Legacy</div>");
     }
 }

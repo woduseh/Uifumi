@@ -8,7 +8,8 @@ use crate::{
     workspace::{
         load::load_workspace,
         mappers::{
-            lore_item_to_risu_value_with_hints, prompt_block_to_value, regex_item_to_value,
+            lore_item_to_risu_value_with_hints, onboarding_to_value, prompt_block_to_value,
+            regex_item_to_value,
         },
         materialize::load_raw_sidecar,
         model::{ArtifactKind, PackReport, RawSidecar, WorkspaceDocument, WorkspaceSummary},
@@ -257,6 +258,7 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
         let write_ns = ns_on_card
             && (doc.manifest.module_namespace.is_some()
                 || raw.present_keys.contains("card.risuai.empty_moduleNamespace"));
+        let write_onboarding = doc.onboarding.is_some();
         let has_risuai_ext = residual_risuai.is_some();
 
         if write_bg
@@ -266,6 +268,7 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
             || write_lla
             || write_hide_icon
             || write_ns
+            || write_onboarding
             || has_risuai_ext
         {
             let exts = ensure_object_mut(data, "extensions");
@@ -316,6 +319,14 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
                 }
             } else if ns_on_card {
                 risuai.remove("moduleNamespace");
+            }
+            if let Some(ref ob) = doc.onboarding {
+                risuai.insert(
+                    "onboarding".into(),
+                    onboarding_to_value(ob, &raw.present_keys),
+                );
+            } else if risuai.get("onboarding").is_some_and(Value::is_object) {
+                risuai.remove("onboarding");
             }
             risuai.remove("triggerscript");
             risuai.remove("virtualscript");

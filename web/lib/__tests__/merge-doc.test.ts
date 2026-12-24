@@ -155,4 +155,56 @@ describe('mergeAcceptedDiskPaths', () => {
     const next = mergeAcceptedDiskPaths(current, disk, ['lorebook/a.md', 'lorebook/b.md']);
     expect(next.lorebook.map((l) => [l.id, l.content])).toEqual([['b', 'disk B']]);
   });
+
+  it('merges onboarding changes and accepted disk paths at 3-file granularity', () => {
+    const baseOb = {
+      enabled: true,
+      mode: 'form',
+      title: 'Base',
+      description: '',
+      questions: [],
+      html: '<div>base</div>',
+      full_custom_html: false,
+      floating_button: true,
+      floating_button_html: '<button>base</button>',
+    };
+    const base = makeDoc({ onboarding: baseOb });
+    const current = makeDoc({
+      onboarding: { ...baseOb, title: 'GUI Title' },
+    });
+    const disk = makeDoc({
+      onboarding: {
+        ...baseOb,
+        html: '<div>disk html</div>',
+        floating_button_html: '<button>disk fab</button>',
+      },
+    });
+
+    const merged = mergeExternalWorkspace(base, current, disk);
+    expect(merged.conflicts).toEqual([]);
+    expect(merged.merged.onboarding?.title).toBe('GUI Title');
+    expect(merged.merged.onboarding?.html).toBe('<div>disk html</div>');
+    expect(merged.merged.onboarding?.floating_button_html).toBe('<button>disk fab</button>');
+    expect(merged.updatedLabels).toContain('온보딩 HTML');
+    expect(merged.updatedLabels).toContain('온보딩 플로팅 버튼');
+
+    const conflictDisk = makeDoc({
+      onboarding: { ...baseOb, title: 'Disk Title', html: '<div>disk html</div>' },
+    });
+    const conflicted = mergeExternalWorkspace(base, current, conflictDisk);
+    expect(conflicted.conflicts).toEqual(['온보딩 설정']);
+    expect(conflicted.merged.onboarding?.title).toBe('GUI Title');
+    expect(conflicted.merged.onboarding?.html).toBe('<div>disk html</div>');
+
+    const acceptedHtmlOnly = mergeAcceptedDiskPaths(current, conflictDisk, [
+      'onboarding/index.html',
+    ]);
+    expect(acceptedHtmlOnly.onboarding?.title).toBe('GUI Title');
+    expect(acceptedHtmlOnly.onboarding?.html).toBe('<div>disk html</div>');
+
+    const acceptedRemoval = mergeAcceptedDiskPaths(current, makeDoc({ onboarding: undefined }), [
+      'onboarding/config.yaml',
+    ]);
+    expect(acceptedRemoval.onboarding).toBeUndefined();
+  });
 });

@@ -116,6 +116,7 @@ export function usePreviewSimulation({
         {
           message: '',
           mode: 'editdisplay',
+          greeting_index: safeIndex,
           ...(userName !== undefined ? { user_name: userName.trim() || 'User' } : {}),
           ...(variables ? { variables } : {}),
           ...(toggles ? { toggles } : {}),
@@ -149,7 +150,7 @@ export function usePreviewSimulation({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [enabled, simDoc, previewSource, userName, variables, toggles, debounceMs]);
+  }, [enabled, simDoc, safeIndex, previewSource, userName, variables, toggles, debounceMs]);
 
   const rendered = useMemo(() => {
     if (!enabled) return { html: '', rawCss: '' };

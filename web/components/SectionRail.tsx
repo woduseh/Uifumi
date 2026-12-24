@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  ClipboardList,
   Code2,
   FileText,
   Image as ImageIcon,
@@ -20,6 +21,7 @@ interface SectionDef {
 
 export interface SectionCounts {
   greetings: number;
+  onboarding?: number;
   lorebook: number;
   scripts: number;
   regex: number;
@@ -82,6 +84,12 @@ export function sectionsForKind(kind: ArtifactKind, counts: SectionCounts): Sect
       icon: <MessageSquare size={16} />,
     },
     {
+      id: 'onboarding',
+      label: '온보딩',
+      count: counts.onboarding,
+      icon: <ClipboardList size={16} />,
+    },
+    {
       id: 'lorebook',
       label: '로어북',
       count: counts.lorebook,
@@ -107,6 +115,7 @@ export function sectionsForKind(kind: ArtifactKind, counts: SectionCounts): Sect
 interface SectionRailProps {
   kind: ArtifactKind;
   greetingsCount: number;
+  onboardingCount?: number;
   lorebookCount: number;
   scriptsCount: number;
   regexCount: number;
@@ -119,6 +128,7 @@ interface SectionRailProps {
 export const SectionRail = memo(function SectionRail({
   kind,
   greetingsCount,
+  onboardingCount,
   lorebookCount,
   scriptsCount,
   regexCount,
@@ -131,13 +141,23 @@ export const SectionRail = memo(function SectionRail({
     () =>
       sectionsForKind(kind, {
         greetings: greetingsCount,
+        onboarding: onboardingCount,
         lorebook: lorebookCount,
         scripts: scriptsCount,
         regex: regexCount,
         assets: assetsCount,
         prompts: promptsCount,
       }),
-    [kind, greetingsCount, lorebookCount, scriptsCount, regexCount, assetsCount, promptsCount],
+    [
+      kind,
+      greetingsCount,
+      onboardingCount,
+      lorebookCount,
+      scriptsCount,
+      regexCount,
+      assetsCount,
+      promptsCount,
+    ],
   );
   return (
     <>

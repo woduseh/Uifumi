@@ -272,6 +272,9 @@ enum Commands {
         /// Lua LLM/axLLM/simpleLLM 호출 시 반환할 오프라인 모의 응답 문자열
         #[arg(long)]
         llm_mock: Option<String>,
+        /// 선택된 첫 메시지 인덱스 (-1 또는 생략: first_mes, 0 이상: alternate_greetings[index])
+        #[arg(long, allow_hyphen_values = true)]
+        greeting_index: Option<i64>,
         /// 선행 멀티턴 히스토리 (ROLE:TEXT, 반복 지정 가능, 예: user:안녕)
         #[arg(long = "history", value_name = "ROLE:TEXT")]
         history: Vec<String>,
@@ -445,6 +448,7 @@ fn parse_history_entries(raw: &[String]) -> Result<Vec<SimChatMessage>, String> 
         out.push(SimChatMessage {
             role: r.to_string(),
             content: content.to_string(),
+            ..Default::default()
         });
     }
     Ok(out)
@@ -867,6 +871,7 @@ fn main() -> ExitCode {
             no_recursion,
             seed,
             llm_mock,
+            greeting_index,
             history,
             lua_event,
             no_lua,
@@ -895,6 +900,7 @@ fn main() -> ExitCode {
                     enable_recursion: recursion && !no_recursion,
                     seed,
                     llm_mock,
+                    greeting_index,
                 };
                 if cases_stdin {
                     let cases: Vec<uifumi_core::simulate::SimulateCaseOverride> =

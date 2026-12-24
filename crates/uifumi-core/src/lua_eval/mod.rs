@@ -36,6 +36,14 @@ pub struct TriggerTrace {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LuaChatMessage {
+    pub role: String,
+    pub data: String,
+    pub id: Option<String>,
+    pub time: Option<i64>,
+}
+
 #[derive(Default)]
 pub(super) struct LuaHostState {
     pub simulation: SimulationState,
@@ -47,13 +55,15 @@ pub(super) struct LuaHostState {
     pub personality: String,
     pub scenario: String,
     pub first_message: String,
+    pub alternate_greetings: Vec<String>,
+    pub active_greeting: Option<String>,
     pub background_html: String,
     pub global_note: String,
     pub lorebook: Vec<LorebookItem>,
     pub event: String,
     pub vars: BTreeMap<String, String>,
     pub toggles: BTreeMap<String, String>,
-    pub messages: Vec<(String, String)>,
+    pub messages: Vec<LuaChatMessage>,
     pub logs: Vec<String>,
     pub llm_mock: Option<String>,
     pub aborted: Arc<AtomicBool>,
@@ -391,6 +401,7 @@ pub fn run_sandboxed_lua_with_history(
             persona: "",
             chat_history,
             llm_mock: None,
+            active_greeting: None,
         },
         vars,
         toggles,
@@ -406,6 +417,7 @@ pub(crate) struct LuaTurn<'a> {
     pub persona: &'a str,
     pub chat_history: &'a [SimChatMessage],
     pub llm_mock: Option<&'a str>,
+    pub active_greeting: Option<&'a str>,
 }
 
 pub(crate) fn run_lua_turn(
@@ -423,22 +435,45 @@ pub(crate) fn run_lua_turn(
         persona,
         chat_history,
         llm_mock,
+        active_greeting,
     } = turn;
+    let effective_greeting = active_greeting.unwrap_or(doc.first_message.as_str());
     let mut messages = Vec::new();
     if !chat_history.is_empty() {
-        for msg in chat_history {
+        for (idx, msg) in chat_history.iter().enumerate() {
             let role = match msg.role.trim().to_ascii_lowercase().as_str() {
                 "user" => "user",
                 "assistant" | "char" | "bot" | "model" => "char",
                 _ => "system",
             };
-            messages.push((role.to_string(), msg.content.clone()));
+            let id = msg
+                .id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(format!("sim-msg-{}", idx + 1)));
+            messages.push(LuaChatMessage {
+                role: role.to_string(),
+                data: msg.content.clone(),
+                id,
+                time: msg.time,
+            });
         }
-    } else if !doc.first_message.is_empty() {
-        messages.push(("char".to_string(), doc.first_message.clone()));
+    } else if !effective_greeting.is_empty() {
+        messages.push(LuaChatMessage {
+            role: "char".to_string(),
+            data: effective_greeting.to_string(),
+            id: Some("sim-msg-1".to_string()),
+            time: None,
+        });
     }
     if !user_message.is_empty() {
-        messages.push(("user".to_string(), user_message.to_string()));
+        let next_idx = messages.len() + 1;
+        messages.push(LuaChatMessage {
+            role: "user".to_string(),
+            data: user_message.to_string(),
+            id: Some(format!("sim-msg-{next_idx}")),
+            time: None,
+        });
     }
 
     let mut traces = Vec::new();
@@ -516,6 +551,8 @@ pub(crate) fn run_lua_turn(
         personality: doc.personality.clone(),
         scenario: doc.scenario.clone(),
         first_message: doc.first_message.clone(),
+        alternate_greetings: doc.greetings.iter().map(|g| g.content.clone()).collect(),
+        active_greeting: active_greeting.map(str::to_string),
         background_html: doc.background_html.clone(),
         global_note: doc.global_note.clone(),
         lorebook: doc.lorebook.clone(),
@@ -787,7 +824,7 @@ function loadLoreBooks(id, reserve) return __promise(__uifumi_loadLoreBooks(id, 
 function upsertLocalLoreBook(id, name, content, options)
   return __promise(__uifumi_upsertLocalLoreBook(id, name, content, options))
 end
-function alertInput(id, value) return __promise(__uifumi_interact('alertInput', value)) end
+function alertInput(id, value, defaultValue) return __promise(__uifumi_interact('alertInput', value, defaultValue)) end
 function alertSelect(id, value) return __promise(__uifumi_interact('alertSelect', value)) end
 function alertConfirm(id, value) return __promise(__uifumi_interact('alertConfirm', value)) end
 function getChatMain(id, index) return json.encode(getChat(id, index)) end
@@ -977,7 +1014,7 @@ fn build_edit_request_table(
     } else {
         if !current_text.is_empty()
             && current_text != user_message
-            && g.messages.iter().all(|(_, d)| d != current_text)
+            && g.messages.iter().all(|m| m.data != current_text)
         {
             let entry = lua.create_table()?;
             entry.set("role", "system")?;
@@ -985,10 +1022,10 @@ fn build_edit_request_table(
             tbl.set(idx, entry)?;
             idx += 1;
         }
-        for (role, data) in &g.messages {
+        for msg in &g.messages {
             let entry = lua.create_table()?;
-            entry.set("role", map_internal_role_to_request(role))?;
-            entry.set("content", data.as_str())?;
+            entry.set("role", map_internal_role_to_request(&msg.role))?;
+            entry.set("content", msg.data.as_str())?;
             tbl.set(idx, entry)?;
             idx += 1;
         }
@@ -1019,7 +1056,12 @@ fn extract_edit_request_table(
         let mut g = host_api::state_mut(lua)?;
         g.messages = extracted
             .iter()
-            .map(|(r, c)| (map_request_role_to_internal(r).to_string(), c.clone()))
+            .map(|(r, c)| LuaChatMessage {
+                role: map_request_role_to_internal(r).to_string(),
+                data: c.clone(),
+                id: None,
+                time: None,
+            })
             .collect();
     }
     if was_json_array {
@@ -1230,10 +1272,12 @@ end)
             SimChatMessage {
                 role: "user".into(),
                 content: "Turn 1".into(),
+                ..Default::default()
             },
             SimChatMessage {
                 role: "assistant".into(),
                 content: "Turn 2".into(),
+                ..Default::default()
             },
         ];
 

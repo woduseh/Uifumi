@@ -169,6 +169,9 @@ fn materialize_selected(
     text("variables.txt", |d| &d.variables, is_preset);
     text("toggles.txt", |d| &d.toggles, is_preset);
 
+    if is_char {
+        materialize_onboarding(&mut files, peer, normalized)?;
+    }
     if is_char && peer.is_none_or(|p| p.greetings != normalized.greetings) {
         materialize_greetings(
             &mut files,
@@ -267,6 +270,9 @@ fn collect_managed_disk_files(workspace_dir: &Path) -> BTreeMap<String, Vec<u8>>
         "variables.txt",
         "toggles.txt",
         "styles/background.html",
+        "onboarding/config.yaml",
+        "onboarding/index.html",
+        "onboarding/floating-button.html",
         "scripts/triggers.json",
     ];
     for rel in root_files {
@@ -520,7 +526,9 @@ pub(crate) fn save_delta_files_with_cas(
     if conflicts.is_empty() {
         for removed in &deleted {
             if let Some((dir, _)) = removed.rsplit_once('/') {
-                if dir.starts_with("lorebook/") && !doc.lorebook.iter().any(|l| l.file_path == dir)
+                if (dir.starts_with("lorebook/")
+                    && !doc.lorebook.iter().any(|l| l.file_path == dir))
+                    || (dir == "onboarding" && doc.onboarding.is_none())
                 {
                     let _ = fs::remove_dir(workspace_dir.join(dir));
                 }
@@ -644,6 +652,49 @@ impl ReservedNames {
         }
         &mut self.used
     }
+}
+
+fn materialize_onboarding(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    peer: Option<&WorkspaceDocument>,
+    normalized: &WorkspaceDocument,
+) -> Result<()> {
+    let config_changed = peer.is_none_or(|p| match (&p.onboarding, &normalized.onboarding) {
+        (None, None) => false,
+        (Some(a), Some(b)) => !a.config_eq(b),
+        _ => true,
+    });
+    if config_changed {
+        if let Some(ref ob) = normalized.onboarding {
+            let yaml = serialize_yaml_safe(&ob.as_config_file_ref())?;
+            files.insert("onboarding/config.yaml".into(), yaml.into_bytes());
+        }
+    }
+    let prev_html = peer
+        .and_then(|p| p.onboarding.as_ref())
+        .map(|o| o.html.as_str())
+        .unwrap_or("");
+    let next_html = normalized
+        .onboarding
+        .as_ref()
+        .map(|o| o.html.as_str())
+        .unwrap_or("");
+    if peer.is_none() || prev_html != next_html {
+        put_text_if_nonempty(files, "onboarding/index.html", next_html, false);
+    }
+    let prev_fab = peer
+        .and_then(|p| p.onboarding.as_ref())
+        .map(|o| o.floating_button_html.as_str())
+        .unwrap_or("");
+    let next_fab = normalized
+        .onboarding
+        .as_ref()
+        .map(|o| o.floating_button_html.as_str())
+        .unwrap_or("");
+    if peer.is_none() || prev_fab != next_fab {
+        put_text_if_nonempty(files, "onboarding/floating-button.html", next_fab, false);
+    }
+    Ok(())
 }
 
 fn materialize_greetings(
