@@ -1753,5 +1753,52 @@ mod tests {
         assert!(empty_var_rep.findings.iter().any(|f| {
             f.code == "onboarding.empty-var-name" && f.file == "onboarding/config.yaml"
         }));
+
+        // 4. Uimori #659 / DOMPurify onboarding hardening: catches forbidden attrs (onclick,
+        //    autofocus, action) without false-flagging class="btn action" or risu-onboarding-action,
+        //    warns on full_custom_html without risu-onboarding-action, and warns on empty active content.
+        let hardened_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            onboarding: Some(CharacterOnboarding {
+                enabled: true,
+                mode: "html".into(),
+                full_custom_html: true,
+                html: concat!(
+                    "<div class=\"btn action\">",
+                    "<button onclick=\"alert(1)\" autofocus>Go</button>",
+                    "<form action=\"/evil\"><input risu-change-var-name=\"hero\"></form>",
+                    "</div>"
+                )
+                .into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let hardened_rep = diagnose_document(&hardened_doc);
+        assert!(hardened_rep.ok, "warnings should not flip ok: {:?}", hardened_rep.findings);
+        let forbidden_attrs: Vec<&DiagnosticFinding> = hardened_rep
+            .findings
+            .iter()
+            .filter(|f| f.code == "html.onboarding-forbidden-attr")
+            .collect();
+        assert_eq!(forbidden_attrs.len(), 3, "findings={:?}", hardened_rep.findings);
+        assert!(hardened_rep.findings.iter().any(|f| {
+            f.code == "onboarding.full-custom-missing-action" && f.file == "onboarding/index.html"
+        }));
+
+        let empty_html_doc = WorkspaceDocument {
+            kind: ArtifactKind::Charx,
+            onboarding: Some(CharacterOnboarding {
+                enabled: true,
+                mode: "html".into(),
+                html: "   ".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let empty_html_rep = diagnose_document(&empty_html_doc);
+        assert!(empty_html_rep.findings.iter().any(|f| {
+            f.code == "onboarding.empty-content" && f.file == "onboarding/config.yaml"
+        }));
     }
 }

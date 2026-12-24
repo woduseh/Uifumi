@@ -778,15 +778,14 @@ pub fn simulate_single_regex(
     var_overrides: &BTreeMap<String, String>,
     toggle_overrides: &BTreeMap<String, String>,
 ) -> std::result::Result<String, String> {
-    let mut vars = parse_default_vars(&doc.variables);
-    for (k, v) in var_overrides {
-        vars.insert(k.clone(), v.clone());
-    }
+    let default_vars = parse_default_vars(&doc.variables);
+    let mut vars = var_overrides.clone();
     let mut temp_vars = BTreeMap::new();
     let mut toggles = parse_default_toggles(&doc.toggles);
     for (k, v) in toggle_overrides {
         toggles.insert(k.clone(), v.clone());
     }
+    let asset_names: Vec<String> = doc.assets.iter().map(|a| a.name.clone()).collect();
 
     let mut state = SimulationState::new(None);
     let mut expand = |text: &str| {
@@ -798,6 +797,8 @@ pub fn simulate_single_regex(
                 global_note: &doc.global_note,
                 personality: &doc.personality,
                 scenario: &doc.scenario,
+                asset_names: &asset_names,
+                default_vars: &default_vars,
                 ..CbsEnv::new(&doc.manifest.name, user_name, &mut state)
             },
             &mut vars,
@@ -1406,6 +1407,26 @@ fn collect_unexpanded_cbs(
     out
 }
 
+fn lore_var_id(lore: &LorebookItem, idx: usize) -> String {
+    if !lore.id.is_empty() {
+        lore.id.clone()
+    } else if !lore.comment.is_empty() {
+        lore.comment.clone()
+    } else {
+        format!("lore_{idx}")
+    }
+}
+
+fn lookup_eff_var<'a>(
+    vars: &'a BTreeMap<String, String>,
+    default_vars: &'a BTreeMap<String, String>,
+    key: &str,
+) -> Option<&'a str> {
+    vars.get(key)
+        .or_else(|| default_vars.get(key))
+        .map(String::as_str)
+}
+
 pub fn simulate_document(doc: &WorkspaceDocument, req: &SimulateRequest) -> SimulateResult {
     simulate_turn(doc, req, &mut SimulationState::new(req.seed))
 }
@@ -1415,10 +1436,16 @@ pub(crate) fn simulate_turn(
     req: &SimulateRequest,
     state: &mut SimulationState,
 ) -> SimulateResult {
-    let mut vars = parse_default_vars(&doc.variables);
-    for (k, v) in &req.variables {
-        vars.insert(k.clone(), v.clone());
-    }
+    simulate_turn_with_overrides(doc, req, state).0
+}
+
+pub(crate) fn simulate_turn_with_overrides(
+    doc: &WorkspaceDocument,
+    req: &SimulateRequest,
+    state: &mut SimulationState,
+) -> (SimulateResult, BTreeMap<String, String>) {
+    let default_vars = parse_default_vars(&doc.variables);
+    let mut vars = req.variables.clone();
     let mut temp_vars = BTreeMap::new();
 
     let mut toggles = parse_default_toggles(&doc.toggles);
@@ -1438,6 +1465,12 @@ pub(crate) fn simulate_turn(
     } else {
         ""
     };
+    let jailbreak_toggle = doc.kind == ArtifactKind::Risup
+        && (!jailbreak_str.is_empty()
+            || doc
+                .prompts
+                .iter()
+                .any(|p| p.block_type.eq_ignore_ascii_case("jailbreak") && !p.text.trim().is_empty()));
     let first_msg_str = if doc.kind != ArtifactKind::Risup {
         doc.first_message.as_str()
     } else {
@@ -1445,37 +1478,8 @@ pub(crate) fn simulate_turn(
     };
     let ai_model = doc.manifest.ai_model.as_deref().unwrap_or("");
     let max_context = doc.manifest.max_context.unwrap_or(0);
+    let asset_names: Vec<String> = doc.assets.iter().map(|a| a.name.clone()).collect();
     let seed = state.seed;
-
-    macro_rules! eval_cbs {
-        ($src:expr, $vars_ref:expr, $temp_ref:expr, $slot:expr) => {
-            eval_cbs_text_with_env(
-                $src,
-                CbsEnv {
-                    char_desc: &doc.description,
-                    personality: &doc.personality,
-                    scenario: &doc.scenario,
-                    persona,
-                    first_message: first_msg_str,
-                    example_message: &doc.example_message,
-                    main_prompt: main_prompt_str,
-                    global_note: &doc.global_note,
-                    jailbreak: jailbreak_str,
-                    author_note: author_note_raw,
-                    chat_role: "char",
-                    ai_model,
-                    max_context,
-                    chat_history: &req.chat_history,
-                    current_message: &req.message,
-                    default_slot: $slot,
-                    ..CbsEnv::new(&doc.manifest.name, &req.user_name, state)
-                },
-                $vars_ref,
-                $temp_ref,
-                &toggles,
-            )
-        };
-    }
 
     let fm_index = if doc.kind == ArtifactKind::Charx {
         if let Some(idx) = req.greeting_index {
@@ -1508,6 +1512,40 @@ pub(crate) fn simulate_turn(
     } else {
         first_msg_str
     };
+
+    macro_rules! eval_cbs {
+        ($src:expr, $vars_ref:expr, $temp_ref:expr, $slot:expr) => {
+            eval_cbs_text_with_env(
+                $src,
+                CbsEnv {
+                    char_desc: &doc.description,
+                    personality: &doc.personality,
+                    scenario: &doc.scenario,
+                    persona,
+                    first_message: active_greeting,
+                    example_message: &doc.example_message,
+                    main_prompt: main_prompt_str,
+                    global_note: &doc.global_note,
+                    jailbreak: jailbreak_str,
+                    jailbreak_toggle,
+                    author_note: author_note_raw,
+                    chat_role: "char",
+                    ai_model,
+                    max_context,
+                    fm_index,
+                    asset_names: &asset_names,
+                    default_vars: &default_vars,
+                    chat_history: &req.chat_history,
+                    current_message: &req.message,
+                    default_slot: $slot,
+                    ..CbsEnv::new(&doc.manifest.name, &req.user_name, state)
+                },
+                $vars_ref,
+                $temp_ref,
+                &toggles,
+            )
+        };
+    }
 
     let use_risup_prompts = doc.kind == ArtifactKind::Risup
         && req.input_text.is_none()
@@ -1563,6 +1601,8 @@ pub(crate) fn simulate_turn(
                     chat_history: &req.chat_history,
                     llm_mock: req.llm_mock.as_deref(),
                     active_greeting: (doc.kind == ArtifactKind::Charx).then_some(active_greeting),
+                    fm_index,
+                    default_vars: &default_vars,
                 },
                 vars,
                 &toggles,
@@ -1616,9 +1656,21 @@ pub(crate) fn simulate_turn(
     for (idx, lore) in lore_sorted.iter().enumerate() {
         let parsed = &parsed_lore_decs[idx];
         let dec = &parsed.decorators;
+        let entry_var_id = lore_var_id(lore, idx);
+        let ka_key = format!("__internal_ka_{entry_var_id}");
+        let da_key = format!("__internal_da_{entry_var_id}");
+        if dec.dont_activate_after_match
+            && lookup_eff_var(&vars, &default_vars, &da_key) == Some("true")
+        {
+            continue;
+        }
+        let keep_forced = dec.keep_activate_after_match
+            && dec.force_activate != Some(false)
+            && lookup_eff_var(&vars, &default_vars, &ka_key) == Some("true");
         let hay = if lore.always_active
             || lore.mode == "constant"
             || dec.force_activate == Some(true)
+            || keep_forced
         {
             if dec.exclude_keys.is_empty()
                 && dec.exclude_keys_all.is_empty()
@@ -1653,11 +1705,23 @@ pub(crate) fn simulate_turn(
         };
         let lower_hay = hay.to_lowercase();
 
-        if let Some(reason) = match_lore_entry(lore, dec, &hay, &lower_hay, chat_length, fm_index) {
+        let matched_reason = if keep_forced {
+            Some("decorator:@@keep_activate_after_match".to_string())
+        } else {
+            match_lore_entry(lore, dec, &hay, &lower_hay, chat_length, fm_index)
+        };
+        if let Some(reason) = matched_reason {
             if !lore_passes_probability(lore, dec.probability, seed) {
                 continue;
             }
             activated_indices.insert(idx);
+            // Scoped strictly per entry per upstream RisuAI PR #1552 / Uimori #642.
+            if dec.keep_activate_after_match {
+                vars.insert(ka_key, "true".into());
+            }
+            if dec.dont_activate_after_match {
+                vars.insert(da_key, "true".into());
+            }
             let evaluated = eval_cbs!(&parsed.body, &mut vars, &mut temp_vars, "");
             if !dec.no_recursive_search
                 && !lore_extra_bool(lore, "preventRecursion", "prevent_recursion")
@@ -1693,6 +1757,14 @@ pub(crate) fn simulate_turn(
                 {
                     continue;
                 }
+                let entry_var_id = lore_var_id(lore, idx);
+                let ka_key = format!("__internal_ka_{entry_var_id}");
+                let da_key = format!("__internal_da_{entry_var_id}");
+                if dec.dont_activate_after_match
+                    && lookup_eff_var(&vars, &default_vars, &da_key) == Some("true")
+                {
+                    continue;
+                }
                 if let Some(reason) =
                     match_lore_entry(lore, dec, &rec_hay, &rec_lower, chat_length, fm_index)
                 {
@@ -1700,6 +1772,12 @@ pub(crate) fn simulate_turn(
                         continue;
                     }
                     activated_indices.insert(idx);
+                    if dec.keep_activate_after_match {
+                        vars.insert(ka_key, "true".into());
+                    }
+                    if dec.dont_activate_after_match {
+                        vars.insert(da_key, "true".into());
+                    }
                     let evaluated = eval_cbs!(&parsed.body, &mut vars, &mut temp_vars, "");
                     if !dec.no_recursive_search
                         && !lore_extra_bool(lore, "preventRecursion", "prevent_recursion")
@@ -2364,22 +2442,30 @@ pub(crate) fn simulate_turn(
     let lore_tokens: usize = active_lore.iter().map(|l| l.estimated_tokens).sum();
     let estimated_tokens = estimate_tokens(&after_regex) + lore_tokens;
 
-    SimulateResult {
-        active_lore,
-        prompt_blocks,
-        compiled_messages,
-        unexpanded_cbs,
-        before_text,
-        after_lua,
-        after_cbs,
-        after_regex,
-        applied_regex,
-        lua_logs,
-        lua_error,
-        trigger_traces,
-        resolved_variables: vars,
-        estimated_tokens,
+    let mut resolved_variables = default_vars;
+    for (k, v) in &vars {
+        resolved_variables.insert(k.clone(), v.clone());
     }
+
+    (
+        SimulateResult {
+            active_lore,
+            prompt_blocks,
+            compiled_messages,
+            unexpanded_cbs,
+            before_text,
+            after_lua,
+            after_cbs,
+            after_regex,
+            applied_regex,
+            lua_logs,
+            lua_error,
+            trigger_traces,
+            resolved_variables,
+            estimated_tokens,
+        },
+        vars,
+    )
 }
 
 #[cfg(test)]

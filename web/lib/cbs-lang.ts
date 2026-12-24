@@ -16,7 +16,7 @@ function buildCbsDecorations(view: EditorView): DecorationSet {
   for (const { from, to } of view.visibleRanges) {
     const slice = view.state.doc.sliceString(from, to);
     const re =
-      /\{\{(\/\/[\s\S]*?|#[\w:-]+|\/[\w:-]*|:else\b|(?:get|set|add|setdefault)?(?:temp|global)?var::[^}]+)\}\}/gi;
+      /\{\{(\/\/[\s\S]*?|#[\w:-]+|\/[\w:-]*|:else\b|(?:call|return|slot|arg)::[^}]+|(?:get|set|add|setdefault)?(?:temp|global)?var::[^}]+)\}\}/gi;
     let match: RegExpExecArray | null = re.exec(slice);
     while (match !== null) {
       const start = from + match.index;
@@ -24,7 +24,12 @@ function buildCbsDecorations(view: EditorView): DecorationSet {
       const body = match[1] ?? '';
       if (body.startsWith('//')) {
         builder.add(start, end, commentMark);
-      } else if (body.startsWith('#') || body.startsWith('/') || body.startsWith(':else')) {
+      } else if (
+        body.startsWith('#') ||
+        body.startsWith('/') ||
+        body.startsWith(':else') ||
+        /^(?:call|return)::/i.test(body)
+      ) {
         builder.add(start, end, blockMark);
       } else {
         builder.add(start, end, varMark);

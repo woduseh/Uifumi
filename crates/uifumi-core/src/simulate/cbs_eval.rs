@@ -6,7 +6,13 @@ use serde_json::{Map, Value};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
+    sync::OnceLock,
 };
+
+fn empty_str_map() -> &'static BTreeMap<String, String> {
+    static EMPTY: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    EMPTY.get_or_init(BTreeMap::new)
+}
 
 pub(crate) struct CbsEnv<'a> {
     pub char_name: &'a str,
@@ -20,10 +26,14 @@ pub(crate) struct CbsEnv<'a> {
     pub main_prompt: &'a str,
     pub global_note: &'a str,
     pub jailbreak: &'a str,
+    pub jailbreak_toggle: bool,
     pub author_note: &'a str,
     pub chat_role: &'a str,
     pub ai_model: &'a str,
     pub max_context: i64,
+    pub fm_index: i64,
+    pub asset_names: &'a [String],
+    pub default_vars: &'a BTreeMap<String, String>,
     pub chat_history: &'a [SimChatMessage],
     pub current_message: &'a str,
     pub default_slot: &'a str,
@@ -46,10 +56,14 @@ impl<'a> CbsEnv<'a> {
             main_prompt: "",
             global_note: "",
             jailbreak: "",
+            jailbreak_toggle: false,
             author_note: "",
             chat_role: "",
             ai_model: "",
             max_context: 0,
+            fm_index: -1,
+            asset_names: &[],
+            default_vars: empty_str_map(),
             chat_history: &[],
             current_message: "",
             default_slot: "",
@@ -64,6 +78,7 @@ const MAX_CBS_EVAL_STEPS: usize = 1_000_000;
 const MAX_CBS_EVAL_DEPTH: usize = 128;
 const MAX_CBS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CALC_DEPTH: usize = 128;
+const MAX_CBS_CALL_STACK: usize = 20;
 
 pub(crate) struct CbsCtx<'a> {
     pub env: CbsEnv<'a>,
@@ -71,9 +86,214 @@ pub(crate) struct CbsCtx<'a> {
     pub temp_vars: &'a mut BTreeMap<String, String>,
     pub toggles: &'a BTreeMap<String, String>,
     pub slots: BTreeMap<String, String>,
+    pub functions: BTreeMap<String, String>,
     pub default_slot: String,
     pub steps: usize,
     pub depth: usize,
+    pub call_stack: usize,
+    pub force_return: Option<String>,
+}
+
+fn lookup_chat_var<'a>(ctx: &'a CbsCtx<'_>, key: &str) -> Option<&'a str> {
+    ctx.vars
+        .get(key)
+        .or_else(|| ctx.env.default_vars.get(key))
+        .map(String::as_str)
+}
+
+fn lookup_chat_var_or_null<'a>(ctx: &'a CbsCtx<'_>, key: &str) -> &'a str {
+    lookup_chat_var(ctx, key).unwrap_or("null")
+}
+
+struct UtcDateParts {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+    wday: u32, // 0 = Sunday .. 6 = Saturday
+    yday: u32, // 1..=366
+}
+
+fn utc_parts_from_ms(ts_ms: i64) -> UtcDateParts {
+    let secs = ts_ms.div_euclid(1000);
+    let day = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let hour = rem / 3_600;
+    let min = (rem / 60) % 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil-from-days algorithm (UTC).
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y_base = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y_base + i64::from(m <= 2);
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    const CUM_DAYS: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let yday = CUM_DAYS[(m - 1) as usize] + d + u32::from(is_leap && m > 2);
+    let wday = (day + 4).rem_euclid(7) as u32;
+    UtcDateParts {
+        year,
+        month: m,
+        day: d,
+        hour,
+        min,
+        sec,
+        wday,
+        yday,
+    }
+}
+
+fn format_risu_datetime(raw_fmt: &str, ts_ms: i64) -> String {
+    let fmt = raw_fmt.strip_prefix(':').unwrap_or(raw_fmt);
+    if fmt.is_empty() || fmt.len() > 300 {
+        return String::new();
+    }
+    const MONTHS_LONG: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const MONTHS_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const DAYS_LONG: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const DAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let p = utc_parts_from_ms(ts_ms);
+    let year_str = format!("{:04}", p.year);
+    let yy = year_str
+        .get(year_str.len().saturating_sub(2)..)
+        .unwrap_or(&year_str);
+    let h12 = match p.hour % 12 {
+        0 => 12,
+        n => n,
+    };
+    let unix_secs = ts_ms.div_euclid(1000);
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut i = 0usize;
+    let bytes = fmt.as_bytes();
+    while i < bytes.len() {
+        let rest = &fmt[i..];
+        if rest.starts_with("YYYY") {
+            out.push_str(&year_str);
+            i += 4;
+        } else if rest.starts_with("MMMM") {
+            out.push_str(MONTHS_LONG[(p.month - 1) as usize]);
+            i += 4;
+        } else if rest.starts_with("DDDD") {
+            out.push_str(&p.yday.to_string());
+            i += 4;
+        } else if rest.starts_with("dddd") {
+            out.push_str(DAYS_LONG[p.wday as usize]);
+            i += 4;
+        } else if rest.starts_with("MMM") {
+            out.push_str(MONTHS_SHORT[(p.month - 1) as usize]);
+            i += 3;
+        } else if rest.starts_with("ddd") {
+            out.push_str(DAYS_SHORT[p.wday as usize]);
+            i += 3;
+        } else if rest.starts_with("YY") {
+            out.push_str(yy);
+            i += 2;
+        } else if rest.starts_with("MM") {
+            out.push_str(&format!("{:02}", p.month));
+            i += 2;
+        } else if rest.starts_with("DD") {
+            out.push_str(&format!("{:02}", p.day));
+            i += 2;
+        } else if rest.starts_with("HH") {
+            out.push_str(&format!("{:02}", p.hour));
+            i += 2;
+        } else if rest.starts_with("hh") {
+            out.push_str(&format!("{h12:02}"));
+            i += 2;
+        } else if rest.starts_with("mm") {
+            out.push_str(&format!("{:02}", p.min));
+            i += 2;
+        } else if rest.starts_with("ss") {
+            out.push_str(&format!("{:02}", p.sec));
+            i += 2;
+        } else if rest.starts_with('X') {
+            out.push_str(&unix_secs.to_string());
+            i += 1;
+        } else if rest.starts_with('x') {
+            out.push_str(&ts_ms.to_string());
+            i += 1;
+        } else if rest.starts_with('A') {
+            out.push_str(if p.hour >= 12 { "PM" } else { "AM" });
+            i += 1;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+// Matches RisuAI `#code` (`case 'normalize'` in parser.svelte.ts / RapidCBS).
+fn normalize_code_block(raw: &str) -> String {
+    let compact: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != '\n' && c != '\t')
+        .collect();
+    let chars: Vec<char> = compact.chars().collect();
+    let mut out = String::with_capacity(compact.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            if chars[i + 1] == 'u' && i + 5 < chars.len() {
+                let hex: String = chars[i + 2..i + 6].iter().collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+            match chars[i + 1] {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'v' => out.push('\u{000B}'),
+                'a' => out.push('\u{0007}'),
+                'x' => out.push('\0'),
+                other => out.push(other),
+            }
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 pub(crate) fn splitmix64(mut x: u64) -> u64 {
@@ -360,7 +580,7 @@ fn eval_when_segments(text: &str, segs: &[&MacroSegment], ctx: &mut CbsCtx<'_>) 
         }
         if first_tok.eq_ignore_ascii_case("var") && segs.len() >= 2 {
             let key = eval_segment(text, segs[1], ctx);
-            let val = ctx.vars.get(key.trim()).map(|s| s.as_str()).unwrap_or("");
+            let val = lookup_chat_var_or_null(ctx, key.trim());
             return is_truthy(val);
         }
         if first_tok.eq_ignore_ascii_case("toggle") && segs.len() >= 2 {
@@ -399,8 +619,8 @@ fn eval_when_segments(text: &str, segs: &[&MacroSegment], ctx: &mut CbsCtx<'_>) 
                     (Some(a), Some(b)) => a <= b,
                     _ => lhs <= rhs,
                 },
-                "vis" => ctx.vars.get(lhs).map(|s| s.trim()).unwrap_or("") == rhs,
-                "visnot" => ctx.vars.get(lhs).map(|s| s.trim()).unwrap_or("") != rhs,
+                "vis" => lookup_chat_var_or_null(ctx, lhs).trim() == rhs,
+                "visnot" => lookup_chat_var_or_null(ctx, lhs).trim() != rhs,
                 "tis" => lookup_toggle(ctx, lhs).trim() == rhs,
                 "tisnot" => lookup_toggle(ctx, lhs).trim() != rhs,
                 _ => unreachable!(),
@@ -412,7 +632,11 @@ fn eval_when_segments(text: &str, segs: &[&MacroSegment], ctx: &mut CbsCtx<'_>) 
     eval_single_comparison(&evaluated).unwrap_or_else(|| is_truthy(&evaluated))
 }
 
-fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
+fn eval_calc_expr(
+    expr: &str,
+    vars: &BTreeMap<String, String>,
+    default_vars: &BTreeMap<String, String>,
+) -> f64 {
     let mut expanded = String::with_capacity(expr.len());
     let chars: Vec<char> = expr.chars().collect();
     let mut i = 0;
@@ -424,7 +648,11 @@ fn eval_calc_expr(expr: &str, vars: &BTreeMap<String, String>) -> f64 {
             }
             if j > i + 1 {
                 let name: String = chars[i + 1..j].iter().collect();
-                let val = vars.get(&name).and_then(|s| to_f64(s)).unwrap_or(0.0);
+                let val = vars
+                    .get(&name)
+                    .or_else(|| default_vars.get(&name))
+                    .and_then(|s| to_f64(s))
+                    .unwrap_or(0.0);
                 expanded.push_str(&val.to_string());
                 i = j;
                 continue;
@@ -694,6 +922,9 @@ fn eval_branch_nodes(
 }
 
 fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut String) {
+    if ctx.force_return.is_some() {
+        return;
+    }
     ctx.steps = ctx.steps.saturating_add(1);
     if ctx.steps > MAX_CBS_EVAL_STEPS
         || ctx.depth >= MAX_CBS_EVAL_DEPTH
@@ -820,6 +1051,23 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     let mut sink = String::new();
                     for node in then_body {
                         eval_single_node(text, node, ctx, &mut sink);
+                        if ctx.force_return.is_some() {
+                            return;
+                        }
+                    }
+                    let normalized = normalize_code_block(&sink);
+                    if !normalized.is_empty() {
+                        out.push_str(&normalized);
+                    }
+                }
+                "func" => {
+                    if let Some(func_name) = inner.split_whitespace().nth(1) {
+                        if !func_name.is_empty() {
+                            ctx.functions.insert(
+                                func_name.to_string(),
+                                then_span.slice(text).trim().to_string(),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -917,6 +1165,54 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                             ctx.env.chat_history.is_empty() && ctx.env.current_message.is_empty();
                         out.push_str(if first { "1" } else { "0" });
                     }
+                    "firstmsgindex" | "firstmessageindex" => {
+                        out.push_str(&ctx.env.fm_index.to_string());
+                    }
+                    "jbtoggled" => {
+                        let on = ctx.env.jailbreak_toggle || !ctx.env.jailbreak.is_empty();
+                        out.push_str(if on { "1" } else { "0" });
+                    }
+                    "prefillsupported" => {
+                        let supported = ctx
+                            .env
+                            .ai_model
+                            .to_ascii_lowercase()
+                            .starts_with("claude");
+                        out.push_str(if supported { "1" } else { "0" });
+                    }
+                    "assetlist" => {
+                        out.push_str(
+                            &serde_json::to_string(ctx.env.asset_names)
+                                .unwrap_or_else(|_| "[]".into()),
+                        );
+                    }
+                    "messageunixtimearray" => {
+                        let times: Vec<String> = ctx
+                            .env
+                            .chat_history
+                            .iter()
+                            .filter_map(|m| m.time.map(|t| t.to_string()))
+                            .collect();
+                        out.push_str(
+                            &serde_json::to_string(&times).unwrap_or_else(|_| "[]".into()),
+                        );
+                    }
+                    "date" => {
+                        let p = utc_parts_from_ms((ctx.env.unix_time as i64).saturating_mul(1000));
+                        out.push_str(&format!("{}-{}-{}", p.year, p.month, p.day));
+                    }
+                    "time" => {
+                        let p = utc_parts_from_ms((ctx.env.unix_time as i64).saturating_mul(1000));
+                        out.push_str(&format!("{}:{}:{}", p.hour, p.min, p.sec));
+                    }
+                    "isodate" => {
+                        let p = utc_parts_from_ms((ctx.env.unix_time as i64).saturating_mul(1000));
+                        out.push_str(&format!("{:04}-{:02}-{:02}", p.year, p.month, p.day));
+                    }
+                    "isotime" => {
+                        let p = utc_parts_from_ms((ctx.env.unix_time as i64).saturating_mul(1000));
+                        out.push_str(&format!("{:02}:{:02}:{:02}", p.hour, p.min, p.sec));
+                    }
                     "role" => {
                         out.push_str(if ctx.env.chat_role.is_empty() {
                             "char"
@@ -926,7 +1222,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                     }
                     "triggerid" => out.push_str("null"),
                     "unixtime" => out.push_str(&ctx.env.unix_time.to_string()),
-                    "model" => out.push_str(ctx.env.ai_model),
+                    "model" | "axmodel" => out.push_str(ctx.env.ai_model),
                     "maxcontext" => out.push_str(&ctx.env.max_context.to_string()),
                     "roll" | "dice" => {
                         let val = eval_dice_expr("1d20", ctx.env.seed, ctx.env.call_counter);
@@ -943,9 +1239,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
             match norm.as_str() {
                 "getvar" | "var" => {
                     let key = eval_segment(text, &segments[1], ctx);
-                    if let Some(val) = ctx.vars.get(key.trim()) {
-                        out.push_str(val);
-                    }
+                    out.push_str(lookup_chat_var_or_null(ctx, key.trim()));
                 }
                 "gettempvar" | "tempvar" => {
                     let key = eval_segment(text, &segments[1], ctx);
@@ -970,41 +1264,119 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                         None => out.push_str("null"),
                     }
                 }
-                "setvar" if segments.len() >= 3 => {
+                "setvar" => {
                     let k = eval_segment(text, &segments[1], ctx);
-                    let v = eval_segments_joined(text, &segments[2..], ctx);
-                    let val = v.trim();
-                    if val.len() <= MAX_CBS_OUTPUT_BYTES {
-                        ctx.vars.insert(k.trim().to_string(), val.to_string());
+                    let key = k.trim();
+                    if segments.len() == 2 {
+                        // Omitted value (`{{setvar::x}}`) clears the chat override so defaultVariables apply.
+                        ctx.vars.remove(key);
+                    } else {
+                        let v = eval_segments_joined(text, &segments[2..], ctx);
+                        let val = v.trim();
+                        if val.len() <= MAX_CBS_OUTPUT_BYTES {
+                            ctx.vars.insert(key.to_string(), val.to_string());
+                        }
                     }
                 }
-                "settempvar" if segments.len() >= 3 => {
+                "settempvar" => {
                     let k = eval_segment(text, &segments[1], ctx);
-                    let v = eval_segments_joined(text, &segments[2..], ctx);
-                    let val = v.trim();
-                    if val.len() <= MAX_CBS_OUTPUT_BYTES {
-                        ctx.temp_vars.insert(k.trim().to_string(), val.to_string());
+                    let key = k.trim();
+                    if segments.len() == 2 {
+                        ctx.temp_vars.remove(key);
+                    } else {
+                        let v = eval_segments_joined(text, &segments[2..], ctx);
+                        let val = v.trim();
+                        if val.len() <= MAX_CBS_OUTPUT_BYTES {
+                            ctx.temp_vars.insert(key.to_string(), val.to_string());
+                        }
                     }
                 }
-                "setdefaultvar" if segments.len() >= 3 => {
+                "setdefaultvar" => {
                     let k = eval_segment(text, &segments[1], ctx);
-                    let v = eval_segments_joined(text, &segments[2..], ctx);
                     let key = k.trim().to_string();
-                    let is_unset = ctx
-                        .vars
-                        .get(&key)
+                    let is_unset = lookup_chat_var(ctx, &key)
                         .is_none_or(|cur| cur.is_empty() || cur == "null");
                     if is_unset {
-                        ctx.vars.insert(key, v.trim().to_string());
+                        if segments.len() == 2 {
+                            ctx.vars.remove(&key);
+                        } else {
+                            let v = eval_segments_joined(text, &segments[2..], ctx);
+                            ctx.vars.insert(key, v.trim().to_string());
+                        }
                     }
                 }
                 "addvar" if segments.len() >= 3 => {
                     let k = eval_segment(text, &segments[1], ctx);
                     let v = eval_segment(text, &segments[2], ctx);
                     let key = k.trim().to_string();
-                    let cur = ctx.vars.get(&key).and_then(|s| to_f64(s)).unwrap_or(0.0);
+                    let cur = lookup_chat_var(ctx, &key)
+                        .and_then(to_f64)
+                        .unwrap_or(0.0);
                     let delta = to_f64(&v).unwrap_or(0.0);
                     ctx.vars.insert(key, format_number(cur + delta));
+                }
+                "return" => {
+                    let v = eval_segments_joined(text, &segments[1..], ctx);
+                    ctx.force_return = Some(v);
+                }
+                "call" => {
+                    let args: Vec<String> = segments[1..]
+                        .iter()
+                        .map(|s| eval_segment(text, s, ctx))
+                        .collect();
+                    let func_name = args.first().map(|s| s.trim()).unwrap_or("");
+                    if let Some(body) = ctx.functions.get(func_name).cloned() {
+                        if ctx.call_stack >= MAX_CBS_CALL_STACK {
+                            out.push_str("ERROR: Call stack limit reached");
+                        } else {
+                            let mut expanded = body;
+                            for (i, arg_val) in args.iter().enumerate() {
+                                expanded = expanded.replace(&format!("{{{{arg::{i}}}}}"), arg_val);
+                            }
+                            ctx.call_stack += 1;
+                            let res = eval_cbs_with_ctx(&expanded, ctx);
+                            ctx.call_stack -= 1;
+                            if let Some(ret) = ctx.force_return.take() {
+                                out.push_str(&ret);
+                            } else {
+                                out.push_str(&res);
+                            }
+                        }
+                    } else {
+                        out.push_str(span.slice(text));
+                    }
+                }
+                "date" | "datetimeformat" | "time" => {
+                    let fmt = eval_segment(text, &segments[1], ctx);
+                    let ts_ms = segments
+                        .get(2)
+                        .and_then(|s| eval_segment(text, s, ctx).trim().parse::<f64>().ok())
+                        .filter(|n| n.is_finite() && *n != 0.0)
+                        .map(|n| n.trunc() as i64)
+                        .unwrap_or_else(|| (ctx.env.unix_time as i64).saturating_mul(1000));
+                    out.push_str(&format_risu_datetime(&fmt, ts_ms));
+                }
+                "metadata" => {
+                    let key = eval_segment(text, &segments[1], ctx)
+                        .trim()
+                        .to_ascii_lowercase();
+                    match key.as_str() {
+                        "version" => out.push_str("2026.12.240"),
+                        "major" | "majorver" | "majorversion" => out.push_str("2026"),
+                        "language" | "locale" | "lang" => out.push_str("ko"),
+                        "maxcontext" => out.push_str(&ctx.env.max_context.to_string()),
+                        "modelname" | "modelshortname" | "modelinternalid" => {
+                            out.push_str(ctx.env.ai_model);
+                        }
+                        "mobile" | "node" => out.push('0'),
+                        "local" => out.push('1'),
+                        "risutype" => out.push_str("local"),
+                        "imateapot" => out.push('🫖'),
+                        _ => out.push_str(&format!("Error: {key} is not a valid metadata key.")),
+                    }
+                }
+                "moduleenabled" => {
+                    out.push('0');
                 }
                 "slot" => {
                     let key = eval_segment(text, &segments[1], ctx);
@@ -1135,7 +1507,7 @@ fn eval_single_node(text: &str, node: &CbsNode, ctx: &mut CbsCtx<'_>, out: &mut 
                 }
                 "calc" => {
                     let expr = eval_segments_joined(text, &segments[1..], ctx);
-                    let val = eval_calc_expr(&expr, ctx.vars);
+                    let val = eval_calc_expr(&expr, ctx.vars, ctx.env.default_vars);
                     out.push_str(&format_number(val));
                 }
                 "roll" | "dice" => {
@@ -1507,6 +1879,9 @@ fn eval_cbs_nodes(text: &str, nodes: &[CbsNode], ctx: &mut CbsCtx<'_>) -> String
     let mut out = String::new();
     for node in nodes {
         eval_single_node(text, node, ctx, &mut out);
+        if ctx.force_return.is_some() {
+            break;
+        }
     }
     out
 }
@@ -1538,11 +1913,15 @@ pub(crate) fn eval_cbs_text_with_env(
         temp_vars,
         toggles,
         slots: BTreeMap::new(),
+        functions: BTreeMap::new(),
         default_slot,
         steps: 0,
         depth: 0,
+        call_stack: 0,
+        force_return: None,
     };
-    eval_cbs_with_ctx(text, &mut ctx)
+    let out = eval_cbs_with_ctx(text, &mut ctx);
+    ctx.force_return.unwrap_or(out)
 }
 
 pub fn eval_cbs_text(

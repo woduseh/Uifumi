@@ -22,6 +22,8 @@ pub(crate) struct LoreDecorators {
     pub unrecursive: bool,
     pub recursive: bool,
     pub no_recursive_search: bool,
+    pub keep_activate_after_match: bool,
+    pub dont_activate_after_match: bool,
     pub inject_lore: Option<String>,
     pub inject_at: Option<String>,
     pub inject_replace: Option<String>,
@@ -117,9 +119,15 @@ pub(crate) fn parse_lore_decorators(content: &str) -> ParsedLoreDecorators {
                 }
                 None => true,
             },
-            "keep_activate_after_match"
-            | "dont_activate_after_match"
-            | "instruct_depth"
+            "keep_activate_after_match" => {
+                decorators.keep_activate_after_match = true;
+                false
+            }
+            "dont_activate_after_match" => {
+                decorators.dont_activate_after_match = true;
+                false
+            }
+            "instruct_depth"
             | "reverse_instruct_depth"
             | "instruct_scan_depth"
             | "is_user_icon" => true,

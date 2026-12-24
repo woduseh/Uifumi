@@ -599,8 +599,11 @@ export function CharacterOnboardingStudio({
               <code>risu-change-var-name</code>, <code>risu-change-var-value</code>,{' '}
               <code>risu-change-var-mode</code>(<code>set</code>/<code>toggle</code>),{' '}
               <code>risu-onboarding-action</code>(<code>done</code>/<code>skip</code>/
-              <code>close</code>) 속성과 CBS·에셋 참조를 지원합니다. 비워 두면 파일을 생성하지
-              않습니다.
+              <code>close</code>) 속성과 실시간 CBS·에셋 참조를 지원합니다.{' '}
+              <code>full_custom_html</code> 모드에서는 RisuAI 호환을 위해 완료·닫기 액션을 직접
+              배치하세요(Uimori에서는 미포함 시 폴백 액션 바가 표시됩니다). 인라인 <code>on*</code>{' '}
+              이벤트와 <code>&lt;script&gt;</code>는 DOMPurify에서 제거되며, 비워 두면 파일을
+              생성하지 않습니다.
             </p>
             <CodeEditor
               docKey={`${doc.workspace_dir}:onboarding-html`}
