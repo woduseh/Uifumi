@@ -13,7 +13,12 @@ import {
   subscribeExternalChanges,
   unpackArchive,
 } from '../lib/api';
-import { applyResolvedPaths, computeDirtyPaths, computeWorkspacePatches } from '../lib/doc-diff';
+import {
+  applyResolvedPaths,
+  computeDirtyPaths,
+  computeWorkspacePatches,
+  deepEq,
+} from '../lib/doc-diff';
 import { mergeAcceptedDiskPaths, mergeExternalWorkspace } from '../lib/merge-doc';
 import type {
   ArtifactKind,
@@ -79,6 +84,7 @@ export function useWorkspaceSession({
   const [diagnosis, setDiagnosis] = useState<DiagnosisReport | null>(null);
   const [saveState, setSaveState] = useState<SaveState>('saved');
   const [conflicts, setConflictState] = useState<SaveConflict[]>([]);
+  const [conflictReview, setConflictReview] = useState<SaveConflict[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [recent, setRecent] = useState<RecentWorkspace[]>(readRecent);
   const [packPath, setPackPath] = useState('');
@@ -108,6 +114,7 @@ export function useWorkspaceSession({
     conflictRevRef.current = docRevRef.current;
     conflictPathsRef.current = new Set(next.map((conflict) => conflict.path));
     setConflictState(next);
+    if (!next.length) setConflictReview(null);
   }, []);
 
   const enqueue = useCallback((run: () => Promise<boolean>) => {
@@ -492,31 +499,48 @@ export function useWorkspaceSession({
 
   const reviewConflicts = useCallback(async () => {
     if (conflictRevRef.current !== docRevRef.current) await flushSave(true);
-    return conflictRevRef.current === docRevRef.current && conflictsRef.current.length > 0;
+    if (conflictRevRef.current === docRevRef.current && conflictsRef.current.length) {
+      setConflictReview(conflictsRef.current);
+    }
   }, [flushSave]);
+
+  // The watcher can deliver another version between reading the diff and
+  // clicking a button. Keep the displayed comparison and the decision together.
+  const reviewIsCurrent = useCallback(() => {
+    if (!conflictReview || deepEq(conflictReview, conflictsRef.current)) return true;
+    setConflictReview(conflictsRef.current.length ? conflictsRef.current : null);
+    showToast('검토 중 파일이 다시 바뀌었습니다. 최신 내용을 확인해 주세요.');
+    return false;
+  }, [conflictReview, showToast]);
+
+  const finishResolution = useCallback(() => {
+    const latest = conflictsRef.current;
+    setConflictReview((open) => (open && latest.length ? latest : null));
+    setBusy(false);
+  }, []);
 
   const resolveKeepOurs = useCallback(
     async (paths: string[]) => {
-      if (!docRef.current || paths.length === 0) return;
+      if (!docRef.current || paths.length === 0 || !reviewIsCurrent()) return;
       setBusy(true);
       try {
-        const approved = conflicts.filter((conflict) => paths.includes(conflict.path));
+        const approved = (conflictReview ?? conflicts).filter((c) => paths.includes(c.path));
         if (approved.length !== paths.length) return;
         const ok = await flushSave(true, approved);
         if (ok) {
           showToast(`선택한 충돌 ${paths.length}건을 내 편집으로 저장했습니다.`);
         }
       } finally {
-        setBusy(false);
+        finishResolution();
       }
     },
-    [conflicts, flushSave, showToast],
+    [conflictReview, conflicts, finishResolution, flushSave, reviewIsCurrent, showToast],
   );
 
   const resolveAcceptDisk = useCallback(
     async (paths: string[]) => {
       const confirmed = docRef.current;
-      if (!confirmed || paths.length === 0) return;
+      if (!confirmed || paths.length === 0 || !reviewIsCurrent()) return;
       const gen = sessionGenRef.current;
       setBusy(true);
       try {
@@ -565,10 +589,19 @@ export function useWorkspaceSession({
       } catch (err) {
         showNotice(err instanceof Error ? err.message : String(err), true);
       } finally {
-        setBusy(false);
+        finishResolution();
       }
     },
-    [enqueue, flushSave, refreshDiagnosis, setConflicts, showNotice, showToast],
+    [
+      enqueue,
+      finishResolution,
+      flushSave,
+      refreshDiagnosis,
+      reviewIsCurrent,
+      setConflicts,
+      showNotice,
+      showToast,
+    ],
   );
 
   useEffect(() => {
@@ -678,6 +711,8 @@ export function useWorkspaceSession({
     diagnosis,
     saveState,
     conflicts,
+    conflictReview,
+    closeConflictReview: () => setConflictReview(null),
     busy,
     setBusy,
     recent,

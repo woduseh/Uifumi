@@ -106,7 +106,6 @@ export function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
-  const [conflictModalOpen, setConflictModalOpen] = useState(false);
   const [convertWebpOnImport, setConvertWebpOnImport] = useState(true);
   const [webpLossless, setWebpLossless] = useState(false);
   const [packModalOpen, setPackModalOpen] = useState(false);
@@ -234,6 +233,8 @@ export function App() {
     diagnosis,
     saveState,
     conflicts,
+    conflictReview,
+    closeConflictReview,
     busy,
     recent,
     packPath,
@@ -258,12 +259,6 @@ export function App() {
     (idx: number) => selectGreeting(docRef.current?.greetings[idx]),
     [docRef, selectGreeting],
   );
-
-  useEffect(() => {
-    if (conflicts.length === 0) {
-      setConflictModalOpen(false);
-    }
-  }, [conflicts.length]);
 
   const pushUimoriRef = useRef(uimori.runPushToUimori);
   pushUimoriRef.current = uimori.runPushToUimori;
@@ -674,9 +669,7 @@ export function App() {
             <button
               type="button"
               className="btn-primary btn-compact"
-              onClick={async () => {
-                if (await reviewConflicts()) setConflictModalOpen(true);
-              }}
+              onClick={() => void reviewConflicts()}
             >
               충돌 해결하기
             </button>
@@ -997,13 +990,13 @@ export function App() {
         />
       )}
 
-      {conflictModalOpen && conflicts.length > 0 && (
+      {conflictReview && (
         <ConflictModal
-          conflicts={conflicts}
+          conflicts={conflictReview}
           busy={busy}
           onKeepOurs={resolveKeepOurs}
           onAcceptDisk={resolveAcceptDisk}
-          onClose={() => setConflictModalOpen(false)}
+          onClose={closeConflictReview}
         />
       )}
 

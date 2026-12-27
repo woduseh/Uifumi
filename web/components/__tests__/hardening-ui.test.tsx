@@ -675,6 +675,47 @@ describe('Studio hardening UI components & hooks', () => {
     expect(getSession().doc?.description).toBe('latest');
   });
 
+  it.each(['resolveKeepOurs', 'resolveAcceptDisk'] as const)(
+    '%s never applies a choice to a version that arrived while reviewing the diff',
+    async (action) => {
+      const { getSession, edit, dir, showToast } = await openStudio();
+      const newer = { ...descriptionConflict, disk: 'second external edit' };
+      const conflict = { ...saved, ok: false, written: [], conflicts: [descriptionConflict] };
+      apiMocks.patchWorkspace.mockResolvedValueOnce(conflict).mockResolvedValueOnce({
+        ...conflict,
+        conflicts: [newer],
+      });
+      await edit(descriptionConflict.ours);
+      await act(async () => {
+        await getSession().flushSave();
+        await getSession().reviewConflicts();
+      });
+      apiMocks.reloadWorkspacePaths.mockResolvedValue(makeCharxDoc({ description: newer.disk }));
+      await act(async () => apiMocks.externalChangeHandler?.(dir, [newer.path]));
+      expect(getSession().conflicts).toEqual([newer]);
+      expect(getSession().conflictReview).toEqual([descriptionConflict]);
+
+      await act(async () => getSession()[action]([newer.path]));
+      expect(apiMocks.patchWorkspace).toHaveBeenCalledTimes(2);
+      expect(apiMocks.reloadWorkspacePaths).toHaveBeenCalledTimes(1);
+      expect(getSession().saveState).toBe('conflict');
+      expect(getSession().doc?.description).toBe(descriptionConflict.ours);
+      expect(getSession().conflictReview).toEqual([newer]);
+      expect(showToast).toHaveBeenLastCalledWith(expect.stringContaining('최신 내용'));
+
+      await act(async () => getSession()[action]([newer.path]));
+      expect(getSession().saveState).toBe('saved');
+      expect(getSession().conflictReview).toBeNull();
+      if (action === 'resolveKeepOurs') {
+        expect(apiMocks.patchWorkspace.mock.lastCall?.[3].expectedDisk).toEqual({
+          'description.md': newer.disk,
+        });
+      } else {
+        expect(getSession().doc?.description).toBe(newer.disk);
+      }
+    },
+  );
+
   it('protects input made while a disk acceptance is still in flight', async () => {
     const { getSession, edit } = await openStudio();
     const conflict = { ...saved, ok: false, written: [], conflicts: [descriptionConflict] };

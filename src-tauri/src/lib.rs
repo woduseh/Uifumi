@@ -15,10 +15,7 @@ use uifumi_core::{
     session::StudioSession,
     store::{studio_instance_info_path, StudioForwardPayload, StudioInstanceInfo},
     uimori::{parse_uifumi_uri, UimoriDeepLink},
-    watcher::{
-        canonical_or_raw, normalize_rel, run_debouncer_loop, SelfWriteGuard, SelfWriteTracker,
-        DEFAULT_DEBOUNCE_MAX_WAIT, DEFAULT_DEBOUNCE_WINDOW,
-    },
+    watcher::{canonical_or_raw, normalize_rel, SelfWriteGuard, SelfWriteTracker},
 };
 use uuid::Uuid;
 
@@ -94,20 +91,15 @@ fn ensure_watching(app: &AppHandle, state: &WatcherState, workspace_dir: &str) {
     let dir_owned = workspace_dir.to_string();
     let app_handle = app.clone();
     let self_writes = Arc::clone(&state.self_writes);
+    let session = Arc::clone(&state.session);
 
     thread::spawn(move || {
-        run_debouncer_loop(
-            rx,
-            self_writes,
-            DEFAULT_DEBOUNCE_WINDOW,
-            DEFAULT_DEBOUNCE_MAX_WAIT,
-            move |changed| {
-                let _ = app_handle.emit(
-                    "workspace:external-change",
-                    json!({ "workspaceDir": dir_owned, "changedPaths": changed }),
-                );
-            },
-        );
+        session.run_workspace_watcher(&dir_owned, rx, self_writes, |changed| {
+            let _ = app_handle.emit(
+                "workspace:external-change",
+                json!({ "workspaceDir": dir_owned, "changedPaths": changed }),
+            );
+        });
     });
 
     let watch_root = root_canon.clone();
