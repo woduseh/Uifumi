@@ -207,10 +207,28 @@ pub fn run_debouncer_loop<F>(
     self_writes: Arc<Mutex<SelfWriteTracker>>,
     debounce_window: Duration,
     debounce_max_wait: Duration,
-    mut emit: F,
+    emit: F,
 ) where
     F: FnMut(Vec<String>),
 {
+    run_debouncer_loop_checked(
+        rx,
+        self_writes,
+        debounce_window,
+        debounce_max_wait,
+        |_| true,
+        emit,
+    );
+}
+
+pub(crate) fn run_debouncer_loop_checked(
+    rx: mpsc::Receiver<Vec<String>>,
+    self_writes: Arc<Mutex<SelfWriteTracker>>,
+    debounce_window: Duration,
+    debounce_max_wait: Duration,
+    mut still_ours: impl FnMut(&str) -> bool,
+    mut emit: impl FnMut(Vec<String>),
+) {
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut deadline: Option<Instant> = None;
     let mut first_queued: Option<Instant> = None;
@@ -261,7 +279,16 @@ pub fn run_debouncer_loop<F>(
                     FlushDecision::Defer(delay) => {
                         deferred_until = Some(Instant::now() + delay);
                     }
-                    FlushDecision::Ready(changed) => {
+                    FlushDecision::Ready(mut changed) => {
+                        // A single notification batch can contain our write and an
+                        // external edit to the same path. Check only the suppressed
+                        // paths, outside the tracker lock. Both lists are sorted.
+                        if changed.len() != pending.len() {
+                            changed = std::mem::take(&mut pending)
+                                .into_iter()
+                                .filter(|p| changed.binary_search(p).is_ok() || !still_ours(p))
+                                .collect();
+                        }
                         pending.clear();
                         deadline = None;
                         first_queued = None;

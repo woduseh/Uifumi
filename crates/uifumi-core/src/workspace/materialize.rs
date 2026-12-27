@@ -354,10 +354,19 @@ pub(crate) fn collect_normalized_managed_disk_files(
 }
 
 pub(crate) fn read_normalized_disk_file(workspace_dir: &Path, rel: &str) -> Option<Vec<u8>> {
-    let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-    fs::read(&target)
+    try_read_normalized_disk_file(workspace_dir, rel)
         .ok()
-        .map(|b| normalize_disk_bytes_for_cas(&b))
+        .flatten()
+}
+
+pub(crate) fn try_read_normalized_disk_file(
+    workspace_dir: &Path,
+    rel: &str,
+) -> Result<Option<Vec<u8>>> {
+    let target = workspace_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    Ok(read_disk_file(&target)?
+        .as_deref()
+        .map(normalize_disk_bytes_for_cas))
 }
 
 pub(crate) fn collect_normalized_managed_disk_files_under(

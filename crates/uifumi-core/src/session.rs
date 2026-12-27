@@ -15,9 +15,13 @@ use crate::{
         find_linked_workspace, get_uimori_link, list_uimori_library, pull_from_uimori,
         push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
+    watcher::{
+        run_debouncer_loop_checked, SelfWriteTracker, DEFAULT_DEBOUNCE_MAX_WAIT,
+        DEFAULT_DEBOUNCE_WINDOW,
+    },
     workspace::{
-        init_workspace, load_workspace, pack_from_dir, ArtifactKind, RegexItem, SaveConflict,
-        SavePolicy, WorkspaceDocument, WorkspacePatch,
+        init_workspace, load_workspace, pack_from_dir, try_read_normalized_disk_file, ArtifactKind,
+        RegexItem, SaveConflict, SavePolicy, WorkspaceDocument, WorkspacePatch,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +31,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::{mpsc, Arc, Mutex},
 };
 
 #[derive(Debug, Clone)]
@@ -481,6 +486,41 @@ impl StudioSession {
 
     pub fn resolve_opened_asset_path(&self, full_path: &Path) -> Option<(PathBuf, String)> {
         self.store.resolve_opened_asset_path(full_path)
+    }
+
+    pub fn run_workspace_watcher(
+        &self,
+        workspace_dir: &str,
+        rx: mpsc::Receiver<Vec<String>>,
+        self_writes: Arc<Mutex<SelfWriteTracker>>,
+        emit: impl FnMut(Vec<String>),
+    ) {
+        let root = Path::new(workspace_dir);
+        let slot = self.store.slot(workspace_dir);
+        run_debouncer_loop_checked(
+            rx,
+            self_writes,
+            DEFAULT_DEBOUNCE_WINDOW,
+            DEFAULT_DEBOUNCE_MAX_WAIT,
+            |rel| {
+                // Asset operations have no text baseline. Keep their path filter
+                // without reading an entire batch of imported images again.
+                if rel.starts_with("assets/") {
+                    return true;
+                }
+                let Ok(path) = crate::codec_charx::sanitize_rel_path(rel) else {
+                    return false;
+                };
+                let Ok(disk) = try_read_normalized_disk_file(root, &path) else {
+                    return false;
+                };
+                let entry = slot.read().unwrap_or_else(|e| e.into_inner());
+                entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.disk_baselines.get(&path) == disk.as_ref())
+            },
+            emit,
+        );
     }
 
     pub fn dispatch_with_meta(&self, cmd: &str, params: Value) -> Result<DispatchOutcome, String> {
@@ -1123,6 +1163,78 @@ mod tests {
                 .unwrap_or(""),
             "Hello Alex from unsaved memory"
         );
+    }
+
+    #[test]
+    fn watcher_rechecks_same_path_edits_and_deletions_in_the_studio_save_batch() {
+        let stage = tempfile::tempdir().unwrap();
+        let root = stage.path();
+        let ws = root.to_str().unwrap();
+        let session = StudioSession::new();
+        session
+            .dispatch_with_meta(
+                "init_new_workspace",
+                json!({
+                    "workspaceDir": ws, "kind": "charx", "name": "Watch"
+                }),
+            )
+            .unwrap();
+        let patch = |edits: &[(&str, &str)]| {
+            let patches: Vec<_> = edits.iter().map(|(field, value)| {
+                json!({"op": "set_root_field", "field": field, "value": value})
+            }).collect();
+            let result = session
+                .dispatch_with_meta(
+                    "patch_workspace",
+                    json!({
+                        "workspaceDir": ws, "save": true, "patches": patches,
+                    }),
+                )
+                .unwrap();
+            assert_eq!(result.value["ok"], true);
+            result.self_written_paths
+        };
+        patch(&[("scenario", "old"), ("personality", "old")]);
+        let mut recent = patch(&[
+            ("description", "studio"),
+            ("first_message", "saved"),
+            ("variables", "hp=5\n"),
+            ("scenario", ""),
+            ("personality", ""),
+        ]);
+        assert_eq!(recent.len(), 5);
+        fs::write(root.join("description.md"), "editor").unwrap();
+        fs::remove_file(root.join("first-message.md")).unwrap();
+        fs::write(root.join("scenario.md"), "recreated").unwrap();
+        fs::write(root.join("variables.txt"), "\u{feff}hp=5\r\n").unwrap();
+        fs::write(root.join("creator-notes.md"), "unrelated").unwrap();
+
+        let tracker = Arc::new(Mutex::new(SelfWriteTracker::default()));
+        // Keep the path filter active even if the CI worker is briefly suspended.
+        tracker.lock().unwrap().record_recent(
+            recent.clone(),
+            std::time::Instant::now() + Duration::from_secs(10),
+        );
+        recent.push("creator-notes.md".into());
+        let (tx, rx) = mpsc::channel();
+        let (emitted, events) = mpsc::channel();
+        tx.send(recent).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                session.run_workspace_watcher(ws, rx, tracker, |paths| emitted.send(paths).unwrap())
+            });
+            let event = events.recv_timeout(Duration::from_secs(5));
+            drop(tx);
+            assert_eq!(
+                event.unwrap(),
+                [
+                    "creator-notes.md",
+                    "description.md",
+                    "first-message.md",
+                    "scenario.md"
+                ]
+            );
+        });
     }
 
     #[test]

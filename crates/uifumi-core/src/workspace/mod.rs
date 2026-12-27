@@ -30,7 +30,8 @@ pub use load::{load_workspace, reload_workspace_paths, scan_assets};
 pub(crate) use materialize::{
     check_save_conflicts, check_workspace_baselines_clean, collect_normalized_managed_disk_files,
     collect_normalized_managed_disk_files_under, load_raw_sidecar, read_normalized_disk_file,
-    read_raw_bytes, save_delta_files_with_cas, workspace_changes, FileDelta, SavePolicy,
+    read_raw_bytes, save_delta_files_with_cas, try_read_normalized_disk_file, workspace_changes,
+    FileDelta, SavePolicy,
 };
 pub use materialize::{
     materialize_workspace_files, materialize_workspace_with_doc, read_raw_sidecar, save_workspace,
