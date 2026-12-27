@@ -25,6 +25,298 @@ fn trigger(code: &str) -> LuaTriggerItem {
 }
 
 #[test]
+fn ordered_turn_stages_preserve_traces_prompt_isolation_and_replay_state() {
+    use uifumi_core::workspace::{ArtifactKind, LorebookItem};
+
+    let doc = WorkspaceDocument {
+        kind: ArtifactKind::Charx,
+        variables: "hp=5\nmode=base\n".into(),
+        first_message: "{{getvar::hp}}/{{tempvar::mark}}/{{getvar::mode}} MARK".into(),
+        description: "{{setvar::hp::77}}D={{tempvar::badge}} {{unknown_desc}}".into(),
+        personality: "P={{getvar::hp}}/{{roll::1d10000}}".into(),
+        trigger_scripts: vec![
+            json!({"comment":"skip","type":"start"}),
+            json!({"comment":"gain","type":"display","effect":[
+                {"type":"setvar","var":"hp","operator":"+=","value":1}
+            ]}),
+        ],
+        lua_triggers: vec![trigger(r#"
+            print("gain=" .. getChatVar("id", "hp"))
+            setChatVar("id", "hp", 2 * tonumber(getChatVar("id", "hp")))
+            listenEdit("editDisplay", function(id, text)
+                return text .. ":{{roll::1d10000}}"
+            end)
+        "#)],
+        lorebook: vec![
+            LorebookItem {
+                id: "bell".into(),
+                comment: "Bell".into(),
+                keys: "bell".into(),
+                insert_order: 10,
+                content: "@@keep_activate_after_match\n{{settempvar::mark::echo}}{{addvar::hp::3}}amber {{getvar::hp}}".into(),
+                ..Default::default()
+            },
+            LorebookItem {
+                id: "amber".into(),
+                comment: "Amber".into(),
+                keys: "amber".into(),
+                insert_order: 5,
+                content: "@@dont_activate_after_match\n@@depth 1\n@@role user\n{{addvar::hp::4}}one {{tempvar::mark}}".into(),
+                ..Default::default()
+            },
+        ],
+        regex_scripts: vec![
+            RegexItem {
+                regex_type: "editoutput".into(),
+                comment: "badge".into(),
+                in_pattern: r"R(\d+)".into(),
+                out_pattern: "[$1]{{setvar::mode}}{{settempvar::badge::on}}{{unknown_output}}".into(),
+                ..Default::default()
+            },
+            RegexItem {
+                regex_type: "editoutput".into(),
+                comment: "bonus".into(),
+                flag: "g<order 10>".into(),
+                able_flag: true,
+                in_pattern: "MARK".into(),
+                out_pattern: "{{addvar::hp::10}}R{{getvar::hp}}".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let req = SimulateRequest {
+        mode: "editoutput".into(),
+        lua_event: Some("display".into()),
+        message: "bell".into(),
+        variables: BTreeMap::from([("hp".into(), "7".into()), ("mode".into(), "hard".into())]),
+        scan_depth: Some(1),
+        enable_recursion: true,
+        seed: Some(37),
+        ..Default::default()
+    };
+    let res = simulate_document(&doc, &req);
+    // Characterization of the full observable turn on 63ac1be, including the
+    // compile-only write to hp and a draw consumed while rendering personality.
+    assert_eq!(
+        serde_json::to_value(&res).unwrap(),
+        json!({
+            "active_lore": [
+                {"comment":"Bell", "file_path":"", "insert_order":10, "reason":"key:bell", "estimated_tokens":3},
+                {"comment":"Amber", "file_path":"", "insert_order":5, "reason":"recursion(1):key:amber", "estimated_tokens":3}
+            ],
+            "compiled_messages": [
+                {"role":"system", "source":"lorebook:before_char", "content":"amber 19", "estimated_tokens":3},
+                {"role":"system", "source":"description", "content":"D=on {{unknown_desc}}", "estimated_tokens":7},
+                {"role":"system", "source":"personality", "content":"P=77/6740", "estimated_tokens":3},
+                {"role":"user", "source":"lorebook:at_depth", "content":"one echo", "estimated_tokens":3},
+                {"role":"user", "source":"user_message", "content":"bell", "estimated_tokens":2}
+            ],
+            "unexpanded_cbs": ["{{unknown_output}}", "{{unknown_desc}}"],
+            "before_text": doc.first_message,
+            "after_lua": "{{getvar::hp}}/{{tempvar::mark}}/{{getvar::mode}} MARK:{{roll::1d10000}}",
+            "after_cbs": "23/echo/hard MARK:2664",
+            "after_regex": "23/echo/hard [33]{{unknown_output}}:2664",
+            "applied_regex": ["bonus","badge"],
+            "lua_logs": ["gain=8"],
+            "trigger_traces": [
+                {"name":"skip", "event":"start", "executed":false, "reason":"skipped:event=start"},
+                {"name":"gain", "event":"display", "executed":true, "reason":"structured-effect"},
+                {"name":"probe", "event":"display", "executed":true, "reason":"event:display"}
+            ],
+            "resolved_variables": {
+                "__internal_da_amber":"true", "__internal_ka_bell":"true", "hp":"33", "mode":"base"
+            },
+            "estimated_tokens":19
+        })
+    );
+
+    let scenario = TestScenario {
+        mode: Some(req.mode),
+        variables: req.variables,
+        scan_depth: req.scan_depth,
+        enable_recursion: Some(req.enable_recursion),
+        seed: req.seed,
+        turns: vec![
+            TestTurn {
+                user: req.message,
+                lua_event: req.lua_event,
+                ..Default::default()
+            },
+            TestTurn {
+                user: "again".into(),
+                mode: Some("editdisplay".into()),
+                input_text: Some("{{getvar::hp}}/{{tempvar::badge}}/{{getvar::mode}}".into()),
+                ..Default::default()
+            },
+            TestTurn {
+                user: "last".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let report = run_document_tests(&doc, Path::new("."), None, Some(&[scenario])).unwrap();
+    let turns = &report.scenarios[0].turns;
+    assert_eq!(turns[0].after_regex, res.after_regex);
+    assert_eq!(turns[0].resolved_variables, res.resolved_variables);
+    // Only overrides persist. The badge is temporary and Amber was one-shot.
+    assert_eq!(turns[1].after_regex, "71//base:3946");
+    assert_eq!(turns[1].active_lore, ["Bell"]);
+    assert_eq!(turns[1].resolved_variables["hp"], "71");
+    assert_eq!(turns[1].estimated_tokens, 8);
+    // The previous assistant output is now part of the compiled history.
+    assert_eq!(
+        turns[1].unexpanded_cbs,
+        ["{{unknown_desc}}", "{{unknown_output}}"]
+    );
+    // Back in editoutput, callback registration still doubles hp. The
+    // display-only gain and editDisplay callback no longer run.
+    assert_eq!(
+        turns[2].after_regex,
+        "145/echo/base [155]{{unknown_output}}"
+    );
+    assert_eq!(turns[2].resolved_variables["hp"], "155");
+}
+
+#[test]
+fn preset_preview_and_prompt_compile_share_only_unchanged_first_pass_blocks() {
+    use uifumi_core::workspace::{ArtifactKind, LorebookItem, PromptBlockItem};
+
+    let mut doc = WorkspaceDocument {
+        kind: ArtifactKind::Risup,
+        variables: "n=0\n".into(),
+        description: "{{addvar::n::10}}description".into(),
+        lorebook: vec![LorebookItem {
+            always_active: true,
+            content: "@@position pt_stage\ninterlude".into(),
+            ..Default::default()
+        }],
+        prompts: vec![
+            PromptBlockItem {
+                id: "skip".into(),
+                block_type: "cache".into(),
+                text: "{{addvar::n::100}}".into(),
+                ..Default::default()
+            },
+            PromptBlockItem {
+                id: "stage".into(),
+                name: Some("Stage".into()),
+                block_type: "chatML".into(),
+                text: "<|im_start|>assistant\n{{addvar::n::1}}N={{getvar::n}}/{{roll::1d10000}}<|im_end|>".into(),
+                ..Default::default()
+            },
+            PromptBlockItem {
+                id: "note".into(),
+                block_type: "authornote".into(),
+                inner_format: Some("[{{slot}}] {{getvar::n}}".into()),
+                default_text: Some("default".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let req = SimulateRequest {
+        seed: Some(37),
+        ..Default::default()
+    };
+    let res = simulate_document(&doc, &req);
+    assert_eq!(res.resolved_variables["n"], "1");
+    assert_eq!(
+        res.after_cbs,
+        "<|im_start|>assistant\nN=1/2664<|im_end|>\n\n[] 1"
+    );
+    assert!(!res.prompt_blocks[0].active);
+    assert_eq!(res.prompt_blocks[2].rendered_text, "[] 1");
+    let messages = |res: &uifumi_core::simulate::SimulateResult| {
+        res.compiled_messages
+            .iter()
+            .map(|m| format!("{} {} {}", m.role, m.source, m.content))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        messages(&res),
+        [
+            "assistant Stage N=1/2664",
+            "system lorebook:pt_stage interlude",
+            "system note [default] 11",
+        ]
+    );
+    let explicit = simulate_document(
+        &doc,
+        &SimulateRequest {
+            input_text: Some("{{setvar::n::20}}override".into()),
+            ..req.clone()
+        },
+    );
+    assert!(explicit.prompt_blocks.is_empty());
+    assert_eq!(explicit.after_cbs, "override");
+    assert_eq!(explicit.resolved_variables["n"], "20");
+    assert_eq!(
+        messages(&explicit),
+        [
+            "assistant Stage N=31/2664",
+            "system lorebook:pt_stage interlude",
+            "system note [default] 31",
+        ]
+    );
+    doc.lua_triggers = vec![trigger(
+        "listenEdit('editDisplay', function() return '{{setvar::n::20}}override' end)",
+    )];
+    let rewritten = simulate_document(&doc, &req);
+    assert_eq!(rewritten.lua_error, None);
+    assert!(rewritten.prompt_blocks.is_empty());
+    assert_eq!(rewritten.after_cbs, explicit.after_cbs);
+    assert_eq!(rewritten.compiled_messages, explicit.compiled_messages);
+}
+
+#[test]
+fn unplaced_template_lore_replays_in_activation_order() {
+    use uifumi_core::workspace::{ArtifactKind, LorebookItem, PromptBlockItem};
+    let mut doc = WorkspaceDocument {
+        kind: ArtifactKind::Charx,
+        lorebook: ["z", "x", "y", "Z"]
+            .map(|key| LorebookItem {
+                always_active: true,
+                content: format!("@@position pt_{key}\n{key}"),
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let req = SimulateRequest {
+        seed: Some(37),
+        ..Default::default()
+    };
+    // Unmatched slots are kept as a fallback by Uifumi. Group the same key
+    // case-insensitively, without randomizing the order of distinct groups.
+    let expected = "z\n\nZ\n\nx\n\ny";
+    assert_eq!(
+        simulate_document(&doc, &req).compiled_messages[0].content,
+        expected
+    );
+    doc.kind = ArtifactKind::Risup;
+    doc.manifest.formatting_order = vec![json!("lorebook")];
+    assert_eq!(
+        simulate_document(&doc, &req).compiled_messages[0].content,
+        expected
+    );
+    doc.prompts = vec![PromptBlockItem {
+        block_type: "plain".into(),
+        name: Some("X".into()),
+        type2: Some("x".into()),
+        ..Default::default()
+    }];
+    let res = simulate_document(&doc, &req);
+    let slots = res
+        .compiled_messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(slots, ["x", "z", "Z", "y"]);
+}
+
+#[test]
 fn cbs_card_fields_expand_from_residual_in_text_lua_and_regex() {
     let stage = tempfile::tempdir().unwrap();
     let input = "{{scenario}}|{{personality}}|{{charpersona}}";

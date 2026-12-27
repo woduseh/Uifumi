@@ -1,5 +1,8 @@
 use crate::{
-    simulate::{simulate_turn_with_overrides, SimChatMessage, SimulateRequest, SimulationState},
+    simulate::{
+        simulate_turn_with_overrides, SimChatMessage, SimulateRequest, SimulateResult,
+        SimulationState,
+    },
     workspace::{load_workspace, WorkspaceDocument},
     Result, UifumiError,
 };
@@ -241,74 +244,11 @@ fn parse_suite_file(path: &Path) -> Result<Vec<TestScenario>> {
     })
 }
 
-fn run_single_scenario(
-    doc: &WorkspaceDocument,
-    suite_file: &str,
-    scenario: &TestScenario,
-    scenario_idx: usize,
-) -> ScenarioRunReport {
-    let scenario_name = if scenario.name.trim().is_empty() {
-        format!("scenario_{}", scenario_idx + 1)
-    } else {
-        scenario.name.clone()
-    };
-
-    let mut running_vars = scenario.variables.clone();
-    let mut running_toggles = scenario.toggles.clone();
-    let mut history = scenario.chat_history.clone();
-    let mut state = SimulationState::new(scenario.seed);
-
-    let base_mode = scenario
-        .mode
-        .clone()
-        .unwrap_or_else(|| "editdisplay".to_string());
-    let base_user = scenario
-        .user_name
-        .clone()
-        .unwrap_or_else(|| "User".to_string());
-    let base_run_lua = scenario.run_lua.unwrap_or(true);
-    let base_recursion = scenario.enable_recursion.unwrap_or(false);
-
-    let mut turn_reports = Vec::with_capacity(scenario.turns.len());
-    let mut passed_turns = 0usize;
-    let mut failed_turns = 0usize;
-
-    for (idx, turn) in scenario.turns.iter().enumerate() {
-        for (k, v) in &turn.variables {
-            running_vars.insert(k.clone(), v.clone());
-        }
-        for (k, v) in &turn.toggles {
-            running_toggles.insert(k.clone(), v.clone());
-        }
-
-        let sim_req = SimulateRequest {
-            message: turn.user.clone(),
-            mode: turn.mode.clone().unwrap_or_else(|| base_mode.clone()),
-            user_name: base_user.clone(),
-            variables: running_vars.clone(),
-            toggles: running_toggles.clone(),
-            input_text: turn.input_text.clone(),
-            prompt_id: None,
-            run_lua: base_run_lua,
-            lua_event: turn.lua_event.clone(),
-            chat_history: history.clone(),
-            persona_prompt: scenario.persona_prompt.clone(),
-            author_note: scenario.author_note.clone(),
-            scan_depth: scenario.scan_depth,
-            enable_recursion: base_recursion,
-            seed: scenario.seed,
-            llm_mock: turn
-                .llm_mock
-                .clone()
-                .or_else(|| scenario.llm_mock.clone()),
-            greeting_index: turn.greeting_index.or(scenario.greeting_index),
-        };
-
-        let (res, next_overrides) = simulate_turn_with_overrides(doc, &sim_req, &mut state);
+impl TurnExpectation {
+    fn failures(&self, res: &SimulateResult) -> Vec<String> {
         let mut failures = Vec::new();
-        let exp = &turn.expect;
 
-        for (var_name, expected_val) in &exp.vars {
+        for (var_name, expected_val) in &self.vars {
             let actual = res
                 .resolved_variables
                 .get(var_name)
@@ -321,18 +261,18 @@ fn run_single_scenario(
             }
         }
 
-        for needle in &exp.output_contains {
+        for needle in &self.output_contains {
             if !res.after_regex.contains(needle) {
                 failures.push(format!("output_contains 누락: '{needle}'"));
             }
         }
-        for needle in &exp.output_not_contains {
+        for needle in &self.output_not_contains {
             if res.after_regex.contains(needle) {
                 failures.push(format!("output_not_contains 위반: '{needle}' 포함됨"));
             }
         }
 
-        if !exp.prompt_contains.is_empty() || !exp.prompt_not_contains.is_empty() {
+        if !self.prompt_contains.is_empty() || !self.prompt_not_contains.is_empty() {
             let compiled_joined = res
                 .compiled_messages
                 .iter()
@@ -340,19 +280,19 @@ fn run_single_scenario(
                 .collect::<Vec<_>>()
                 .join("\n");
             let prompt_hay = format!("{compiled_joined}\n{}", res.after_cbs);
-            for needle in &exp.prompt_contains {
+            for needle in &self.prompt_contains {
                 if !prompt_hay.contains(needle) {
                     failures.push(format!("prompt_contains 누락: '{needle}'"));
                 }
             }
-            for needle in &exp.prompt_not_contains {
+            for needle in &self.prompt_not_contains {
                 if prompt_hay.contains(needle) {
                     failures.push(format!("prompt_not_contains 위반: '{needle}' 포함됨"));
                 }
             }
         }
 
-        for needle in &exp.active_lore_contains {
+        for needle in &self.active_lore_contains {
             let found = res.active_lore.iter().any(|l| {
                 l.comment == *needle || l.file_path == *needle || l.comment.contains(needle)
             });
@@ -360,7 +300,7 @@ fn run_single_scenario(
                 failures.push(format!("active_lore_contains 누락: '{needle}'"));
             }
         }
-        for needle in &exp.active_lore_not_contains {
+        for needle in &self.active_lore_not_contains {
             let found = res.active_lore.iter().any(|l| {
                 l.comment == *needle || l.file_path == *needle || l.comment.contains(needle)
             });
@@ -369,7 +309,7 @@ fn run_single_scenario(
             }
         }
 
-        for needle in &exp.applied_regex_contains {
+        for needle in &self.applied_regex_contains {
             let found = res
                 .applied_regex
                 .iter()
@@ -379,20 +319,20 @@ fn run_single_scenario(
             }
         }
 
-        if exp.no_unexpanded_cbs == Some(true) && !res.unexpanded_cbs.is_empty() {
+        if self.no_unexpanded_cbs == Some(true) && !res.unexpanded_cbs.is_empty() {
             failures.push(format!(
                 "미치환 CBS 감지: {}",
                 res.unexpanded_cbs.join(", ")
             ));
         }
 
-        if exp.no_lua_error == Some(true) {
+        if self.no_lua_error == Some(true) {
             if let Some(ref err) = res.lua_error {
                 failures.push(format!("Lua 오류 발생: {err}"));
             }
         }
 
-        if let Some(max_tok) = exp.max_tokens {
+        if let Some(max_tok) = self.max_tokens {
             if res.estimated_tokens > max_tok {
                 failures.push(format!(
                     "토큰 상한 초과: {} > {}",
@@ -401,6 +341,64 @@ fn run_single_scenario(
             }
         }
 
+        failures
+    }
+}
+
+fn run_single_scenario(
+    doc: &WorkspaceDocument,
+    suite_file: &str,
+    scenario: &TestScenario,
+    scenario_idx: usize,
+) -> ScenarioRunReport {
+    let scenario_name = if scenario.name.trim().is_empty() {
+        format!("scenario_{}", scenario_idx + 1)
+    } else {
+        scenario.name.clone()
+    };
+
+    // Keep the growing chat history, toggles and persistent overrides in one
+    // request. Turn-local options below always fall back to the scenario.
+    let mut req = SimulateRequest {
+        user_name: scenario.user_name.clone().unwrap_or_else(|| "User".into()),
+        variables: scenario.variables.clone(),
+        toggles: scenario.toggles.clone(),
+        chat_history: scenario.chat_history.clone(),
+        run_lua: scenario.run_lua.unwrap_or(true),
+        persona_prompt: scenario.persona_prompt.clone(),
+        author_note: scenario.author_note.clone(),
+        scan_depth: scenario.scan_depth,
+        enable_recursion: scenario.enable_recursion.unwrap_or(false),
+        seed: scenario.seed,
+        ..Default::default()
+    };
+    let base_mode = scenario.mode.as_ref().unwrap_or(&req.mode).clone();
+    let mut state = SimulationState::new(scenario.seed);
+    let mut turn_reports = Vec::with_capacity(scenario.turns.len());
+    let mut passed_turns = 0usize;
+    let mut failed_turns = 0usize;
+
+    for (idx, turn) in scenario.turns.iter().enumerate() {
+        for (k, v) in &turn.variables {
+            req.variables.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &turn.toggles {
+            req.toggles.insert(k.clone(), v.clone());
+        }
+        req.message.clone_from(&turn.user);
+        req.mode
+            .clone_from(turn.mode.as_ref().unwrap_or(&base_mode));
+        req.input_text.clone_from(&turn.input_text);
+        req.lua_event.clone_from(&turn.lua_event);
+        req.llm_mock = turn
+            .llm_mock
+            .as_ref()
+            .or(scenario.llm_mock.as_ref())
+            .cloned();
+        req.greeting_index = turn.greeting_index.or(scenario.greeting_index);
+
+        let (res, next_overrides) = simulate_turn_with_overrides(doc, &req, &mut state);
+        let failures = turn.expect.failures(&res);
         let turn_ok = failures.is_empty();
         if turn_ok {
             passed_turns += 1;
@@ -408,9 +406,9 @@ fn run_single_scenario(
             failed_turns += 1;
         }
 
-        running_vars = next_overrides;
+        req.variables = next_overrides;
         if !turn.user.is_empty() {
-            history.push(SimChatMessage {
+            req.chat_history.push(SimChatMessage {
                 role: "user".into(),
                 content: turn.user.clone(),
                 ..Default::default()
@@ -421,7 +419,7 @@ fn run_single_scenario(
             .clone()
             .unwrap_or_else(|| res.after_regex.clone());
         if !assistant_msg.is_empty() {
-            history.push(SimChatMessage {
+            req.chat_history.push(SimChatMessage {
                 role: "assistant".into(),
                 content: assistant_msg,
                 ..Default::default()
