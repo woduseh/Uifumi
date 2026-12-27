@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { deepEq } from '../lib/doc-diff';
 
 interface DraftListInputProps {
   id?: string;
@@ -30,39 +31,26 @@ export function DraftListInput({
   preserveEmpty = false,
   onCommit,
 }: DraftListInputProps) {
-  const joined = values.join(', ');
-  const [draft, setDraft] = useState(joined);
-  const [focused, setFocused] = useState(false);
-
-  useEffect(() => {
-    if (!focused) {
-      setDraft(joined);
-    }
-  }, [joined, focused]);
-
-  const commit = (raw: string) => {
-    const parsed = parseList(raw, preserveEmpty);
-    onCommit(parsed);
-    setDraft(parsed.join(', '));
-  };
+  const [draft, setDraft] = useState<{ raw: string; parsed: string[] } | null>(null);
 
   return (
     <input
       id={id}
       aria-label={ariaLabel}
       className={className}
-      value={draft}
+      value={draft && deepEq(draft.parsed, values) ? draft.raw : values.join(', ')}
       placeholder={placeholder}
-      onFocus={() => setFocused(true)}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => {
-        setFocused(false);
-        commit(draft);
+      onChange={(e) => {
+        const raw = e.target.value;
+        const parsed = parseList(raw, preserveEmpty);
+        setDraft({ raw, parsed });
+        if (!deepEq(parsed, values)) onCommit(parsed);
       }}
+      onBlur={() => setDraft(null)}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') {
+        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
           e.preventDefault();
-          commit(draft);
+          setDraft(null);
         }
       }}
     />

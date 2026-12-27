@@ -17,7 +17,7 @@ use crate::{
     },
     workspace::{
         init_workspace, load_workspace, pack_from_dir, ArtifactKind, RegexItem, SaveConflict,
-        WorkspaceDocument, WorkspacePatch,
+        SavePolicy, WorkspaceDocument, WorkspacePatch,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,14 @@ pub struct PatchWorkspaceParams {
     #[cfg_attr(not(test), serde(alias = "force_paths"))]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub force_paths: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "conflict_paths"))]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub conflict_paths: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "expected_disk"))]
+    #[cfg_attr(test, ts(as = "Option<BTreeMap<String, Option<String>>>", optional))]
+    pub expected_disk: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -548,9 +556,16 @@ impl StudioSession {
                 })
             }
             RpcRequest::PatchWorkspace(p) => {
-                let saved =
-                    self.store
-                        .apply_patches(&p.workspace_dir, p.patches, p.save, p.force_paths)?;
+                let saved = self.store.apply_patches_with_policy(
+                    &p.workspace_dir,
+                    p.patches,
+                    p.save,
+                    SavePolicy {
+                        force_paths: p.force_paths.into_iter().collect(),
+                        conflict_paths: p.conflict_paths.into_iter().collect(),
+                        expected_disk: p.expected_disk,
+                    },
+                )?;
                 let self_written: Vec<String> = saved
                     .written
                     .iter()

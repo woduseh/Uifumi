@@ -58,6 +58,16 @@ function makeDoc(): WorkspaceDocument {
 }
 
 describe('doc-diff', () => {
+  it('does not resend unchanged sections from a freshly deserialized workspace', () => {
+    const previous = makeDoc();
+    const next = structuredClone(previous);
+    expect(computeWorkspacePatches(previous, next)).toEqual([]);
+    next.lorebook[1].content = 'draft';
+    expect(computeWorkspacePatches(previous, next)).toEqual([
+      { op: 'upsert_lorebook_item', index: 1, item: next.lorebook[1] },
+    ]);
+  });
+
   it('emits minimal single-item upsert patch when editing one lorebook entry', () => {
     const prev = makeDoc();
     const next: WorkspaceDocument = {
@@ -103,6 +113,25 @@ describe('doc-diff', () => {
       const next: WorkspaceDocument = { ...prev, [key]: value };
       expect(computeWorkspacePatches(prev, next)).toEqual([{ op: 'set_root_field', field, value }]);
     }
+  });
+
+  it('distinguishes hand-authored files with the same stem during a delayed save', () => {
+    const doc = makeDoc();
+    const items = ['a', 'b'].map((folder) => ({
+      ...doc.lorebook[0],
+      id: 'entry',
+      file_path: `lorebook/${folder}/entry.md`,
+    }));
+    const saved = { ...doc, lorebook: items };
+    const edited = { ...items[0], content: 'typing while saving' };
+    const current = { ...doc, lorebook: [edited, items[1]] };
+    expect(computeDirtyPaths(saved, current)).toEqual(['lorebook/a/entry.md']);
+    const paths = items.map(({ id, file_path }) => ({ kind: 'lorebook', id, file_path }));
+    expect(applyResolvedPaths(current, paths)).toBe(current);
+    const reordered = { ...doc, lorebook: [items[1], edited] };
+    paths[0].file_path = 'lorebook/moved/entry.md';
+    const result = applyResolvedPaths(reordered, paths, saved);
+    expect(result.lorebook).toEqual([items[1], { ...edited, file_path: paths[0].file_path }]);
   });
 
   it('computes exact dirty workspace paths for root fields, risup files, and keyed arrays', () => {

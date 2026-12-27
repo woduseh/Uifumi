@@ -1,8 +1,9 @@
 import { ArrowDown, ArrowUp, GripVertical, Plus, Search, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useItemSelection } from '../hooks/useItemSelection';
 import { useResizablePane } from '../hooks/useResizablePane';
 import { filterFindingsForFile } from '../lib/cm-diagnostics';
-import { remapSelectedIndex, reorderList } from '../lib/reorder';
+import { reorderList } from '../lib/reorder';
 import { type ToggleItem, parseToggleLines, serializeToggleLines } from '../lib/toggle-model';
 import type {
   DiagnosticFinding,
@@ -63,7 +64,10 @@ export function RisupStudio({
   onNotifyUndo,
 }: RisupStudioProps) {
   const [query, setQuery] = useState('');
-  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [selectedIdx, selectPrompt, editorKey] = useItemSelection(
+    doc.prompts,
+    () => doc.prompts[0],
+  );
   const [toggleMode, setToggleMode] = useState<'visual' | 'raw'>('visual');
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ index: number; pos: 'before' | 'after' } | null>(
@@ -84,9 +88,9 @@ export function RisupStudio({
     const idx = doc.prompts.findIndex((item) => item.file_path === focusRequest.file);
     if (idx >= 0) {
       lastFocusNonceRef.current = focusRequest.nonce;
-      setSelectedIdx(idx);
+      selectPrompt(doc.prompts[idx]);
     }
-  }, [focusRequest, doc.prompts]);
+  }, [focusRequest, doc.prompts, selectPrompt]);
 
   const visiblePrompts = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -339,7 +343,6 @@ export function RisupStudio({
   };
 
   const addPrompt = () => {
-    const nextIdx = doc.prompts.length;
     const next: PromptBlockItem = {
       id: `prompt_${crypto.randomUUID().slice(0, 8)}`,
       file_path: '',
@@ -353,7 +356,7 @@ export function RisupStudio({
       ...prev,
       prompts: [...prev.prompts, next],
     }));
-    setSelectedIdx(nextIdx);
+    selectPrompt(next);
   };
 
   const movePrompt = (idx: number, delta: -1 | 1) => {
@@ -365,7 +368,6 @@ export function RisupStudio({
       copy.splice(target, 0, moved);
       return { ...prev, prompts: copy };
     });
-    setSelectedIdx((cur) => (cur === idx ? target : cur === target ? idx : cur));
   };
 
   const dropPrompt = (targetIndex: number, pos: 'before' | 'after') => {
@@ -374,9 +376,8 @@ export function RisupStudio({
       setDropTarget(null);
       return;
     }
-    const { next, insertedIndex } = reorderList(doc.prompts, dragIdx, targetIndex, pos);
+    const { next } = reorderList(doc.prompts, dragIdx, targetIndex, pos);
     onChange((prev) => ({ ...prev, prompts: next }));
-    setSelectedIdx((cur) => remapSelectedIndex(cur, dragIdx, insertedIndex));
     setDragIdx(null);
     setDropTarget(null);
   };
@@ -384,17 +385,11 @@ export function RisupStudio({
   const removePrompt = (idx: number) => {
     const removed = doc.prompts[idx];
     if (!removed) return;
-    const nextLen = doc.prompts.length - 1;
     onChange((prev) => ({
       ...prev,
       prompts: prev.prompts.filter((_, i) => i !== idx),
     }));
-    setSelectedIdx((cur) => {
-      if (nextLen <= 0) return 0;
-      if (cur === idx) return Math.min(idx, nextLen - 1);
-      if (cur > idx) return cur - 1;
-      return cur;
-    });
+    if (selectedIdx === idx) selectPrompt(doc.prompts[idx + 1] ?? doc.prompts[idx - 1]);
     const label = removed.name || PROMPT_TYPE_LABELS[removed.type] || removed.type;
     onNotifyUndo?.(`프롬프트 블록 '${label}'을(를) 삭제했습니다.`, () => {
       onChange((prev) => {
@@ -402,7 +397,7 @@ export function RisupStudio({
         copy.splice(Math.min(idx, copy.length), 0, removed);
         return { ...prev, prompts: copy };
       });
-      setSelectedIdx(idx);
+      selectPrompt(removed);
     });
   };
 
@@ -451,10 +446,10 @@ export function RisupStudio({
                 : '';
             return (
               <div
-                key={item.id || item.file_path || `prompt-${index}`}
+                key={item.file_path || item.id}
                 draggable
                 className={`list-item${selectedIdx === index ? ' selected' : ''}${dragIdx === index ? ' dragging' : ''}${dropClass}`}
-                onClick={() => setSelectedIdx(index)}
+                onClick={() => selectPrompt(item)}
                 onDragStart={(e) => {
                   setDragIdx(index);
                   e.dataTransfer.effectAllowed = 'move';
@@ -486,7 +481,7 @@ export function RisupStudio({
                   aria-current={selectedIdx === index ? 'true' : undefined}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setSelectedIdx(index);
+                    selectPrompt(item);
                   }}
                 >
                   <span className="list-item-title">
@@ -731,7 +726,7 @@ export function RisupStudio({
             )}
 
             <CodeEditor
-              docKey={`${doc.workspace_dir}:prompt:${active.id || active.file_path}`}
+              docKey={`${doc.workspace_dir}:prompt:${editorKey}`}
               value={active.text}
               onChange={(val) => updateActive({ text: val })}
               prose

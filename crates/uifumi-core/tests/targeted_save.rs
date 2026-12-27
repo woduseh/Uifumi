@@ -1,6 +1,8 @@
+use serde_json::json;
 use std::{collections::BTreeMap, fs, path::Path};
 use uifumi_core::{
     refactor::rename_workspace_variable,
+    session::StudioSession,
     store::WorkspaceStore,
     workspace::{
         init_workspace, load_workspace, save_workspace, save_workspace_incremental, ArtifactKind,
@@ -215,6 +217,132 @@ fn order_reload_does_not_accept_external_edits_to_dirty_files() {
     assert_eq!(result.conflicts.len(), 1);
     assert_eq!(result.conflicts[0].baseline, "base");
     assert_eq!(fs::read_to_string(dir.join(rel)).unwrap(), "theirs");
+}
+
+#[test]
+fn typing_during_reload_keeps_both_versions_until_the_reviewed_disk_text_is_confirmed() {
+    let stage = tempfile::tempdir().unwrap();
+    let dir = stage.path();
+    let ws = dir.to_str().unwrap();
+    init_workspace(dir, ArtifactKind::Charx, "Test").unwrap();
+    put(dir, "description.md", "base");
+    let session = StudioSession::new();
+    let call = |cmd, params| session.dispatch_with_meta(cmd, params).unwrap().value;
+    call("load_workspace", json!({ "workspaceDir": ws }));
+
+    // The editor was clean when it sent this request, but the user started
+    // typing before Studio received the new document.
+    put(dir, "description.md", "external\r\n");
+    call(
+        "reload_workspace_paths",
+        json!({ "workspaceDir": ws, "changedPaths": ["description.md"] }),
+    );
+    let before = snapshot(dir);
+    let result = call(
+        "patch_workspace",
+        json!({
+            "workspaceDir": ws, "save": true,
+            "patches": [
+                { "op": "set_root_field", "field": "description", "value": "ours" },
+                { "op": "set_root_field", "field": "first_message", "value": "new greeting" }
+            ],
+            "conflictPaths": ["description.md"]
+        }),
+    );
+    assert_eq!(result["conflicts"][0]["ours"], "ours");
+    assert_eq!(result["conflicts"][0]["disk"], "external\n");
+    assert_eq!(snapshot(dir), before);
+
+    let keep = |disk| {
+        call(
+            "patch_workspace",
+            json!({
+                "workspaceDir": ws, "save": true,
+                "forcePaths": ["description.md"],
+                "expectedDisk": { "description.md": disk }
+            }),
+        )
+    };
+    put(dir, "description.md", "changed after review");
+    let stale = keep("external\n");
+    assert_eq!(stale["conflicts"][0]["disk"], "changed after review");
+    assert_eq!(stale["written"], json!([]));
+    assert_eq!(
+        fs::read_to_string(dir.join("description.md")).unwrap(),
+        "changed after review"
+    );
+    assert_eq!(keep("changed after review")["ok"], true);
+    assert_eq!(
+        fs::read_to_string(dir.join("description.md")).unwrap(),
+        "ours"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("first-message.md")).unwrap(),
+        "new greeting"
+    );
+}
+
+#[test]
+fn partial_review_keeps_changed_and_recreated_files_pending() {
+    let stage = tempfile::tempdir().unwrap();
+    let dir = stage.path();
+    let ws = dir.to_str().unwrap();
+    init_workspace(dir, ArtifactKind::Charx, "Test").unwrap();
+    put(dir, "description.md", "base");
+    put(dir, "first-message.md", "base hello");
+    let session = StudioSession::new();
+    let call = |cmd, params| session.dispatch_with_meta(cmd, params).unwrap().value;
+    call("load_workspace", json!({ "workspaceDir": ws }));
+    put(dir, "description.md", "external");
+    fs::remove_file(dir.join("first-message.md")).unwrap();
+    let initial = call(
+        "patch_workspace",
+        json!({
+            "workspaceDir": ws, "save": true,
+            "patches": [
+                { "op": "set_root_field", "field": "description", "value": "ours" },
+                { "op": "set_root_field", "field": "first_message", "value": "ours hello" }
+            ]
+        }),
+    );
+    assert_eq!(initial["conflicts"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["conflicts"][1]["disk_deleted"], true);
+
+    // An empty file created after the dialog opened is distinct from a deletion.
+    put(dir, "first-message.md", "");
+    let partial = call(
+        "patch_workspace",
+        json!({
+            "workspaceDir": ws, "save": true,
+            "forcePaths": ["description.md", "first-message.md"],
+            "expectedDisk": { "description.md": "external", "first-message.md": null }
+        }),
+    );
+    assert_eq!(partial["written"], json!(["description.md"]));
+    assert_eq!(partial["conflicts"][0]["path"], "first-message.md");
+    assert_eq!(partial["conflicts"][0]["disk_deleted"], false);
+    assert_eq!(
+        fs::read_to_string(dir.join("first-message.md")).unwrap(),
+        ""
+    );
+    put(dir, "description.md", "new external");
+    let retried = call(
+        "patch_workspace",
+        json!({
+            "workspaceDir": ws, "save": true,
+            "forcePaths": ["first-message.md"],
+            "expectedDisk": { "first-message.md": "" }
+        }),
+    );
+    assert_eq!(retried["written"], json!(["first-message.md"]));
+    assert_eq!(
+        fs::read_to_string(dir.join("first-message.md")).unwrap(),
+        "ours hello"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("description.md")).unwrap(),
+        "new external"
+    );
 }
 
 #[test]

@@ -450,19 +450,43 @@ fn apply_changes(changes: &[FileChange<'_>]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) struct SavePolicy {
+    pub force_paths: HashSet<String>,
+    // The editor may have started editing while a reload advanced the baseline.
+    pub conflict_paths: HashSet<String>,
+    // An explicit choice in Studio covers only the disk version shown to the user.
+    pub expected_disk: BTreeMap<String, Option<String>>,
+}
+
+impl SavePolicy {
+    pub fn force_only(force_paths: HashSet<String>) -> Self {
+        Self {
+            force_paths,
+            ..Self::default()
+        }
+    }
+
+    pub fn resolved(&self, path: &str, conflicts: &[SaveConflict]) -> bool {
+        conflicts.is_empty()
+            || (self.force_paths.contains(path) && !conflicts.iter().any(|c| c.path == path))
+    }
+}
+
 pub(crate) fn save_delta_files_with_cas(
     workspace_dir: &Path,
     baseline: &mut FileMap,
     delta: &FileDelta,
-    force_paths: &HashSet<String>,
+    policy: &SavePolicy,
     doc: &WorkspaceDocument,
 ) -> Result<(Vec<String>, Vec<String>, Vec<SaveConflict>)> {
     let mut conflicts = Vec::new();
     let mut changes = Vec::new();
     for (rel, next) in delta {
         let base = baseline.get(rel);
-        let forced = force_paths.contains(rel);
-        if !forced && base == next.as_ref() {
+        let forced = policy.force_paths.contains(rel);
+        let held = policy.conflict_paths.contains(rel);
+        if !forced && !held && base == next.as_ref() {
             continue;
         }
         let safe = crate::codec_charx::sanitize_rel_path(rel)?;
@@ -472,7 +496,15 @@ pub(crate) fn save_delta_files_with_cas(
         if disk == *next {
             continue;
         }
-        if !forced && disk.as_ref() != base {
+        let conflict = if forced {
+            policy
+                .expected_disk
+                .get(rel)
+                .is_some_and(|expected| expected.as_deref().map(str::as_bytes) != disk.as_deref())
+        } else {
+            held || disk.as_ref() != base
+        };
+        if conflict {
             conflicts.push(SaveConflict {
                 path: rel.clone(),
                 baseline: bytes_to_lossy_text(base.map(Vec::as_slice)),
@@ -492,7 +524,7 @@ pub(crate) fn save_delta_files_with_cas(
     }
 
     if !conflicts.is_empty() {
-        changes.retain(|c| force_paths.contains(c.rel));
+        changes.retain(|c| policy.force_paths.contains(c.rel));
     } else if delta.contains_key("lorebook/_order.yaml") {
         for item in &doc.lorebook {
             if item.mode == "folder" && !item.file_path.is_empty() {
@@ -515,7 +547,7 @@ pub(crate) fn save_delta_files_with_cas(
         }
     }
     for (rel, next) in delta {
-        if conflicts.is_empty() || force_paths.contains(rel) {
+        if policy.resolved(rel, &conflicts) {
             if let Some(bytes) = next {
                 baseline.insert(rel.clone(), bytes.clone());
             } else {
@@ -586,8 +618,13 @@ pub fn save_workspace_incremental_with_options(
             document,
         )
     };
-    let (written, deleted, conflicts) =
-        save_delta_files_with_cas(workspace_dir, &mut snapshot, &delta, force_paths, &document)?;
+    let (written, deleted, conflicts) = save_delta_files_with_cas(
+        workspace_dir,
+        &mut snapshot,
+        &delta,
+        &SavePolicy::force_only(force_paths.clone()),
+        &document,
+    )?;
     Ok(IncrementalSaveReport {
         written,
         deleted,

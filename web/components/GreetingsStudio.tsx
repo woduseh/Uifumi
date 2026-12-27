@@ -2,17 +2,24 @@ import { ArrowDown, ArrowUp, GripVertical, Maximize2, Plus, Trash2 } from 'lucid
 import { useMemo, useState } from 'react';
 import { useResizablePane } from '../hooks/useResizablePane';
 import { filterFindingsForFile } from '../lib/cm-diagnostics';
-import { remapSelectedIndex, reorderList } from '../lib/reorder';
-import type { DiagnosticFinding, FocusRequest, VarLocation, WorkspaceDocument } from '../lib/types';
+import { reorderList } from '../lib/reorder';
+import type {
+  DiagnosticFinding,
+  FocusRequest,
+  GreetingItem,
+  VarLocation,
+  WorkspaceDocument,
+} from '../lib/types';
 import { CodeEditor } from './CodeEditor';
 import { ResizeHandle } from './ResizeHandle';
 
 interface GreetingsStudioProps {
   doc: WorkspaceDocument;
   selectedIdx: number;
+  selectedKey?: string;
   focusRequest?: FocusRequest | null;
   findings?: DiagnosticFinding[];
-  onSelectIdx: (idx: number) => void;
+  onSelect: (item?: GreetingItem) => void;
   onOpenFullscreenPreview: (idx: number) => void;
   onChange: (updater: (prev: WorkspaceDocument) => WorkspaceDocument) => void;
   varReferences?: Record<string, VarLocation[]>;
@@ -23,9 +30,10 @@ interface GreetingsStudioProps {
 export function GreetingsStudio({
   doc,
   selectedIdx,
+  selectedKey,
   focusRequest,
   findings,
-  onSelectIdx,
+  onSelect,
   onOpenFullscreenPreview,
   onChange,
   varReferences,
@@ -58,7 +66,7 @@ export function GreetingsStudio({
       ...prev,
       greetings: [...prev.greetings, item],
     }));
-    onSelectIdx(nextIdx);
+    onSelect(item);
   };
 
   const moveGreeting = (idx: number, delta: -1 | 1) => {
@@ -70,8 +78,6 @@ export function GreetingsStudio({
       copy.splice(target, 0, item);
       return { ...prev, greetings: copy };
     });
-    if (safeIdx === idx) onSelectIdx(target);
-    else if (safeIdx === target) onSelectIdx(idx);
   };
 
   const handleDropGreeting = (targetIndex: number, pos: 'before' | 'after') => {
@@ -80,11 +86,8 @@ export function GreetingsStudio({
       setDropTarget(null);
       return;
     }
-    const { next, insertedIndex } = reorderList(doc.greetings, dragIdx, targetIndex, pos);
+    const { next } = reorderList(doc.greetings, dragIdx, targetIndex, pos);
     onChange((prev) => ({ ...prev, greetings: next }));
-    if (safeIdx >= 0) {
-      onSelectIdx(remapSelectedIndex(safeIdx, dragIdx, insertedIndex));
-    }
     setDragIdx(null);
     setDropTarget(null);
   };
@@ -92,16 +95,11 @@ export function GreetingsStudio({
   const removeGreeting = (idx: number) => {
     const removed = doc.greetings[idx];
     if (!removed) return;
-    const nextLen = doc.greetings.length - 1;
     onChange((prev) => ({
       ...prev,
       greetings: prev.greetings.filter((_, i) => i !== idx),
     }));
-    if (safeIdx === idx) {
-      onSelectIdx(nextLen > 0 ? Math.min(idx, nextLen - 1) : -1);
-    } else if (safeIdx > idx) {
-      onSelectIdx(safeIdx - 1);
-    }
+    if (safeIdx === idx) onSelect(doc.greetings[idx + 1] ?? doc.greetings[idx - 1]);
     const label = removed.title || `인사말 #${idx + 2}`;
     onNotifyUndo?.(`'${label}'을(를) 삭제했습니다.`, () => {
       onChange((prev) => {
@@ -109,14 +107,14 @@ export function GreetingsStudio({
         copy.splice(Math.min(idx, copy.length), 0, removed);
         return { ...prev, greetings: copy };
       });
-      onSelectIdx(idx);
+      onSelect(removed);
     });
   };
 
   const activeAlt = safeIdx >= 0 ? doc.greetings[safeIdx] : null;
   const activeFile = activeAlt ? activeAlt.file_path : 'first-message.md';
   const editorKey = activeAlt
-    ? `${doc.workspace_dir}:greeting:${activeAlt.id || activeAlt.file_path}`
+    ? `${doc.workspace_dir}:greeting:${selectedKey}`
     : `${doc.workspace_dir}:first-message`;
 
   const activeDiags = useMemo(
@@ -148,7 +146,7 @@ export function GreetingsStudio({
           <button
             type="button"
             className={`list-item${safeIdx === -1 ? ' selected' : ''}`}
-            onClick={() => onSelectIdx(-1)}
+            onClick={() => onSelect()}
           >
             <div className="list-item-main">
               <span className="list-item-title">첫 메시지 (기본)</span>
@@ -165,10 +163,10 @@ export function GreetingsStudio({
                 : '';
             return (
               <div
-                key={g.id || g.file_path || `greeting-${idx}`}
+                key={g.file_path || g.id}
                 draggable
                 className={`list-item${safeIdx === idx ? ' selected' : ''}${dragIdx === idx ? ' dragging' : ''}${dropClass}`}
-                onClick={() => onSelectIdx(idx)}
+                onClick={() => onSelect(g)}
                 onDragStart={(e) => {
                   setDragIdx(idx);
                   e.dataTransfer.effectAllowed = 'move';
@@ -200,7 +198,7 @@ export function GreetingsStudio({
                   aria-current={safeIdx === idx ? 'true' : undefined}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onSelectIdx(idx);
+                    onSelect(g);
                   }}
                 >
                   <span className="list-item-title">
@@ -281,14 +279,11 @@ export function GreetingsStudio({
                 value={activeAlt.title ?? ''}
                 placeholder={`대체 인사말 ${safeIdx + 1}`}
                 onChange={(e) => {
-                  const targetId = activeAlt.id;
                   const nextTitle = e.target.value;
                   onChange((prev) => ({
                     ...prev,
                     greetings: prev.greetings.map((item, i) =>
-                      (targetId ? item.id === targetId : i === safeIdx)
-                        ? { ...item, title: nextTitle }
-                        : item,
+                      i === safeIdx ? { ...item, title: nextTitle } : item,
                     ),
                   }));
                 }}
@@ -302,13 +297,10 @@ export function GreetingsStudio({
           value={activeAlt ? activeAlt.content : doc.first_message}
           onChange={(val) => {
             if (activeAlt) {
-              const targetId = activeAlt.id;
               onChange((prev) => ({
                 ...prev,
                 greetings: prev.greetings.map((item, i) =>
-                  (targetId ? item.id === targetId : i === safeIdx)
-                    ? { ...item, content: val }
-                    : item,
+                  i === safeIdx ? { ...item, content: val } : item,
                 ),
               }));
             } else {

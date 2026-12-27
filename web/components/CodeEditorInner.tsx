@@ -5,6 +5,7 @@ import { bracketMatching, indentOnInput, syntaxHighlighting } from '@codemirror/
 import { searchKeymap } from '@codemirror/search';
 import {
   Annotation,
+  type ChangeSet,
   Compartment,
   EditorState,
   type Extension,
@@ -41,6 +42,72 @@ export interface CodeEditorProps {
 }
 
 const externalSyncAnnotation = Annotation.define<boolean>();
+
+function changedSpan(current: string, next: string, offset = 0) {
+  let from = 0;
+  while (from < current.length && current[from] === next[from]) from++;
+  let to = current.length;
+  let end = next.length;
+  while (to > from && end > from && current[to - 1] === next[end - 1]) {
+    to--;
+    end--;
+  }
+  return { from: offset + from, to: offset + to, insert: next.slice(from, end) };
+}
+
+function preserveScroll(view: EditorView, changes: ChangeSet, head: number) {
+  if (view.scrollDOM.scrollTop || view.scrollDOM.scrollLeft) {
+    return view.scrollSnapshot().map(changes);
+  }
+  // Sheet editors grow with their contents. Keep the focused line at its
+  // visible offset in the outer sheet, even when a diagnosis arrives before
+  // CodeMirror gets to measure the new document.
+  const sheet = view.hasFocus && view.dom.closest<HTMLElement>('.sheet-scroll');
+  if (!sheet) return;
+  const bounds = sheet.getBoundingClientRect();
+  const caret = view.coordsAtPos(view.state.selection.main.head);
+  if (caret && caret.top >= bounds.top && caret.bottom <= bounds.bottom) {
+    return EditorView.scrollIntoView(head, { y: 'start', yMargin: caret.top - bounds.top });
+  }
+}
+
+function syncEditorText(view: EditorView, value: string) {
+  const { state } = view;
+  const current = state.doc.toString();
+  const next = value.replace(/\r\n?/g, '\n');
+  if (current === next) return;
+  const range = state.selection.main;
+  const span = changedSpan(current, next);
+  let edits = [span];
+  // When both ends change, leave the active lines and their undo history
+  // untouched if we can still locate them unambiguously.
+  if (span.from <= range.from && span.to >= range.to) {
+    const start = state.doc.lineAt(range.from).from;
+    const end = state.doc.lineAt(range.to).to;
+    const text = current.slice(start, end);
+    const at = text ? next.indexOf(text) : -1;
+    if (
+      at >= 0 &&
+      next.lastIndexOf(text) === at &&
+      current.indexOf(text) === current.lastIndexOf(text)
+    ) {
+      edits = [
+        changedSpan(current.slice(0, start), next.slice(0, at)),
+        changedSpan(current.slice(end), next.slice(at + text.length), end),
+      ];
+    }
+  }
+  const changes = state.changes(edits);
+  const mapped = range.map(changes);
+  view.dispatch({
+    changes,
+    // If a replacement swallowed the selection, mapping its endpoints
+    // independently can invert the range and break the next keystroke.
+    selection: mapped.from > mapped.to ? { anchor: mapped.from } : undefined,
+    effects: mapped.from <= mapped.to ? preserveScroll(view, changes, mapped.head) : undefined,
+    annotations: [Transaction.addToHistory.of(false), externalSyncAnnotation.of(true)],
+  });
+}
 
 const CBS_SNIPPETS: Array<{ label: string; snippet: string }> = [
   { label: '#when', snippet: '{{#when::조건}}\n내용\n{{:else}}\n대체\n{{/}}' },
@@ -113,7 +180,6 @@ function EditorSurface({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const initialValueRef = useRef(value);
   const lastEmittedRef = useRef<string | null>(value);
-  const initialDiagsRef = useRef(diagnostics);
   const placeholderRef = useRef(placeholderText);
   const onChangeRef = useRef(onChange);
   const themeCompartmentRef = useRef(new Compartment());
@@ -156,10 +222,6 @@ function EditorSurface({
     const view = new EditorView({ state, parent });
     viewOutRef.current = view;
 
-    if (initialDiagsRef.current && initialDiagsRef.current.length > 0) {
-      view.dispatch({ effects: setDiagnosticsEffect.of(initialDiagsRef.current) });
-    }
-
     const observer = new MutationObserver(() => {
       view.dispatch({
         effects: themeCompartmentRef.current.reconfigure(
@@ -183,16 +245,8 @@ function EditorSurface({
     const view = viewOutRef.current;
     if (!view) return;
     if (lastEmittedRef.current === value) return;
-    const current = view.state.doc.toString();
-    if (current !== value) {
-      lastEmittedRef.current = value;
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: value },
-        annotations: [Transaction.addToHistory.of(false), externalSyncAnnotation.of(true)],
-      });
-    } else {
-      lastEmittedRef.current = value;
-    }
+    lastEmittedRef.current = value;
+    syncEditorText(view, value);
   }, [value, viewOutRef]);
 
   useEffect(() => {
