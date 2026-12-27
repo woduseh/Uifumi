@@ -11,7 +11,7 @@ use uifumi_core::{
     codec_charx::{build_charx_bytes, CharxArchive, CharxAsset},
     codec_risum::build_risum,
     diagnose::{diagnose_document, diagnose_document_incremental, IncrementalDiagnosisCache},
-    doctor::unpack_and_verify_fast,
+    doctor::{unpack_and_verify_fast, verify_archive_roundtrip},
     simulate::{simulate_document, SimulateRequest},
     uimori::compute_workspace_asset_hashes_with_cache,
     workspace::{load_workspace, pack_from_dir, unpack_to_dir},
@@ -233,6 +233,18 @@ fn main() {
         fs::metadata(&charx_src).unwrap().len() as f64 / (1024.0 * 1024.0),
         fs::metadata(&risum_src).unwrap().len() as f64 / (1024.0 * 1024.0),
     );
+
+    // Include the actual doctor path, which also reopens the rebuilt archive.
+    for (kind, path, count) in [("charx", &charx_src, 200), ("risum", &risum_src, 128)] {
+        let t = Instant::now();
+        let report = verify_archive_roundtrip(path).expect("doctor");
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.asset_count, count);
+        println!(
+            "{kind}_doctor ({count} assets): {:>8.2} ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 
     let t = Instant::now();
     let _ = unpack_to_dir(&charx_src, &charx_ws1).expect("charx unpack");

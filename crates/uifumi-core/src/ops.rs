@@ -9,28 +9,28 @@ use crate::{
     cbs::Severity,
     codec_charx::sanitize_rel_path,
     diagnose::{
-        diagnose_workspace, diagnose_workspaces_parallel, discover_workspaces, parallel_map,
-        DiagnosisReport,
+        diagnose_loaded_workspace, diagnose_workspace, diagnose_workspaces_parallel,
+        discover_workspaces, parallel_map, DiagnosisReport,
     },
     diff::diff_targets,
     doctor::{
-        unpack_and_verify_fast, verify_archive_roundtrip, verify_targets_roundtrip_parallel,
-        verify_workspace_roundtrip,
+        unpack_and_verify_fast, verify_archive_roundtrip, verify_loaded_workspace,
+        verify_targets_roundtrip_parallel, verify_workspace_roundtrip,
     },
     refactor::{rename_variable_in_doc_scoped, RenameScope},
     simulate::{
-        simulate_single_regex, simulate_workspace, simulate_workspace_batch, SimChatMessage,
-        SimulateCaseOverride, SimulateRequest, SimulateResult,
+        simulate_document, simulate_single_regex, simulate_workspace, simulate_workspace_batch,
+        SimChatMessage, SimulateCaseOverride, SimulateRequest, SimulateResult,
     },
     store::notify_studio_workspace_changed,
-    test_runner::{discover_test_suites, run_workspace_tests, TestScenario},
+    test_runner::{discover_test_suites, run_document_tests, run_workspace_tests, TestScenario},
     uimori::{
         get_uimori_link, list_uimori_library, preview_push_to_uimori, pull_from_uimori,
         push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
     workspace::{
-        init_workspace, load_workspace, pack_from_dir, pack_to_bytes, summarize, unpack_to_dir,
-        ArtifactKind, RegexItem,
+        init_workspace, load_workspace, load_workspace_with_raw, pack_from_dir, preview_pack,
+        summarize, unpack_to_dir, ArtifactKind, RegexItem,
     },
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -671,6 +671,21 @@ pub struct PackOpRequest {
     pub dry_run: bool,
 }
 
+fn pack_one(workspace: &Path, output: &Path, dry_run: bool) -> Result<Value, String> {
+    if dry_run {
+        let (summary, byte_size) = preview_pack(workspace).map_err(|e| e.to_string())?;
+        return Ok(json!({
+            "dry_run": true,
+            "kind": summary.kind,
+            "workspace_dir": workspace.display().to_string(),
+            "output_path": output.display().to_string(),
+            "byte_size": byte_size,
+        }));
+    }
+    let report = pack_from_dir(workspace, output).map_err(|e| e.to_string())?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
 pub fn execute_pack_op(req: PackOpRequest) -> Result<Value, String> {
     execute_pack_op_with_auth(req, default_resolve_auth)
 }
@@ -699,52 +714,27 @@ where
                 let mut succeeded = 0usize;
                 let mut failed = 0usize;
                 for (ws, dst) in pairs {
-                    if req.dry_run {
-                        match pack_to_bytes(&ws) {
-                            Ok((_, kind, bytes)) => {
-                                succeeded += 1;
-                                results.push(json!({
-                                    "ok": true,
-                                    "dry_run": true,
-                                    "kind": kind,
-                                    "workspace_dir": ws.display().to_string(),
-                                    "output_path": dst.display().to_string(),
-                                    "byte_size": bytes.len()
-                                }));
-                            }
-                            Err(err) => {
-                                failed += 1;
-                                results.push(json!({
-                                    "ok": false,
-                                    "dry_run": true,
-                                    "workspace_dir": ws.display().to_string(),
-                                    "output_path": dst.display().to_string(),
-                                    "error": err.to_string()
-                                }));
-                            }
-                        }
-                        continue;
-                    }
-                    match pack_from_dir(&ws, &dst) {
-                        Ok(report) => {
+                    let mut item = match pack_one(&ws, &dst, req.dry_run) {
+                        Ok(mut report) => {
                             succeeded += 1;
-                            let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("ok".into(), Value::Bool(true));
-                                obj.insert("workspace_dir".into(), json!(ws.display().to_string()));
-                            }
-                            results.push(val);
+                            report["ok"] = Value::Bool(true);
+                            report
                         }
-                        Err(err) => {
+                        Err(error) => {
                             failed += 1;
-                            results.push(json!({
+                            let mut report = json!({
                                 "ok": false,
-                                "workspace_dir": ws.display().to_string(),
                                 "output_path": dst.display().to_string(),
-                                "error": err.to_string()
-                            }));
+                                "error": error
+                            });
+                            if req.dry_run {
+                                report["dry_run"] = Value::Bool(true);
+                            }
+                            report
                         }
-                    }
+                    };
+                    item["workspace_dir"] = json!(ws.display().to_string());
+                    results.push(item);
                 }
                 Ok(json!({
                     "ok": failed == 0,
@@ -755,20 +745,15 @@ where
                     "items": results
                 }))
             } else {
-                let ws = Path::new(require_non_empty(req.workspace_dir.as_deref(), "workspace_dir")?);
-                let dst = Path::new(require_non_empty(req.output_path.as_deref(), "output_path")?);
-                if req.dry_run {
-                    let (_, kind, bytes) = pack_to_bytes(ws).map_err(|e| e.to_string())?;
-                    return Ok(json!({
-                        "dry_run": true,
-                        "kind": kind,
-                        "workspace_dir": ws.display().to_string(),
-                        "output_path": dst.display().to_string(),
-                        "byte_size": bytes.len()
-                    }));
-                }
-                let out = pack_from_dir(ws, dst).map_err(|e| e.to_string())?;
-                serde_json::to_value(out).map_err(|e| e.to_string())
+                let ws = Path::new(require_non_empty(
+                    req.workspace_dir.as_deref(),
+                    "workspace_dir",
+                )?);
+                let dst = Path::new(require_non_empty(
+                    req.output_path.as_deref(),
+                    "output_path",
+                )?);
+                pack_one(ws, dst, req.dry_run)
             }
         }
         "uimori_push" => {
@@ -1279,17 +1264,23 @@ fn audit_single_workspace(
     run_lua: bool,
     warning_limit: usize,
 ) -> Value {
-    let doctor_res = verify_workspace_roundtrip(dir);
-    let diag_res = diagnose_workspace(dir);
+    let loaded = load_workspace_with_raw(dir);
+    // Keep per-stage failures in the CLI/MCP report even if the shared load failed.
+    let snapshot = || loaded.as_ref().map_err(ToString::to_string);
+    let doctor_res = snapshot()
+        .and_then(|(doc, raw)| verify_loaded_workspace(dir, doc, raw).map_err(|e| e.to_string()));
+    let diag_res = snapshot().map(|(doc, _)| diagnose_loaded_workspace(dir, doc));
     let sim_req = SimulateRequest {
         message: message.to_string(),
         run_lua,
         ..Default::default()
     };
-    let sim_res = simulate_workspace(dir, &sim_req);
+    let sim_res = snapshot().map(|(doc, _)| simulate_document(doc, &sim_req));
     let tests_dir = dir.join(".uifumi").join("tests");
     let tests_res = if tests_dir.is_dir() {
-        Some(run_workspace_tests(dir, None, None))
+        Some(snapshot().and_then(|(doc, _)| {
+            run_document_tests(doc, dir, None, None).map_err(|e| e.to_string())
+        }))
     } else {
         None
     };

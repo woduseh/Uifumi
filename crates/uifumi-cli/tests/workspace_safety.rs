@@ -17,6 +17,39 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_uifumi"))
 }
 
+#[test]
+fn doctor_keeps_batch_order_json_and_failure_status_for_a_damaged_archive() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().join("work");
+    let good = root.path().join("good.charx");
+    let bad = root.path().join("bad.charx");
+    init_workspace(&ws, ArtifactKind::Charx, "Archive").unwrap();
+    uifumi_core::workspace::pack_from_dir(&ws, &good).unwrap();
+    let bytes = fs::read(&good).unwrap();
+    fs::write(&bad, &bytes[..bytes.len() / 2]).unwrap();
+
+    let check = cli()
+        .args(["doctor", "--json"])
+        .args([&good, &bad, &ws])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1));
+    let results: Vec<Value> = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["source_label"], json!(good));
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["source_label"], json!(bad));
+    assert_eq!(results[1]["ok"], false);
+    assert!(results[1]["error"].is_string());
+    assert_eq!(results[2]["ok"], true);
+    assert!(results[2]["source_label"]
+        .as_str()
+        .unwrap()
+        .ends_with("(Archive.charx)"));
+    assert_eq!(fs::read(good).unwrap(), bytes);
+    assert_eq!(fs::read(bad).unwrap(), &bytes[..bytes.len() / 2]);
+}
+
 fn link(dir: &Path, url: String, kind: &str) {
     save_uimori_link(
         dir,

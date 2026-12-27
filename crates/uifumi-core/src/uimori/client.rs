@@ -47,21 +47,23 @@ pub(super) fn validate_path_segment(id: &str, label: &str) -> Result<()> {
 }
 
 
-pub(super) struct HttpBytesResponse {
+pub(super) struct HttpResponse<B> {
     pub(super) status: u16,
-    pub(super) body: Vec<u8>,
+    pub(super) body: B,
     pub(super) headers: BTreeMap<String, String>,
 }
+
+pub(super) type HttpBytesResponse = HttpResponse<Vec<u8>>;
 
 pub(super) struct UimoriClient {
     agent: Agent,
     pub(super) base: String,
-    pub(super) origin: String,
+    origin: String,
     cookies: BTreeMap<String, String>,
     owns_session: bool,
 }
 
-pub(super) fn build_uimori_agent() -> Agent {
+fn build_uimori_agent() -> Agent {
     let tls_config = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)
@@ -89,6 +91,17 @@ impl UimoriClient {
         })
     }
 
+    /// Workers share the connection pool. Only the original client owns logout.
+    pub(super) fn upload_worker(&self) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            base: self.base.clone(),
+            origin: self.origin.clone(),
+            cookies: self.cookies.clone(),
+            owns_session: false,
+        }
+    }
+
     fn capture_cookie(&mut self, resp: &ureq::http::Response<ureq::Body>) {
         for val in resp.headers().get_all("set-cookie") {
             if let Ok(s) = val.to_str() {
@@ -104,7 +117,7 @@ impl UimoriClient {
         }
     }
 
-    pub(super) fn cookie_header(&self) -> Option<String> {
+    fn cookie_header(&self) -> Option<String> {
         if self.cookies.is_empty() {
             return None;
         }
@@ -117,9 +130,7 @@ impl UimoriClient {
         )
     }
 
-    pub(super) fn collect_headers(
-        resp: &ureq::http::Response<ureq::Body>,
-    ) -> BTreeMap<String, String> {
+    fn collect_headers(resp: &ureq::http::Response<ureq::Body>) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         for (name, val) in resp.headers() {
             if let Ok(s) = val.to_str() {
@@ -130,6 +141,14 @@ impl UimoriClient {
     }
 
     pub(super) fn get_bytes(&mut self, path: &str) -> Result<HttpBytesResponse> {
+        self.get_into(path, Vec::new())
+    }
+
+    pub(super) fn get_into<W: std::io::Write>(
+        &mut self,
+        path: &str,
+        mut body: W,
+    ) -> Result<HttpResponse<W>> {
         let url = format!("{}{path}", self.base);
         let mut req = self.agent.get(&url).header("Origin", &self.origin);
         if let Some(cookie) = self.cookie_header() {
@@ -141,13 +160,11 @@ impl UimoriClient {
         self.capture_cookie(&resp);
         let status = resp.status().as_u16();
         let headers = Self::collect_headers(&resp);
-        let body = resp
-            .into_body()
-            .with_config()
-            .limit(1024 * 1024 * 1024)
-            .read_to_vec()
+        let mut response = resp.into_body();
+        let mut reader = response.with_config().limit(1024 * 1024 * 1024).reader();
+        std::io::copy(&mut reader, &mut body)
             .map_err(|e| UifumiError::Format(format!("Uimori 응답 읽기 실패 ({url}): {e}")))?;
-        Ok(HttpBytesResponse {
+        Ok(HttpResponse {
             status,
             body,
             headers,
@@ -158,7 +175,7 @@ impl UimoriClient {
         &mut self,
         path: &str,
         content_type: &str,
-        payload: &[u8],
+        payload: impl ureq::AsSendBody,
     ) -> Result<HttpBytesResponse> {
         let url = format!("{}{path}", self.base);
         let mut req = self

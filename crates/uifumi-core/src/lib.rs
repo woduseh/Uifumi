@@ -1,3 +1,4 @@
+mod archive_io;
 pub mod assets;
 pub mod cbs;
 pub mod codec_charx;

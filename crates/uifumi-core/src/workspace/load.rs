@@ -8,8 +8,8 @@ use crate::{
             default_onboarding_mode, ArtifactKind, AssetEntry, CharacterOnboarding, GreetingItem,
             GreetingOrderFile, LoreFolderRecord, LoreFrontmatter, LoreOrderFile, LorebookItem,
             LuaOrderFile, LuaTriggerItem, ManifestFile, OnboardingConfigFile, PromptBlockItem,
-            PromptFrontmatter, RegexFile, RegexItem, SimpleOrderFile, WorkspaceDocument,
-            WorkspaceManifest, WORKSPACE_FORMAT_VERSION,
+            PromptFrontmatter, RawSidecar, RegexFile, RegexItem, SimpleOrderFile,
+            WorkspaceDocument, WorkspaceManifest, WORKSPACE_FORMAT_VERSION,
         },
         slug::is_legacy_numbered_stem,
     },
@@ -51,6 +51,12 @@ fn read_optional_yaml<T: DeserializeOwned + Default>(path: &Path, rel_path: &str
 }
 
 pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
+    load_workspace_with_raw(workspace_dir).map(|(doc, _)| doc)
+}
+
+pub(crate) fn load_workspace_with_raw(
+    workspace_dir: &Path,
+) -> Result<(WorkspaceDocument, RawSidecar)> {
     let manifest_path = workspace_dir.join("uifumi.yaml");
     if !manifest_path.exists() {
         return Err(UifumiError::Format(format!(
@@ -139,7 +145,7 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
         None
     };
 
-    Ok(WorkspaceDocument {
+    let doc = WorkspaceDocument {
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
         kind,
         manifest,
@@ -161,7 +167,8 @@ pub fn load_workspace(workspace_dir: &Path) -> Result<WorkspaceDocument> {
         trigger_scripts,
         prompts,
         assets,
-    })
+    };
+    Ok((doc, raw))
 }
 
 pub fn reload_workspace_paths(
@@ -970,8 +977,6 @@ fn load_prompts_dir(workspace_dir: &Path) -> Result<Vec<PromptBlockItem>> {
     Ok(out)
 }
 
-const MAX_ASSET_WALK_DEPTH: usize = 32;
-
 pub fn scan_assets(workspace_dir: &Path) -> Result<Vec<AssetEntry>> {
     let raw = load_raw_sidecar(workspace_dir)?;
     scan_assets_with_card(workspace_dir, raw.card.as_ref().and_then(|c| c.get("data")))
@@ -979,11 +984,10 @@ pub fn scan_assets(workspace_dir: &Path) -> Result<Vec<AssetEntry>> {
 
 fn scan_assets_with_card(workspace_dir: &Path, card: Option<&Value>) -> Result<Vec<AssetEntry>> {
     let assets_dir = workspace_dir.join("assets");
-    if !assets_dir.exists() {
+    if !assets_dir.try_exists()? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    collect_assets_recursive(workspace_dir, &assets_dir, 0, &mut out)?;
+    let mut out = collect_assets(workspace_dir, &assets_dir)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     if let Some(bindings) = card.and_then(|c| c.get("assets")).and_then(Value::as_array) {
         for binding in bindings {
@@ -1004,49 +1008,47 @@ fn scan_assets_with_card(workspace_dir: &Path, card: Option<&Value>) -> Result<V
     Ok(out)
 }
 
-fn collect_assets_recursive(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<AssetEntry>,
-) -> Result<()> {
-    if depth > MAX_ASSET_WALK_DEPTH {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if ft.is_dir() {
-            collect_assets_recursive(root, &path, depth + 1, out)?;
-        } else if ft.is_file() {
-            let Ok(stripped) = path.strip_prefix(root) else {
+// The sorted scan also drives the RISUM payload plan. Keep nested files
+// without recursing on the stack or following directory symlinks.
+fn collect_assets(root: &Path, dir: &Path) -> Result<Vec<AssetEntry>> {
+    let mut out = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
                 continue;
-            };
-            let rel = normalize_zip_path(&stripped.to_string_lossy());
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let size_bytes = entry.metadata()?.len();
-            out.push(AssetEntry {
-                aliases: Vec::new(),
-                is_icon: rel.starts_with("assets/icon/"),
-                path: rel,
-                name,
-                ext,
-                size_bytes,
-            });
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                pending.push(path);
+            } else if ft.is_file() {
+                let Ok(stripped) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let rel = normalize_zip_path(&stripped.to_string_lossy());
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let size_bytes = entry.metadata()?.len();
+                out.push(AssetEntry {
+                    aliases: Vec::new(),
+                    is_icon: rel.starts_with("assets/icon/"),
+                    path: rel,
+                    name,
+                    ext,
+                    size_bytes,
+                });
+            }
         }
     }
-    Ok(())
+    Ok(out)
 }

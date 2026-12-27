@@ -1,12 +1,11 @@
 use crate::{
+    archive_io::{ArchiveFile, Extraction},
     codec_charx::{
-        ccv3_lore_to_risu, detect_magic_ext, extract_charx_file_streaming, normalize_zip_path,
-        parse_charx_bytes, parse_json_card, parse_png_card, sanitize_rel_path, CharxArchive,
-        CharxAsset, StreamedCharxMeta,
+        ccv3_lore_to_risu, detect_magic_ext, extract_charx_stream, normalize_zip_path,
+        parse_json_card, parse_png_card, sanitize_rel_path, CharxArchive, CharxAsset,
+        StreamedCharxMeta,
     },
-    codec_risum::{
-        extract_risum_asset_streaming, inspect_risum_file, parse_risum, peek_risum_asset_magic,
-    },
+    codec_risum::{hash_risum_asset, inspect_risum_reader, peek_risum_magic},
     codec_risup::{parse_risup, RisupArchive, RisupCompressionMode},
     diagnose::parallel_map,
     workspace::{
@@ -31,6 +30,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
+    io::{Cursor, Read, Seek},
     path::Path,
 };
 use uuid::Uuid;
@@ -154,17 +154,16 @@ pub fn unpack_bytes_to_dir(
     super::require_empty_target(target_dir)?;
     let lower_ext = ext.trim_start_matches('.').to_ascii_lowercase();
     match lower_ext.as_str() {
-        "charx" | "png" | "json" => {
-            let archive = match lower_ext.as_str() {
-                "png" => parse_png_card(bytes)?,
-                "json" => parse_json_card(bytes)?,
-                _ => parse_charx_bytes(bytes)?,
+        "charx" | "risum" => {
+            unpack_stream(&lower_ext, Cursor::new(bytes), target_dir, fallback_name)
+        }
+        "png" | "json" => {
+            let archive = if lower_ext == "png" {
+                parse_png_card(bytes)?
+            } else {
+                parse_json_card(bytes)?
             };
             unpack_charx_archive(archive, target_dir, fallback_name)
-        }
-        "risum" => {
-            let archive = parse_risum(bytes)?;
-            unpack_risum_archive(archive.module_json, archive.assets, target_dir, fallback_name)
         }
         "risup" => {
             let archive = parse_risup(bytes)?;
@@ -188,31 +187,62 @@ pub fn unpack_to_dir(source_file: &Path, target_dir: &Path) -> Result<WorkspaceS
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("workspace");
-    match ext.as_str() {
-        "charx" => {
-            let (summary, _) =
-                unpack_charx_file_streaming(source_file, target_dir, fallback_name)?;
-            Ok(summary)
+    if matches!(ext.as_str(), "charx" | "risum") {
+        let source = ArchiveFile::open(source_file)?;
+        unpack_stream(&ext, source.cursor(), target_dir, fallback_name)
+    } else {
+        unpack_bytes_to_dir(&ext, fallback_name, &fs::read(source_file)?, target_dir)
+    }
+}
+
+pub(crate) fn unpack_spool_to_dir(
+    ext: &str,
+    fallback_name: &str,
+    mut archive: tempfile::SpooledTempFile,
+    target_dir: &Path,
+) -> Result<WorkspaceSummary> {
+    super::require_empty_target(target_dir)?;
+    archive.rewind()?;
+    match archive.into_inner() {
+        tempfile::SpooledData::InMemory(bytes) => {
+            unpack_bytes_to_dir(ext, fallback_name, bytes.get_ref(), target_dir)
         }
-        "risum" => {
-            let (summary, _, _) =
-                unpack_risum_file_streaming(source_file, target_dir, fallback_name)?;
-            Ok(summary)
+        tempfile::SpooledData::OnDisk(file) if matches!(ext, "charx" | "risum") => {
+            let source = ArchiveFile::from_file(file)?;
+            unpack_stream(ext, source.cursor(), target_dir, fallback_name)
         }
-        _ => {
-            let bytes = fs::read(source_file)?;
-            unpack_bytes_to_dir(&ext, fallback_name, &bytes, target_dir)
+        tempfile::SpooledData::OnDisk(mut file) => {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            unpack_bytes_to_dir(ext, fallback_name, &bytes, target_dir)
         }
     }
 }
 
-pub(crate) fn unpack_charx_file_streaming(
-    source_file: &Path,
+fn unpack_stream(
+    ext: &str,
+    reader: impl Read + Seek + Clone + Send + Sync,
     target_dir: &Path,
     fallback_name: &str,
+) -> Result<WorkspaceSummary> {
+    let target = Extraction::Workspace(target_dir);
+    match ext {
+        "charx" => Ok(unpack_charx_streaming(reader, target, fallback_name)?.0),
+        "risum" => Ok(unpack_risum_streaming(reader, target, fallback_name)?.0),
+        _ => Err(UifumiError::Format(format!(
+            "지원하지 않는 파일 형식입니다: .{ext}"
+        ))),
+    }
+}
+
+pub(crate) fn unpack_charx_streaming(
+    reader: impl Read + Seek + Clone + Send,
+    target: Extraction<'_>,
+    fallback_name: &str,
 ) -> Result<(WorkspaceSummary, StreamedCharxMeta)> {
+    let target_dir = target.path();
     fs::create_dir_all(target_dir)?;
-    let meta = extract_charx_file_streaming(source_file, target_dir)?;
+    let meta = target.stage_assets(|stage| extract_charx_stream(reader, stage))?;
     let summary = unpack_charx_metadata(
         &meta.card,
         meta.module_json.as_ref(),
@@ -488,33 +518,25 @@ pub(crate) fn unpack_charx_archive(
     )
 }
 
-pub(crate) fn unpack_risum_file_streaming(
-    source_file: &Path,
-    target_dir: &Path,
+pub(crate) fn unpack_risum_streaming(
+    reader: impl Read + Seek + Clone + Sync,
+    target: Extraction<'_>,
     fallback_name: &str,
 ) -> Result<(WorkspaceSummary, Value, BTreeMap<String, String>)> {
+    let target_dir = target.path();
     fs::create_dir_all(target_dir)?;
-    let layout = inspect_risum_file(source_file)?;
-    let mod_obj = layout
+    let layout = inspect_risum_reader(reader.clone())?;
+    let tuples = layout
         .module_json
         .get("module")
         .unwrap_or(&layout.module_json)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    let tuples = mod_obj
         .get("assets")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
 
     let mut risum_asset_map = Vec::with_capacity(layout.asset_spans.len());
     let mut jobs: Vec<(usize, u64, u32, String)> = Vec::with_capacity(layout.asset_spans.len());
     let mut used_asset_paths = HashSet::new();
-
-    if !layout.asset_spans.is_empty() {
-        fs::create_dir_all(target_dir.join("assets"))?;
-    }
 
     for (idx, &(offset, len)) in layout.asset_spans.iter().enumerate() {
         let tuple = tuples.get(idx).and_then(|v| v.as_array());
@@ -536,7 +558,7 @@ pub(crate) fn unpack_risum_file_streaming(
         {
             Some(e) => e,
             None => {
-                let head = peek_risum_asset_magic(source_file, offset, len)?;
+                let head = peek_risum_magic(reader.clone(), offset, len)?;
                 detect_magic_ext(&head[..(len as usize).min(head.len())]).to_string()
             }
         };
@@ -562,19 +584,26 @@ pub(crate) fn unpack_risum_file_streaming(
             name: asset_name,
             uri,
             ext,
+            extra: tuple
+                .and_then(|row| row.get(3..))
+                .unwrap_or_default()
+                .to_vec(),
         });
     }
 
-    let extracted: Vec<Result<(String, String)>> = parallel_map(&jobs, |(idx, offset, len, rel)| {
-        let dst = target_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let hash = extract_risum_asset_streaming(source_file, *offset, *len, &dst)?;
-        Ok((format!("asset[{idx}]"), hash))
-    });
-    let mut asset_hashes = BTreeMap::new();
-    for item in extracted {
-        let (k, h) = item?;
-        asset_hashes.insert(k, h);
-    }
+    let asset_hashes = target.stage_assets(|stage| {
+        if !jobs.is_empty() {
+            fs::create_dir_all(stage.path().join("assets"))?;
+        }
+        parallel_map(&jobs, |(idx, offset, len, rel)| {
+            let hash = stage.write_asset(rel, |out| {
+                hash_risum_asset(reader.clone(), *offset, *len, out)
+            })?;
+            Ok((format!("asset[{idx}]"), hash))
+        })
+        .into_iter()
+        .collect()
+    })?;
 
     let summary = unpack_risum_metadata(
         &layout.module_json,
@@ -699,73 +728,6 @@ fn unpack_risum_metadata(
 
     let report = save_workspace_incremental(target_dir, None, &doc)?;
     Ok(summary_with_asset_count(&report.document, asset_count))
-}
-
-pub(crate) fn unpack_risum_archive(
-    module_json: Value,
-    assets: Vec<Vec<u8>>,
-    target_dir: &Path,
-    fallback_name: &str,
-) -> Result<WorkspaceSummary> {
-    let mod_obj = module_json
-        .get("module")
-        .unwrap_or(&module_json)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-
-    let tuples = mod_obj
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut risum_asset_map = Vec::new();
-    let mut used_asset_paths = HashSet::new();
-    for (idx, bytes) in assets.iter().enumerate() {
-        let tuple = tuples.get(idx).and_then(|v| v.as_array());
-        let asset_name = tuple
-            .and_then(|t| t.first())
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("asset_{:04}", idx));
-        let uri = tuple
-            .and_then(|t| t.get(1))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let ext = tuple
-            .and_then(|t| t.get(2))
-            .and_then(|v| v.as_str())
-            .and_then(crate::codec_charx::sanitize_ext)
-            .unwrap_or_else(|| detect_magic_ext(bytes).to_string());
-        let slug = sanitize_slug(&asset_name, &format!("asset_{idx:04}"));
-        let fname = assign_stable_filename(
-            "",
-            "assets",
-            &slug,
-            &ext,
-            &format!("a{idx}"),
-            &mut used_asset_paths,
-            false,
-        );
-        let rel = sanitize_rel_path(&format!("assets/{fname}"))?;
-        if !rel.starts_with("assets/") {
-            return Err(UifumiError::Format(format!(
-                "허용되지 않은 에셋 경로입니다: {rel}"
-            )));
-        }
-        write_atomic(&target_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)), bytes)?;
-        risum_asset_map.push(RisumAssetRecord {
-            file_path: rel,
-            name: asset_name,
-            uri,
-            ext,
-        });
-    }
-
-    unpack_risum_metadata(&module_json, risum_asset_map, target_dir, fallback_name)
 }
 
 pub(crate) fn unpack_risup_archive(

@@ -2,10 +2,15 @@ use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path};
 use uifumi_core::{
     codec_charx::parse_charx_bytes,
-    codec_risum::build_risum,
+    codec_risum::{build_risum, parse_risum},
     diff::{diff_targets, DiffStatus},
-    doctor::{unpack_and_verify_fast, verify_archive_roundtrip, verify_unpacked_roundtrip},
-    workspace::{pack_from_dir, pack_to_bytes, read_raw_sidecar, unpack_bytes_to_dir, write_raw_sidecar},
+    doctor::{
+        unpack_and_verify_fast, verify_archive_bytes_roundtrip, verify_archive_roundtrip,
+        verify_unpacked_roundtrip,
+    },
+    workspace::{
+        pack_from_dir, pack_to_bytes, read_raw_sidecar, unpack_bytes_to_dir, write_raw_sidecar,
+    },
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
 
@@ -135,8 +140,161 @@ fn case_collisions_fail_before_either_asset_is_extracted() {
     for error in [
         unpack_bytes_to_dir("charx", "test", &bytes, &ws).unwrap_err(),
         unpack_and_verify_fast(&input, &ws).unwrap_err(),
+        verify_archive_bytes_roundtrip("charx", "test", &bytes).unwrap_err(),
+        verify_archive_roundtrip(&input).unwrap_err(),
     ] {
         assert!(error.to_string().contains("경로 충돌"));
         assert!(!ws.join("assets").exists());
     }
+}
+
+#[test]
+fn doctor_checks_real_zip_payloads_and_preserves_metadata_across_a_prefixed_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("prefixed.CHARX");
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let card = json!({
+        "spec": "chara_card_v3", "spec_version": "3.0",
+        "data": {
+            "name": "prefixed", "description": "", "first_mes": "hello",
+            "assets": [{"type":"other","uri":"embeded://assets/other/sample.webp",
+                        "name":"an alias","ext":"webp","vendor":42}],
+            "extensions":{"risuai":{"onboarding":{"title":"Welcome","vendor":"keep"}}}
+        }
+    });
+    zip.start_file("card.json", opts).unwrap();
+    zip.write_all(&serde_json::to_vec(&card).unwrap()).unwrap();
+    for (name, data) in [
+        ("x_meta/info.json", r#"{"source":17}"#),
+        ("x_meta/raw.json", "{invalid JSON"),
+        ("vendor/readme.txt", "extra"),
+    ] {
+        zip.start_file(name, opts).unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    zip.start_file("assets/other/sample.webp", opts).unwrap();
+    zip.write_all(&vec![17; 5 * 1024 * 1024]).unwrap();
+    // An embedded file can contain a central directory signature of its own.
+    zip.write_all(b"PK\x01\x02").unwrap();
+    zip.write_all(&[0xff; 48]).unwrap();
+    zip.write_all(b"unique-tail").unwrap();
+    // Exercise a ZIP header split across the prefix scanner's buffer boundary.
+    let mut bytes = vec![b'x'; 65534];
+    bytes.extend(zip.finish().unwrap().into_inner());
+    fs::write(&src, &bytes).unwrap();
+    let file_report = verify_archive_roundtrip(&src).unwrap();
+    assert!(file_report.ok, "{file_report:?}");
+    assert_eq!(file_report.asset_count, 3);
+    let byte_report =
+        verify_archive_bytes_roundtrip(".CHARX", &file_report.source_label, &bytes).unwrap();
+    assert_eq!(json!(file_report), json!(byte_report));
+
+    // The ZIP index and sizes are still intact. Only reading to EOF detects the bad CRC.
+    let tail = bytes.windows(11).position(|w| w == b"unique-tail").unwrap();
+    bytes[tail] ^= 1;
+    fs::write(&src, &bytes).unwrap();
+    assert!(verify_archive_roundtrip(&src).is_err());
+    assert!(verify_archive_bytes_roundtrip(".CHARX", "test", &bytes).is_err());
+    let destination = tmp.path().join("incomplete");
+    assert!(unpack_bytes_to_dir("charx", "test", &bytes, &destination).is_err());
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    assert!(unpack_and_verify_fast(&src, &destination).is_err());
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+}
+
+#[test]
+fn standalone_risum_keeps_each_payload_with_its_tuple_and_unknown_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("mixed.risum");
+    let work = tmp.path().join("module");
+    let module = json!({
+        "type": "risuModule", "x-wrapper": {"format": 5},
+        "module": {
+            "name": "Mixed", "id": "test", "description": "", "x-vendor": "v",
+            "assets": [
+                ["Zulu", "asset:z", "png", {"scale": 1.5}, null],
+                ["Alpha", "", "webp"],
+                ["Twin", "asset:x", "png"],
+                ["Twin", "asset:y", "png", {"slot": 4}]
+            ]
+        }
+    });
+    let payloads = vec![vec![9; 12], vec![2; 3], vec![3; 4], vec![4; 4]];
+    let bytes = build_risum(&module, &payloads).unwrap();
+    fs::write(&src, &bytes).unwrap();
+    let (_, _, fast) = unpack_and_verify_fast(&src, &work).unwrap();
+    for report in [
+        fast,
+        verify_archive_bytes_roundtrip("risum", "mixed", &bytes).unwrap(),
+        verify_archive_roundtrip(&src).unwrap(),
+        verify_unpacked_roundtrip(&src, &work).unwrap(),
+    ] {
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.asset_count, 4);
+    }
+
+    let raw = read_raw_sidecar(&work);
+    assert!(raw.risum_asset_map[1].extra.is_empty());
+    assert!(json!(raw.risum_asset_map[1]).get("extra").is_none());
+    let original = parse_risum(&pack_to_bytes(&work).unwrap().2).unwrap();
+    assert_eq!(original.assets, payloads);
+    assert_eq!(
+        original.module_json["module"]["assets"],
+        module["module"]["assets"]
+    );
+    assert_eq!(original.module_json["x-wrapper"], module["x-wrapper"]);
+
+    uifumi_core::assets::rename_workspace_asset(&work, &raw.risum_asset_map[0].file_path, "Bravo")
+        .unwrap();
+    fs::remove_file(work.join(&raw.risum_asset_map[1].file_path)).unwrap();
+    fs::write(work.join("assets/A.png"), [6, 6]).unwrap();
+    let changed = parse_risum(&pack_to_bytes(&work).unwrap().2).unwrap();
+    assert_eq!(
+        changed.assets,
+        [vec![9; 12], vec![3; 4], vec![4; 4], vec![6, 6]]
+    );
+    assert_eq!(
+        changed.module_json["module"]["assets"],
+        json!([
+            ["Bravo", "asset:z", "png", {"scale": 1.5}, null],
+            ["Twin", "asset:x", "png"],
+            ["Twin", "asset:y", "png", {"slot": 4}],
+            ["A", "", "png"]
+        ])
+    );
+    assert!(!verify_unpacked_roundtrip(&src, &work).unwrap().ok);
+    let truncated = &bytes[..bytes.len() - 2];
+    fs::write(&src, truncated).unwrap();
+    assert!(verify_archive_roundtrip(&src).is_err());
+    assert!(verify_archive_bytes_roundtrip("risum", "broken", truncated).is_err());
+}
+
+#[test]
+fn doctor_reports_bindings_dropped_by_repacking_instead_of_comparing_the_workspace_to_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("missing.charx");
+    let mut zip = ZipWriter::new(fs::File::create(&src).unwrap());
+    zip.start_file("card.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(
+        br#"{"spec":"chara_card_v3","spec_version":"3.0","data":{
+        "name":"lost","description":"","first_mes":"","assets":[
+            {"uri":"embeded://assets/missing.png","name":"alias","vendor":"must survive"}
+        ]}}"#,
+    )
+    .unwrap();
+    zip.finish().unwrap();
+    let bytes = fs::read(&src).unwrap();
+    for report in [
+        verify_archive_roundtrip(&src).unwrap(),
+        verify_archive_bytes_roundtrip("charx", "memory", &bytes).unwrap(),
+    ] {
+        assert!(!report.ok);
+        assert!(report
+            .drifts
+            .iter()
+            .any(|d| d.pointer == "/card/data/assets/0"));
+    }
+    assert_eq!(fs::read(&src).unwrap(), bytes);
 }

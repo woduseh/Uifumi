@@ -1,15 +1,17 @@
 use super::{
     client::{parse_json_or_err, UimoriClient},
-    save_uimori_link, AssetStatEntry, UimoriLinkState, UimoriPushResult,
+    save_uimori_link,
+    sync_assets::AssetSnapshot,
+    LinkedWorkspace, UimoriLinkState, UimoriPushResult,
 };
 use crate::{
     codec_risup::strip_sensitive_keys,
     diagnose_rules::{parse_risu_toggles_detailed, RisuToggleControlKind},
-    workspace::{build_risup_doc_value, ArtifactKind, RawSidecar, WorkspaceDocument},
+    workspace::{build_risup_doc_value, ArtifactKind},
     Result, UifumiError,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 pub(super) fn reconcile_risup_values(toggles_text: &str, existing_values: &Value) -> Value {
     let existing_obj = existing_values.as_object();
@@ -45,49 +47,56 @@ pub(super) fn reconcile_risup_values(toggles_text: &str, existing_values: &Value
     Value::Object(next)
 }
 
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sync_preset_in_place(
-    client: &mut UimoriClient,
-    workspace_dir: &Path,
-    doc: &WorkspaceDocument,
-    raw: &RawSidecar,
+pub(super) fn check_preset_target(
     link: &UimoriLinkState,
-    current_hashes: &BTreeMap<String, String>,
-    current_stats: &BTreeMap<String, AssetStatEntry>,
+    existing: &Value,
     expected_revision: Option<i64>,
-) -> Result<Option<UimoriPushResult>> {
-    if link.resource_kind != "prompt-preset" {
-        return Ok(None);
+) -> Result<i64> {
+    if let Some(kind) = super::native_preset_program_kind(existing) {
+        return Err(super::native_preset_unsupported_error(
+            &link.target_id,
+            kind,
+        ));
     }
-    let get_resp = client.get_bytes(&format!("/api/resources/prompt-preset/{}", link.target_id))?;
-    let existing = parse_json_or_err(&get_resp, "프리셋 조회")?;
-    if let Some(kind) = super::native_preset_program_kind(&existing) {
-        return Err(super::native_preset_unsupported_error(&link.target_id, kind));
-    }
-    let revision = super::resolve_sync_revision(&link.target_id, expected_revision, &existing)?;
-    let role = existing
-        .get("role")
-        .and_then(|v| v.as_str())
-        .unwrap_or("main")
-        .to_string();
-    let mut program = existing.get("program").cloned().unwrap_or_else(|| json!({}));
-    let raw_values = existing.get("values").cloned().unwrap_or_else(|| json!({}));
-    let values = reconcile_risup_values(&doc.toggles, &raw_values);
-
-    let mut updated_preset = build_risup_doc_value(doc, raw);
-    strip_sensitive_keys(&mut updated_preset);
-    if let Some(nrp) = program
-        .get_mut("nativeRisuPreset")
-        .and_then(|v| v.as_object_mut())
+    let revision = super::resolve_sync_revision(&link.target_id, expected_revision, existing)?;
+    if !existing
+        .pointer("/program/nativeRisuPreset")
+        .is_some_and(Value::is_object)
     {
-        nrp.insert("preset".into(), updated_preset);
-    } else {
         return Err(UifumiError::Format(format!(
             "서재 프리셋({})에 Risu 프리셋(program.nativeRisuPreset)이 없어 인플레이스 동기화할 수 없습니다. 네이티브 프리셋은 Uimori MCP(resource_read / resource_patch / resource_save)를 사용해 주세요.",
             link.target_id
         )));
     }
+
+    Ok(revision)
+}
+
+pub(super) fn sync_preset_in_place(
+    client: &mut UimoriClient,
+    workspace_dir: &Path,
+    linked: &LinkedWorkspace,
+    snapshot: AssetSnapshot,
+    expected_revision: Option<i64>,
+) -> Result<Option<UimoriPushResult>> {
+    let LinkedWorkspace { doc, raw, link, .. } = linked;
+    if link.resource_kind != "prompt-preset" {
+        return Ok(None);
+    }
+    let get_resp = client.get_bytes(&format!("/api/resources/prompt-preset/{}", link.target_id))?;
+    let mut existing = parse_json_or_err(&get_resp, "프리셋 조회")?;
+    let revision = check_preset_target(link, &existing, expected_revision)?;
+    let role = existing
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main")
+        .to_string();
+    let mut program = existing["program"].take();
+    let values = reconcile_risup_values(&doc.toggles, &existing["values"]);
+
+    let mut updated_preset = build_risup_doc_value(doc, raw);
+    strip_sensitive_keys(&mut updated_preset);
+    program["nativeRisuPreset"]["preset"] = updated_preset;
 
     let save_payload = json!({
         "kind": "prompt-preset",
@@ -117,8 +126,8 @@ pub(super) fn sync_preset_in_place(
             target_id: link.target_id.clone(),
             title: doc.manifest.name.clone(),
             last_revision: next_rev,
-            asset_hashes: current_hashes.clone(),
-            asset_stats: current_stats.clone(),
+            asset_hashes: snapshot.hashes,
+            asset_stats: snapshot.stats,
         },
     )?;
 

@@ -81,6 +81,16 @@ pub enum ArtifactKind {
     Risup,
 }
 
+impl ArtifactKind {
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Charx => "charx",
+            Self::Risum => "risum",
+            Self::Risup => "risup",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct WorkspaceManifest {
@@ -1179,6 +1189,8 @@ pub struct RisumAssetRecord {
     pub name: String,
     pub uri: String,
     pub ext: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
