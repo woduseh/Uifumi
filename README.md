@@ -2,92 +2,141 @@
 
 **English** · [한국어](README.ko.md)
 
-Uifumi is a Windows-native authoring studio, lightweight CLI, and MCP server for RisuAI artifacts. It unpacks character cards (`.charx`, PNG, JSON), modules (`.risum`), and prompt presets (`.risup`) into plain-text folders so humans and AI agents can edit them side by side, then packs them back losslessly or syncs them live with a Uimori library.
+Uifumi is a Windows desktop studio, CLI, and MCP server for RisuAI artifacts. Edit the same plain-text workspace with Studio, an external editor, or an AI agent, then pack it for RisuAI or sync it with a [Uimori](https://github.com/woduseh/Uimori) library. Studio and CLI help are in Korean. Your writing can be in any language.
 
-- **Unpacked-first editing**: Plain-text Markdown, YAML, Lua, and asset files with stable slugs and `_order.yaml` so reordering preserves paths and Git history.
-- **Zero-loss round-trip**: Preserves unpromoted extension fields, `x_meta`, and `.risup` compression modes in `.uifumi/raw.json`.
-- **Diagnostics, testing & simulation**: Static checks focused on objective RisuAI runtime breakage (CBS, Lua AST, regex, DOMPurify hazards, character onboarding HTML/config, assets, variables), scope-safe workspace variable rename (`all`/`chat`/`temp`/`toggle`) including onboarding files, RisuAI v2026.12 / Uimori v1.0 parity local simulator, and declarative multi-turn YAML tests.
-- **Uimori v1.0 live sync & 6-tool MCP**: Pull from and push in-place to local or remote HTTPS Uimori servers, or connect AI coding agents via stdio MCP (`2025-06-18`).
+| Input | Workspace kind | Packed output |
+|---|---|---|
+| Character card (`.charx`, PNG with card data, JSON) | `charx` | `.charx` |
+| Module (`.risum`) | `risum` | `.risum` |
+| Prompt preset (`.risup`) | `risup` | `.risup` |
 
-> [!NOTE]
-> The desktop studio UI and CLI help messages are written in Korean. Unpacked character cards, lorebooks, scripts, and presets support any language.
+## Getting started
+
+Extract the Windows x64 ZIP from the [latest release](https://github.com/woduseh/Uifumi/releases/latest). It includes `uifumi-studio.exe` and `uifumi.exe`. In Studio, choose **아카이브 풀어 열기** to unpack an archive, **공방 폴더 열기** to open a workspace, or **새 공방 만들기** to create one.
+
+Run `.\uifumi.exe --help` and these local commands in PowerShell from the extracted folder or, for a source build, from `target\release`. They need no server or model. Start in a directory without `my-bot`, `imported-bot`, or `story.charx`. The `pack` command replaces an existing output file.
+
+```powershell
+.\uifumi.exe init .\my-bot --kind charx --name "New Work"
+.\uifumi.exe diagnose .\my-bot
+.\uifumi.exe simulate .\my-bot --message "Entered the library" --mode editdisplay --seed 42
+.\uifumi.exe pack .\my-bot .\story.charx
+.\uifumi.exe doctor .\story.charx
+.\uifumi.exe unpack .\story.charx .\imported-bot --verify
+.\uifumi.exe diff .\story.charx .\imported-bot
+```
+
+- For an existing artifact, start with `unpack` and supply the input file and a new workspace path. Use a new or empty directory for `init`, `unpack`, and `pull-uimori`. Pass `--overwrite` (MCP `overwrite: true`) only to replace a workspace. The previous workspace stays in a sibling directory reported as `backup_dir`. Its library link and assets do not carry over. This option rejects ordinary nonempty directories, repository roots, and symlinks.
+- Studio saves edits made while a save is in flight on the next pass. For each file in conflict, choose **디스크 채택** (accept disk) or **내 편집 유지** (keep my edits). If that file changes again during review, check the latest diff and choose again.
+- `unpack --verify` checks the extracted workspace against the source. MCP `risu_unpack` verifies by default for `action: "unpack"`. `doctor` reads back the rebuilt archive to compare normalized metadata and asset hashes for each target. Allow temporary disk space for both the extracted workspace and the rebuilt file. Use `diff` to compare two targets.
 
 ## Unpacked v2 Workspace Layout
+
+This layout combines all three workspace kinds. Files depend on the kind and the content present. Edit plain-text files directly and use `_order.yaml` to change the order. Leave `.uifumi/raw.json` intact to preserve extension fields without their own editable file, `x_meta`, and `.risup` compression modes. Uifumi removes known API key fields when reading and writing `.risup` presets.
 
 ```text
 my-bot/
 ├── uifumi.yaml                 # Format v2 manifest: artifact name, version, tags, preset parameters
 ├── description.md              # Character or module description (.risup uses main-prompt.md)
-├── first-message.md            # First message (.charx; .risup uses jailbreak.md)
+├── first-message.md            # First message (.charx), jailbreak.md for .risup
 ├── personality.md              # Character personality (.charx, written only when non-empty)
 ├── scenario.md                 # Scenario (.charx, written only when non-empty)
-├── global-note.md              # Global note
-├── creator-notes.md            # Creator notes
+├── global-note.md              # Global note (.charx, .risup)
+├── creator-notes.md            # Creator notes (.charx)
 ├── example-message.md          # Example dialogue (.charx)
 ├── variables.txt               # Default variables (key=value)
 ├── toggles.txt                 # Custom toggle definitions
 ├── greetings/                  # Alternate greetings (.md) + _order.yaml
 ├── onboarding/                 # Character onboarding: config.yaml, index.html, floating-button.html (.charx, when present)
-├── lorebook/                   # OS subfolders = lorebook folders; entries = YAML-frontmatter .md + _order.yaml
+├── lorebook/                   # Lore folders, .md entries with YAML front matter, _order.yaml
 ├── prompts/                    # Prompt template blocks (.risup) + _order.yaml
 ├── scripts/
 │   ├── lua/                    # Lua triggers (.lua) + _order.yaml
 │   ├── regex/                  # Regex rules (.yaml) + _order.yaml
 │   └── triggers.json           # Non-Lua structured triggers and slot ordering (when present)
-├── styles/background.html      # Background HTML and CSS
-├── assets/                     # Image/media assets preserving original names and extensions
+├── styles/background.html      # Background HTML and CSS (.charx, .risum)
+├── assets/                     # Images and media
 └── .uifumi/
-    ├── raw.json                # Residual Overlay v2: unpromoted extension fields & compression metadata
-    ├── uimori-link.json        # Linked Uimori resource ID, revision, and asset hash cache (when linked)
+    ├── raw.json                # Original data without a separate editable field
+    ├── uimori-link.json        # Server URL, linked item ID, revision, asset cache (when linked)
     └── tests/*.yaml            # Declarative multi-turn simulation test suites (when present)
 ```
 
-## CLI Usage
+## Diagnostics and simulation
 
-Run `uifumi.exe --help` for full options.
+`diagnose` checks CBS, Lua, regex, lorebooks, onboarding HTML and configuration, asset references, and variables. Run `.\uifumi.exe audit .\my-bot --only-issues` for round-trip checks, diagnostics, simulation, and any tests you have written.
 
-```powershell
-# Initialize or unpack an archive (.charx / .risum / .risup / PNG / JSON)
-.\target\release\uifumi.exe init .\my-bot --kind charx --name "New Work"
-.\target\release\uifumi.exe unpack .\character.charx .\imported-bot --verify
+`simulate` exercises RisuAI v2026.12 and Uimori Risu behavior locally. It creates a fresh Lua environment on each turn. Check scripts that rely on persistent Lua globals in an actual chat too.
 
-# Diagnose, verify round-trip integrity, audit end-to-end, or diff two targets
-.\target\release\uifumi.exe diagnose .\my-bot
-.\target\release\uifumi.exe doctor .\character.charx .\my-bot
-.\target\release\uifumi.exe audit .\my-bot --only-issues
-.\target\release\uifumi.exe diff .\old.charx .\my-bot
+- `--seed 42` makes Lua and CBS randomness reproducible and sets the clock to midnight UTC on 2000-01-01. `--greeting-index -1` selects the default greeting and `0` selects the first alternate.
+- Set chat variables with `--var hp=100`, supply an offline response for Lua `LLM`, `axLLM`, and `simpleLLM` with `--llm-mock "reply"`, or check translation post-processing regex rules with `--mode edittrans`.
+- Run independent cases together with `'[{"message":"library"},{"message":"garden"}]' | .\uifumi.exe simulate .\my-bot --cases-stdin --json`.
 
-# Simulate locally, run multi-turn YAML test suites, rename variables, or optimize images
-.\target\release\uifumi.exe simulate .\my-bot --message "Entered the library" --mode editdisplay --var hp=100
-.\target\release\uifumi.exe test .\my-bot
-.\target\release\uifumi.exe rename-var .\my-bot hp health --scope chat
-.\target\release\uifumi.exe optimize-webp .\my-bot
+To carry variables and chat history across turns, save this example as `my-bot\.uifumi\tests\key.yaml` and run `.\uifumi.exe test .\my-bot`. A fresh workspace contains no scenarios. Without scenarios, `test` returns exit code 1.
 
-# Sync with a local or HTTPS Uimori server (reads UIMORI_ACCESS_TOKEN by default; override with --token-env)
-.\target\release\uifumi.exe list-uimori --url http://127.0.0.1:4310
-.\target\release\uifumi.exe pull-uimori .\from-library --id <target_id> --url https://your-uimori.example
-.\target\release\uifumi.exe push-uimori .\my-bot --watch
-
-# Pack back into an archive, or run the local loopback bridge for web dev
-.\target\release\uifumi.exe pack .\my-bot .\character-out.charx
-.\target\release\uifumi.exe serve --port 4320
+```yaml
+scenarios:
+  - name: Keep the key
+    seed: 42
+    turns:
+      - user: Take the key
+        input_text: "{{setvar::key::brass}}"
+        expect:
+          vars: {key: brass}
+      - user: Inspect the key
+        input_text: "{{getvar::key}}"
+        expect:
+          output_contains: ["brass"]
 ```
 
-### Working with existing projects
+`.\uifumi.exe rename-var .\my-bot hp health --scope chat` renames chat variable references, including those in onboarding. Supported scopes are `all`, `chat`, `temp`, and `toggle`. `.\uifumi.exe optimize-webp .\my-bot` updates images and their references using lossy compression at quality 85 by default. Add `--lossless` for lossless conversion. Both commands modify workspace files.
 
-- Studio saves edits made while a save is in flight on the next pass. If a file changes again during conflict resolution, Studio asks you to review the newer disk version before overwriting it.
-- `doctor` compares the source metadata and asset hashes with an independent read of the rebuilt archive. For large works, allow temporary disk space for both the extracted workspace and the rebuilt file. `audit` reads the source workspace once and shares that document across verification, diagnostics, simulation, and tests.
-- Use a new or empty destination for `init`, `unpack`, and `pull-uimori`. To replace an existing workspace explicitly, pass `--overwrite` (MCP `overwrite: true`). The previous folder stays in a sibling directory reported as `backup_dir`. Its library link and assets do not carry over.
-- Sync preserves onboarding that exists only in the library. To remove onboarding that you pulled or previously pushed from this workspace, delete it locally and sync.
-- A linked `push-uimori` syncs in place directly over the current remote revision by default (optional CAS), transparently preserves remote-only Uimori v1.0 fields (`package.modules` linked modules, `translationGuide`, `appearanceProfiles`, `extensions.uimori`, and `extensions.risuai.onboarding`), uploads changed PNG/JPEG/WebP/GIF/AVIF assets (up to 90 MiB each) incrementally, and stops if the target disappeared or has an incompatible format. If local `assets/` is empty but the remote item still has assets, explicitly choose whether to keep or clear them. Pass `--expected-revision <N>` (MCP `expected_revision`) only when you want strict optimistic-concurrency rejection on remote changes, `--target-id <ID>` (MCP `target_id`/`uimori_id`) to link and sync an existing remote item directly without an extra pull, `--keep-remote-assets` (`keep_remote_assets: true`) to preserve remote assets on asset-less hosts, `--allow-empty-assets` (`allow_empty_assets: true`) to clear remote assets intentionally, `--create-new` (`create_new: true`) to import as a separate item and relink, or MCP `dry_run: true` on `risu_pack` to preview the target format and pack/push plan without changing the library. Omitting `--kind` (`resource_kind`) on `pull-uimori` / `audit --uimori-id` automatically tries `content` first and falls back to `prompt-preset` on HTTP 404.
-- Uimori Native content (`format: "native-work-v1" | "native-persona-v1" | "native-module-v1"`) and Native Presets (`programKind: "native-semantic" | "native-translation-v1"`) are not Risu archives (`.charx`/`.risum`/`.risup`), so they are automatically excluded from `list-uimori`, `audit --all-uimori`, and the Studio library picker, and safely rejected with format-specific guidance on explicit `pull-uimori` or in-place `push-uimori`. Edit them in Uimori Studio or via Uimori MCP (`resource_read` / `resource_patch` / `resource_save`) instead.
-- An explicit `simulate --seed` makes Lua 5.4 and CBS randomness reproducible and fixes the clock at midnight UTC on 2000-01-01. Uifumi also retains `@@position pt_*` lore groups that have no matching prompt block and emits them in order of first activation. The simulator tracks RisuAI v2026.12.240 and Uimori v1.0 runtime semantics: RapidCBS `panpka` behavior (lazy `#when`, `#func`/`call::`/`return`, opaque `#pure`, `#code` normalization, `{{setvar::k}}` override reset falling back to first-declared `variables.txt` defaults vs `{{setvar::k::}}` explicit empty string, UTC millisecond timestamps in `{{date}}`/`{{time}}`, `{{firstmsgindex}}`), balanced nested `<Thoughts>` stripping in `chatML`, per-entry `@@keep_activate_after_match`/`@@dont_activate_after_match`, `@@is_greeting` synced with `--greeting-index` (MCP `greeting_index`), `@@indicator`, `{{rollp}}`, regex meta-flags (`<order N>`, `<move_top>`, `<move_bottom>`, `<cbs>`), `--mode edittrans` for translation post-processing regex rules, Lua `getCharacterFirstMessage(id, index?)`, `getCharacterLastMessage` active-greeting fallback, `alertInput(id, value, defaultValue?)`, `setFullChat` `chatId` metadata preservation, dynamic `upsertLocalLoreBook`, and `--llm-mock <TEXT>` (MCP `llm_mock`) for offline `LLM`/`axLLM`/`simpleLLM` stubs. `simulate .\my-bot --cases-stdin --json` reads a JSON array such as `[{"message":"library"},{"message":"garden"}]`, loads the workspace once, and returns independent results in order. Use `test` for stateful multi-turn scenarios.
+## Uimori library sync
 
-[Code and regression test map (Korean)](REPO-MAP.md)
+Uifumi syncs Risu bots, personas, modules, and presets in Uimori 1.x. The picker, `list-uimori`, and `audit --all-uimori` omit Uimori native works, personas, modules, and native creative and translation presets. Explicit IDs for these formats are rejected on pull or update. Edit native items in Uimori Studio or via Uimori MCP (`resource_read`, `resource_patch`, `resource_save`).
 
-## MCP Server Setup (Antigravity / Claude Code / Codex)
+The CLI checks `--url` (MCP `base_url`), `UIMORI_URL`, then `UIMORI_PUBLIC_ORIGIN` and defaults to `http://127.0.0.1:4310`. Use HTTPS for remote servers. For authenticated servers, set `UIMORI_ACCESS_TOKEN` or pass the name of another environment variable with `--token-env`.
 
-Uifumi leaves file reading, writing, and search to the agent's built-in file tools and exposes 6 focused domain tools over stdio MCP (`risu_unpack`, `risu_pack`, `risu_diagnose`, `risu_refactor`, `risu_simulate`, `risu_assets`).
+```powershell
+$server = 'http://127.0.0.1:4310'
+.\uifumi.exe list-uimori --url $server
+$itemId = Read-Host 'ID of the item to pull'
+.\uifumi.exe pull-uimori .\from-library --id $itemId --url $server
+```
+
+Without `--kind` (MCP `resource_kind`), `pull-uimori` and `audit --uimori-id` try `content` first and fall back to `prompt-preset` on HTTP 404.
+
+**To write to the library**, run `.\uifumi.exe push-uimori .\from-library --url $server` after editing. A linked workspace reads the latest server revision and saves the local content against it. This can overwrite independent edits to the same content on the server. A missing or incompatible target stops the update.
+
+| Goal | CLI | MCP `risu_pack` with `action: "uimori_push"` |
+|---|---|---|
+| Require the revision you reviewed | `--expected-revision 7` | `expected_revision: 7` |
+| Update an existing item by ID and link it without pulling | `--target-id $itemId` | `target_id` or `uimori_id` |
+| Create a separate item and relink | `--create-new` | `create_new: true` |
+| Recompute asset hashes without using the cache | `--force-rehash` | `force_rehash: true` |
+| Skip local assets and keep the remote ones | `--keep-remote-assets` | `keep_remote_assets: true` |
+| Clear all remote assets when the local set is empty | `--allow-empty-assets` | `allow_empty_assets: true` |
+| Preview the plan without saving to the library | — | `dry_run: true` |
+
+- The first push from an unlinked workspace creates a new item. A new `.charx` defaults to a bot. For a persona, use `--kind persona` (MCP `content_kind: "persona"`). The CLI creates a test chat for a new bot unless you pass `--no-chat`. MCP creates one only when you pass `create_chat: true`.
+- Updating existing content preserves library-specific data such as linked modules, translation guides, and appearance profiles. Onboarding that exists only in the library is also kept. Once this workspace has pulled or pushed onboarding, deleting it locally removes it from the library on the next push.
+- When the local asset set changes, Uifumi uploads changed images and images missing from the server (PNG, JPEG, WebP, GIF, AVIF, up to 90 MiB each). When the remote item has assets and local `assets/` is empty, explicitly choose whether to keep or clear remote assets.
+- CLI `--watch` **pushes once immediately**, then pushes further local changes until you press `Ctrl+C`. It cannot be combined with `--create-new` or `--expected-revision`. Studio **Live Link** pushes on save for a linked workspace and pauses on a server URL mismatch or three consecutive failures.
+
+## MCP server setup
+
+Configure your client to launch `uifumi.exe` with the argument `mcp` over stdio. Use absolute paths for file and directory arguments. Read and edit the workspace with your agent's regular file tools. Pass `dry_run: true` to preview variable renames and asset changes.
+
+| Tool | `action` |
+|---|---|
+| `risu_unpack` | `unpack`, `init`, `uimori_list`, `uimori_pull` |
+| `risu_pack` | `pack`, `uimori_push` |
+| `risu_diagnose` | `inspect`, `diagnose`, `roundtrip`, `audit`, `diff` |
+| `risu_refactor` | `rename_variable` |
+| `risu_simulate` | `run`, `regex`, `test` |
+| `risu_assets` | `list`, `preview`, `optimize_webp`, `import`, `rename`, `delete` |
+
+In PowerShell with Codex CLI, run `codex mcp add uifumi '--' (Resolve-Path .\uifumi.exe).Path mcp` in the extracted directory. For clients that use `mcpServers` JSON, replace the example executable path below.
 
 ```json
 {
@@ -100,21 +149,21 @@ Uifumi leaves file reading, writing, and search to the agent's built-in file too
 }
 ```
 
-## Development & Build (Windows)
+## Development and build (Windows)
 
-**Requirements**: Windows, Node.js (`npm`), and a Rust toolchain (`cargo`). See `.github/workflows/quality.yml` and `scripts/release.ps1` for the full CI and release steps.
+[CI](.github/workflows/quality.yml) uses Node.js 24 and a Rust toolchain with Clippy. Run these commands from the repository root. Studio embeds `dist/`, so refresh the web bundle before a Rust release build.
 
 ```powershell
-# 1. Frontend dependencies, lint/typecheck, unit tests, and bundle build (required before native builds)
 npm.cmd ci
 npm.cmd run check
 npm.cmd test
 npm.cmd run build:web
 
-# 2. Rust lint, full workspace tests, and release binaries
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
 ```
 
-For browser-only frontend iteration, run `.\target\release\uifumi.exe serve --port 4320` alongside `npm.cmd run dev:web` (`http://127.0.0.1:5175`).
+For browser development, run `.\target\release\uifumi.exe serve --port 4320` and `npm.cmd run dev:web` in separate terminals at the repository root, then open `http://127.0.0.1:5175`. `npm.cmd run install:local` uses the [release script](scripts/release.ps1) in local install mode to copy both executables to `%LOCALAPPDATA%\Uisuite\bin`.
+
+[Code and regression test map (Korean)](REPO-MAP.md)
