@@ -1,9 +1,14 @@
 import {
   ROOT_FIELD_KEYS,
   type RootTextFieldKey,
+  type WorkspaceItem,
+  computeDirtyPaths,
   deepEq,
+  hasSeparateContent,
+  itemOrderPart,
   onboardingConfigPart,
   rootFieldPath,
+  workspaceItemKey,
 } from './doc-diff';
 import type { CharacterOnboarding, RootTextField, WorkspaceDocument } from './types';
 
@@ -22,15 +27,25 @@ const ROOT_FIELD_LABELS: Record<RootTextField, string> = {
 
 export interface MergeResult {
   merged: WorkspaceDocument;
+  baseline: WorkspaceDocument;
   updatedLabels: string[];
   conflicts: string[];
+  conflictPaths: string[];
 }
 
-function mergeKeyedArray<T>(
+function indexItems<T extends { file_path: string; id: string }>(items: T[]) {
+  return new Map(items.map((item) => [workspaceItemKey(item), item]));
+}
+
+function mergeSource(base: unknown, local: unknown, disk: unknown) {
+  if (deepEq(local, base) || deepEq(local, disk)) return 'disk';
+  return deepEq(disk, base) ? 'local' : 'conflict';
+}
+
+function mergeKeyedArray<T extends WorkspaceItem>(
   baseArr: T[],
   currArr: T[],
   diskArr: T[],
-  getKey: (item: T, idx: number) => string,
   sectionLabel: string,
   updatedLabels: string[],
   conflicts: string[],
@@ -43,67 +58,87 @@ function mergeKeyedArray<T>(
     return currArr;
   }
 
-  const baseMap = new Map<string, T>();
-  baseArr.forEach((item, idx) => baseMap.set(getKey(item, idx), item));
-  const diskMap = new Map<string, T>();
-  diskArr.forEach((item, idx) => diskMap.set(getKey(item, idx), item));
+  const base = indexItems(baseArr);
+  const local = indexItems(currArr);
+  const disk = indexItems(diskArr);
+  const baseKeys = [...base.keys()];
+  const localKeys = [...local.keys()];
+  const diskKeys = [...disk.keys()];
+  const localOrderChanged = !deepEq(baseKeys, localKeys);
+  if (localOrderChanged && !deepEq(baseKeys, diskKeys) && !deepEq(localKeys, diskKeys)) {
+    conflicts.push(`${sectionLabel} 순서`);
+  }
 
+  // A local text edit alone must not undo an external _order.yaml change.
+  // Keep a locally edited entry in place if it disappeared on disk.
+  const keys = localOrderChanged ? [...new Set([...localKeys, ...diskKeys])] : diskKeys;
+  if (!localOrderChanged) {
+    localKeys.forEach((key, index) => {
+      if (!disk.has(key) && !deepEq(local.get(key), base.get(key))) keys.splice(index, 0, key);
+    });
+  }
   const out: T[] = [];
-  const emitted = new Set<string>();
-  let anyUpdated = false;
-
-  for (let i = 0; i < currArr.length; i++) {
-    const currItem = currArr[i];
-    const key = getKey(currItem, i);
-    emitted.add(key);
-    const baseItem = baseMap.get(key);
-    const diskItem = diskMap.get(key);
-
-    if (diskItem === undefined) {
-      if (baseItem !== undefined && deepEq(currItem, baseItem)) {
-        anyUpdated = true;
-        continue;
-      }
-      out.push(currItem);
-      continue;
-    }
-
-    if (baseItem !== undefined) {
-      const currUnchanged = deepEq(currItem, baseItem);
-      const diskUnchanged = deepEq(diskItem, baseItem);
-      if (currUnchanged && !diskUnchanged) {
-        out.push(diskItem);
-        anyUpdated = true;
-        continue;
-      }
-      if (!currUnchanged && !diskUnchanged && !deepEq(currItem, diskItem)) {
+  for (const key of keys) {
+    const before = base.get(key);
+    const ours = local.get(key);
+    const theirs = disk.get(key);
+    if (
+      before &&
+      ours &&
+      theirs &&
+      hasSeparateContent(before) &&
+      hasSeparateContent(ours) &&
+      hasSeparateContent(theirs)
+    ) {
+      const metadata = mergeSource(
+        itemOrderPart(before),
+        itemOrderPart(ours),
+        itemOrderPart(theirs),
+      );
+      const text = mergeSource(before.content, ours.content, theirs.content);
+      if (metadata === 'conflict' || text === 'conflict') {
         conflicts.push(`${sectionLabel} (${key})`);
       }
+      out.push({
+        ...(metadata === 'disk' ? theirs : ours),
+        content: text === 'disk' ? theirs.content : ours.content,
+      });
+    } else {
+      const source = mergeSource(before, ours, theirs);
+      if (source === 'conflict') conflicts.push(`${sectionLabel} (${key})`);
+      const item = source === 'disk' ? theirs : ours;
+      if (item) out.push(item);
     }
-    out.push(currItem);
   }
 
-  for (let i = 0; i < diskArr.length; i++) {
-    const diskItem = diskArr[i];
-    const key = getKey(diskItem, i);
-    if (!emitted.has(key) && !baseMap.has(key)) {
-      out.push(diskItem);
-      anyUpdated = true;
-    }
-  }
-
-  if (anyUpdated) updatedLabels.push(sectionLabel);
+  if (!deepEq(currArr, out)) updatedLabels.push(sectionLabel);
   return out;
 }
 
 export function mergeExternalWorkspace(
   base: WorkspaceDocument | null,
   current: WorkspaceDocument,
-  disk: WorkspaceDocument,
+  reported: WorkspaceDocument,
+  buffered?: WorkspaceDocument | null,
 ): MergeResult {
   if (!base) {
-    return { merged: disk, updatedLabels: ['전체'], conflicts: [] };
+    return {
+      merged: reported,
+      baseline: reported,
+      updatedLabels: ['전체'],
+      conflicts: [],
+      conflictPaths: [],
+    };
   }
+
+  // A partial reload echoes buffered local drafts for files it didn't read.
+  // Only the differences from the previous reply came from disk.
+  const disk = buffered
+    ? {
+        ...mergeAcceptedDiskPaths(base, reported, computeDirtyPaths(buffered, reported)),
+        assets: reported.assets,
+      }
+    : reported;
 
   const updatedLabels: string[] = [];
   const conflicts: string[] = [];
@@ -115,13 +150,12 @@ export function mergeExternalWorkspace(
     const b = base[field];
     const c = current[field];
     const d = disk[field];
-    if (deepEq(c, b)) {
-      if (!deepEq(d, b)) updatedLabels.push(label);
+    const source = mergeSource(b, c, d);
+    if (source === 'disk') {
+      if (!deepEq(d, c)) updatedLabels.push(label);
       return d;
     }
-    if (!deepEq(d, b) && !deepEq(c, d)) {
-      conflicts.push(label);
-    }
+    if (source === 'conflict') conflicts.push(label);
     return c;
   };
 
@@ -207,7 +241,6 @@ export function mergeExternalWorkspace(
       base.greetings,
       current.greetings,
       disk.greetings,
-      (g, i) => g.id || g.file_path || `greeting_${i}`,
       '인사말',
       updatedLabels,
       conflicts,
@@ -216,7 +249,6 @@ export function mergeExternalWorkspace(
       base.lorebook,
       current.lorebook,
       disk.lorebook,
-      (l, i) => l.id || l.file_path || `lore_${i}`,
       '로어북',
       updatedLabels,
       conflicts,
@@ -225,7 +257,6 @@ export function mergeExternalWorkspace(
       base.lua_triggers,
       current.lua_triggers,
       disk.lua_triggers,
-      (s, i) => s.id || s.file_path || s.name || `lua_${i}`,
       'Lua',
       updatedLabels,
       conflicts,
@@ -234,7 +265,6 @@ export function mergeExternalWorkspace(
       base.regex_scripts,
       current.regex_scripts,
       disk.regex_scripts,
-      (r, i) => r.id || r.file_path || r.comment || `regex_${i}`,
       '정규식',
       updatedLabels,
       conflicts,
@@ -244,7 +274,6 @@ export function mergeExternalWorkspace(
       base.prompts,
       current.prompts,
       disk.prompts,
-      (p, i) => p.id || p.file_path || `prompt_${i}`,
       '프롬프트',
       updatedLabels,
       conflicts,
@@ -252,81 +281,65 @@ export function mergeExternalWorkspace(
     assets: disk.assets,
   };
 
-  return { merged, updatedLabels, conflicts };
+  if (!conflicts.length) {
+    return { merged, baseline: disk, updatedLabels, conflicts, conflictPaths: [] };
+  }
+
+  // skipBaselinePaths was captured before the reload. Also guard paths
+  // edited during the read, even if the backend advanced their baseline.
+  const dirty = new Set(computeDirtyPaths(base, current));
+  const incoming = computeDirtyPaths(base, disk);
+  const pending = new Set(computeDirtyPaths(disk, merged));
+  const conflictPaths = incoming.filter((path) => dirty.has(path) && pending.has(path));
+  const baseline = mergeAcceptedDiskPaths(
+    base,
+    disk,
+    incoming.filter((p) => !dirty.has(p)),
+  );
+  return { merged, baseline, updatedLabels, conflicts, conflictPaths };
 }
 
 function normRelPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
-function mergeAcceptedArray<T extends { id?: string; file_path: string }>(
+function mergeAcceptedArray<T extends WorkspaceItem>(
   currentArr: T[],
   diskArr: T[],
   orderPath: string,
   accepted: Set<string>,
 ): T[] {
+  const prefix = orderPath.slice(0, orderPath.lastIndexOf('/') + 1);
+  if (![...accepted].some((path) => path.startsWith(prefix))) return currentArr;
+
   const orderAccepted = accepted.has(orderPath);
-  const diskByPath = new Map<string, T>();
-  const diskById = new Map<string, T>();
-  for (const item of diskArr) {
-    const p = normRelPath(item.file_path);
-    if (p) diskByPath.set(p, item);
-    if (item.id) diskById.set(item.id, item);
-  }
-
-  if (orderAccepted) {
-    const currByPath = new Map<string, T>();
-    const currById = new Map<string, T>();
-    for (const item of currentArr) {
-      const p = normRelPath(item.file_path);
-      if (p) currByPath.set(p, item);
-      if (item.id) currById.set(item.id, item);
-    }
-    return diskArr.map((diskItem) => {
-      const p = normRelPath(diskItem.file_path);
-      if (p && !accepted.has(p)) {
-        const local = currByPath.get(p) ?? (diskItem.id ? currById.get(diskItem.id) : undefined);
-        if (local) return local;
-      }
-      return diskItem;
-    });
-  }
-
-  const emittedPaths = new Set<string>();
-  const emittedIds = new Set<string>();
+  const local = indexItems(currentArr);
+  const disk = indexItems(diskArr);
+  const keys = orderAccepted
+    ? [...disk.keys(), ...local.keys()]
+    : [...local.keys(), ...disk.keys()];
   const out: T[] = [];
-
-  for (const currItem of currentArr) {
-    const p = normRelPath(currItem.file_path);
-    if (p && accepted.has(p)) {
-      const diskItem = diskByPath.get(p) ?? (currItem.id ? diskById.get(currItem.id) : undefined);
-      if (diskItem) {
-        out.push(diskItem);
-        const dp = normRelPath(diskItem.file_path);
-        if (dp) emittedPaths.add(dp);
-        if (diskItem.id) emittedIds.add(diskItem.id);
-      }
+  for (const key of new Set(keys)) {
+    const ours = local.get(key);
+    const theirs = disk.get(key);
+    const takeBody = accepted.has(normRelPath(key));
+    const metadata = orderAccepted ? theirs : ours;
+    if (ours && theirs && hasSeparateContent(ours) && hasSeparateContent(theirs)) {
+      out.push({
+        ...(orderAccepted ? theirs : ours),
+        content: takeBody ? theirs.content : ours.content,
+      });
       continue;
     }
-    out.push(currItem);
-    if (p) emittedPaths.add(p);
-    if (currItem.id) emittedIds.add(currItem.id);
+    const existing = ours ?? theirs;
+    const item =
+      existing && 'mode' in existing && existing.mode === 'folder'
+        ? metadata
+        : takeBody
+          ? theirs
+          : (ours ?? metadata);
+    if (item) out.push(item);
   }
-
-  for (const diskItem of diskArr) {
-    const p = normRelPath(diskItem.file_path);
-    if (
-      p &&
-      accepted.has(p) &&
-      !emittedPaths.has(p) &&
-      !(diskItem.id && emittedIds.has(diskItem.id))
-    ) {
-      out.push(diskItem);
-      emittedPaths.add(p);
-      if (diskItem.id) emittedIds.add(diskItem.id);
-    }
-  }
-
   return out;
 }
 

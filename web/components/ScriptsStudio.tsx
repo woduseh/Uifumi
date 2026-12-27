@@ -1,8 +1,9 @@
 import { ArrowDown, ArrowUp, GripVertical, Plus, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useItemSelection } from '../hooks/useItemSelection';
 import { useResizablePane } from '../hooks/useResizablePane';
 import { filterFindingsForFile } from '../lib/cm-diagnostics';
-import { remapSelectedIndex, reorderList } from '../lib/reorder';
+import { reorderList } from '../lib/reorder';
 import type {
   DiagnosticFinding,
   FocusRequest,
@@ -38,8 +39,14 @@ export function ScriptsStudio({
   const [subTab, setSubTab] = useState<'regex' | 'lua'>(
     hasLua && doc.lua_triggers.length > 0 ? 'lua' : 'regex',
   );
-  const [selectedLua, setSelectedLua] = useState(0);
-  const [selectedRegex, setSelectedRegex] = useState(0);
+  const [selectedLua, selectLua, luaKey] = useItemSelection(
+    doc.lua_triggers,
+    () => doc.lua_triggers[0],
+  );
+  const [selectedRegex, selectRegex, regexKey] = useItemSelection(
+    doc.regex_scripts,
+    () => doc.regex_scripts[0],
+  );
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ index: number; pos: 'before' | 'after' } | null>(
     null,
@@ -66,16 +73,16 @@ export function ScriptsStudio({
     if (luaIdx >= 0 && hasLua) {
       lastFocusNonceRef.current = focusRequest.nonce;
       setSubTab('lua');
-      setSelectedLua(luaIdx);
+      selectLua(doc.lua_triggers[luaIdx]);
       return;
     }
     const rxIdx = doc.regex_scripts.findIndex((item) => item.file_path === focusRequest.file);
     if (rxIdx >= 0) {
       lastFocusNonceRef.current = focusRequest.nonce;
       setSubTab('regex');
-      setSelectedRegex(rxIdx);
+      selectRegex(doc.regex_scripts[rxIdx]);
     }
-  }, [focusRequest, doc.lua_triggers, doc.regex_scripts, hasLua]);
+  }, [focusRequest, doc.lua_triggers, doc.regex_scripts, hasLua, selectLua, selectRegex]);
 
   const activeLua = doc.lua_triggers[selectedLua] ?? null;
   const activeRegex = doc.regex_scripts[selectedRegex] ?? null;
@@ -120,7 +127,7 @@ export function ScriptsStudio({
       ...prev,
       lua_triggers: [...prev.lua_triggers, next],
     }));
-    setSelectedLua(nextIdx);
+    selectLua(next);
   };
 
   const moveLua = (idx: number, delta: -1 | 1) => {
@@ -132,7 +139,6 @@ export function ScriptsStudio({
       copy.splice(target, 0, moved);
       return { ...prev, lua_triggers: copy };
     });
-    setSelectedLua((cur) => (cur === idx ? target : cur === target ? idx : cur));
   };
 
   const dropLua = (targetIndex: number, pos: 'before' | 'after') => {
@@ -141,9 +147,8 @@ export function ScriptsStudio({
       setDropTarget(null);
       return;
     }
-    const { next, insertedIndex } = reorderList(doc.lua_triggers, dragIdx, targetIndex, pos);
+    const { next } = reorderList(doc.lua_triggers, dragIdx, targetIndex, pos);
     onChange((prev) => ({ ...prev, lua_triggers: next }));
-    setSelectedLua((cur) => remapSelectedIndex(cur, dragIdx, insertedIndex));
     setDragIdx(null);
     setDropTarget(null);
   };
@@ -151,17 +156,11 @@ export function ScriptsStudio({
   const removeLua = (idx: number) => {
     const removed = doc.lua_triggers[idx];
     if (!removed) return;
-    const nextLen = doc.lua_triggers.length - 1;
     onChange((prev) => ({
       ...prev,
       lua_triggers: prev.lua_triggers.filter((_, i) => i !== idx),
     }));
-    setSelectedLua((cur) => {
-      if (nextLen <= 0) return 0;
-      if (cur === idx) return Math.min(idx, nextLen - 1);
-      if (cur > idx) return cur - 1;
-      return cur;
-    });
+    if (selectedLua === idx) selectLua(doc.lua_triggers[idx + 1] ?? doc.lua_triggers[idx - 1]);
     onNotifyUndo?.(
       `Lua 트리거 '${removed.name || `script_${idx + 1}`}'을(를) 삭제했습니다.`,
       () => {
@@ -170,7 +169,7 @@ export function ScriptsStudio({
           copy.splice(Math.min(idx, copy.length), 0, removed);
           return { ...prev, lua_triggers: copy };
         });
-        setSelectedLua(idx);
+        selectLua(removed);
       },
     );
   };
@@ -203,7 +202,6 @@ export function ScriptsStudio({
   };
 
   const addRegex = () => {
-    const nextIdx = doc.regex_scripts.length;
     const item: RegexItem = {
       id: `rx_${crypto.randomUUID().slice(0, 8)}`,
       file_path: '',
@@ -218,7 +216,7 @@ export function ScriptsStudio({
       ...prev,
       regex_scripts: [...prev.regex_scripts, item],
     }));
-    setSelectedRegex(nextIdx);
+    selectRegex(item);
   };
 
   const moveRegex = (idx: number, delta: -1 | 1) => {
@@ -230,7 +228,6 @@ export function ScriptsStudio({
       copy.splice(target, 0, moved);
       return { ...prev, regex_scripts: copy };
     });
-    setSelectedRegex((cur) => (cur === idx ? target : cur === target ? idx : cur));
   };
 
   const dropRegex = (targetIndex: number, pos: 'before' | 'after') => {
@@ -239,9 +236,8 @@ export function ScriptsStudio({
       setDropTarget(null);
       return;
     }
-    const { next, insertedIndex } = reorderList(doc.regex_scripts, dragIdx, targetIndex, pos);
+    const { next } = reorderList(doc.regex_scripts, dragIdx, targetIndex, pos);
     onChange((prev) => ({ ...prev, regex_scripts: next }));
-    setSelectedRegex((cur) => remapSelectedIndex(cur, dragIdx, insertedIndex));
     setDragIdx(null);
     setDropTarget(null);
   };
@@ -249,24 +245,19 @@ export function ScriptsStudio({
   const removeRegex = (idx: number) => {
     const removed = doc.regex_scripts[idx];
     if (!removed) return;
-    const nextLen = doc.regex_scripts.length - 1;
     onChange((prev) => ({
       ...prev,
       regex_scripts: prev.regex_scripts.filter((_, i) => i !== idx),
     }));
-    setSelectedRegex((cur) => {
-      if (nextLen <= 0) return 0;
-      if (cur === idx) return Math.min(idx, nextLen - 1);
-      if (cur > idx) return cur - 1;
-      return cur;
-    });
+    if (selectedRegex === idx)
+      selectRegex(doc.regex_scripts[idx + 1] ?? doc.regex_scripts[idx - 1]);
     onNotifyUndo?.(`정규식 규칙 '${removed.comment || '이름 없음'}'을(를) 삭제했습니다.`, () => {
       onChange((prev) => {
         const copy = [...prev.regex_scripts];
         copy.splice(Math.min(idx, copy.length), 0, removed);
         return { ...prev, regex_scripts: copy };
       });
-      setSelectedRegex(idx);
+      selectRegex(removed);
     });
   };
 
@@ -345,10 +336,10 @@ export function ScriptsStudio({
                     : '';
                 return (
                   <div
-                    key={sec.id || sec.file_path || `lua-${idx}`}
+                    key={sec.file_path || sec.id}
                     draggable
                     className={`list-item${selectedLua === idx ? ' selected' : ''}${dragIdx === idx ? ' dragging' : ''}${dropClass}`}
-                    onClick={() => setSelectedLua(idx)}
+                    onClick={() => selectLua(sec)}
                     onDragStart={(e) => {
                       setDragIdx(idx);
                       e.dataTransfer.effectAllowed = 'move';
@@ -380,7 +371,7 @@ export function ScriptsStudio({
                       aria-current={selectedLua === idx ? 'true' : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setSelectedLua(idx);
+                        selectLua(sec);
                       }}
                     >
                       <span className="list-item-title">{sec.name || '(이름 없음)'}</span>
@@ -429,10 +420,10 @@ export function ScriptsStudio({
                     : '';
                 return (
                   <div
-                    key={rule.id || rule.file_path || `rx-${idx}`}
+                    key={rule.file_path || rule.id}
                     draggable
                     className={`list-item${selectedRegex === idx ? ' selected' : ''}${dragIdx === idx ? ' dragging' : ''}${dropClass}`}
-                    onClick={() => setSelectedRegex(idx)}
+                    onClick={() => selectRegex(rule)}
                     onDragStart={(e) => {
                       setDragIdx(idx);
                       e.dataTransfer.effectAllowed = 'move';
@@ -464,7 +455,7 @@ export function ScriptsStudio({
                       aria-current={selectedRegex === idx ? 'true' : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setSelectedRegex(idx);
+                        selectRegex(rule);
                       }}
                     >
                       <span className="list-item-title">{rule.comment || '(이름 없음)'}</span>
@@ -510,7 +501,7 @@ export function ScriptsStudio({
         {subTab === 'lua' ? (
           activeLua ? (
             <LuaTriggerPane
-              key={`${doc.workspace_dir}:lua:${activeLua.id || activeLua.file_path || selectedLua}`}
+              key={`${doc.workspace_dir}:lua:${luaKey}`}
               doc={doc}
               activeLua={activeLua}
               filePath={activeLuaFile}
@@ -527,7 +518,7 @@ export function ScriptsStudio({
           )
         ) : activeRegex ? (
           <RegexRulePane
-            key={`${doc.workspace_dir}:rx:${activeRegex.id || activeRegex.file_path || selectedRegex}`}
+            key={`${doc.workspace_dir}:rx:${regexKey}`}
             doc={doc}
             activeRegex={activeRegex}
             diagnostics={regexDiags}

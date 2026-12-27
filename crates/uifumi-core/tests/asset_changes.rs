@@ -8,8 +8,27 @@ use uifumi_core::{
         rename_workspace_asset, rename_workspace_assets_batch, UploadedAssetBytes,
     },
     ops::execute_assets_op,
-    workspace::{init_workspace, read_raw_sidecar, write_raw_sidecar, ArtifactKind},
+    workspace::{init_workspace, pack_to_bytes, read_raw_sidecar, write_raw_sidecar, ArtifactKind},
 };
+
+#[test]
+fn deeply_nested_module_assets_stay_in_the_scan_and_export() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    init_workspace(ws, ArtifactKind::Risum, "Deep").unwrap();
+    let item = UploadedAssetBytes {
+        filename: "sprite.png".into(),
+        data_base64: "YXNzZXQ=".into(),
+    };
+    let report = import_asset_bytes(ws, &[item], &"d/".repeat(33), false).unwrap();
+    let assets = uifumi_core::workspace::scan_assets(ws).unwrap();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].path, report.imported[0]);
+    let bytes = pack_to_bytes(ws).unwrap().2;
+    let archive = uifumi_core::codec_risum::parse_risum(&bytes).unwrap();
+    assert_eq!(archive.module_json["module"]["assets"][0][0], "sprite");
+    assert_eq!(archive.assets, [b"asset".to_vec()]);
+}
 
 fn fixture() -> TempDir {
     let dir = tempdir().unwrap();

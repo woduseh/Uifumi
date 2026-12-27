@@ -12,9 +12,10 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useItemSelection } from '../hooks/useItemSelection';
 import { useResizablePane } from '../hooks/useResizablePane';
 import { filterFindingsForFile } from '../lib/cm-diagnostics';
-import { type DropPosition, remapSelectedIndex, reorderLorebook } from '../lib/reorder';
+import { type DropPosition, reorderLorebook } from '../lib/reorder';
 import type {
   DiagnosticFinding,
   FocusRequest,
@@ -66,8 +67,8 @@ export function LorebookStudio({
 }: LorebookStudioProps) {
   const [query, setQuery] = useState('');
   const [propsOpen, setPropsOpen] = useState(true);
-  const [selectedIdx, setSelectedIdx] = useState<number>(() =>
-    doc.lorebook.findIndex((item) => item.mode !== 'folder'),
+  const [selectedIdx, selectEntry, editorKey] = useItemSelection(doc.lorebook, () =>
+    doc.lorebook.find((item) => item.mode !== 'folder'),
   );
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ index: number; pos: DropPosition } | null>(null);
@@ -139,7 +140,7 @@ export function LorebookStudio({
     const idx = doc.lorebook.findIndex((item) => item.file_path === focusRequest.file);
     if (idx >= 0) {
       lastFocusNonceRef.current = focusRequest.nonce;
-      setSelectedIdx(idx);
+      selectEntry(doc.lorebook[idx]);
       const visIdx = visibleEntries.findIndex((entry) => entry.index === idx);
       const el = listScrollRef.current;
       if (el && visIdx >= 0) {
@@ -151,7 +152,7 @@ export function LorebookStudio({
         }
       }
     }
-  }, [focusRequest, doc.lorebook, visibleEntries, listLayout]);
+  }, [focusRequest, doc.lorebook, visibleEntries, listLayout, selectEntry]);
 
   const virtualWindowIndices = useMemo(() => {
     const total = visibleEntries.length;
@@ -201,7 +202,6 @@ export function LorebookStudio({
   };
 
   const addEntry = (isFolder: boolean) => {
-    const nextIdx = doc.lorebook.length;
     const id = isFolder
       ? `folder:${crypto.randomUUID()}`
       : `lore_${crypto.randomUUID().slice(0, 8)}`;
@@ -226,7 +226,7 @@ export function LorebookStudio({
       ...prev,
       lorebook: [...prev.lorebook, next],
     }));
-    setSelectedIdx(nextIdx);
+    selectEntry(next);
   };
 
   const moveItem = (idx: number, delta: -1 | 1) => {
@@ -238,11 +238,6 @@ export function LorebookStudio({
       copy.splice(target, 0, moved);
       return { ...prev, lorebook: copy };
     });
-    setSelectedIdx((cur) => {
-      if (cur === idx) return target;
-      if (cur === target) return idx;
-      return cur;
-    });
   };
 
   const handleDropLore = (targetIndex: number, pos: DropPosition) => {
@@ -251,9 +246,8 @@ export function LorebookStudio({
       setDropTarget(null);
       return;
     }
-    const { next, insertedIndex } = reorderLorebook(doc.lorebook, dragIdx, targetIndex, pos);
+    const { next } = reorderLorebook(doc.lorebook, dragIdx, targetIndex, pos);
     onChange((prev) => ({ ...prev, lorebook: next }));
-    setSelectedIdx((cur) => remapSelectedIndex(cur, dragIdx, insertedIndex));
     setDragIdx(null);
     setDropTarget(null);
   };
@@ -261,17 +255,11 @@ export function LorebookStudio({
   const removeItem = (idx: number) => {
     const removed = doc.lorebook[idx];
     if (!removed) return;
-    const nextLen = doc.lorebook.length - 1;
     onChange((prev) => ({
       ...prev,
       lorebook: prev.lorebook.filter((_, i) => i !== idx),
     }));
-    setSelectedIdx((cur) => {
-      if (nextLen <= 0) return -1;
-      if (cur === idx) return Math.min(idx, nextLen - 1);
-      if (cur > idx) return cur - 1;
-      return cur;
-    });
+    if (selectedIdx === idx) selectEntry(doc.lorebook[idx + 1] ?? doc.lorebook[idx - 1]);
     const label = removed.comment || (removed.mode === 'folder' ? '폴더' : '항목');
     onNotifyUndo?.(`로어북 '${label}'을(를) 삭제했습니다.`, () => {
       onChange((prev) => {
@@ -279,7 +267,7 @@ export function LorebookStudio({
         copy.splice(Math.min(idx, copy.length), 0, removed);
         return { ...prev, lorebook: copy };
       });
-      setSelectedIdx(idx);
+      selectEntry(removed);
     });
   };
 
@@ -343,7 +331,7 @@ export function LorebookStudio({
                     : '';
                 return (
                   <div
-                    key={item.id || item.file_path || `lore-${index}`}
+                    key={item.file_path || item.id}
                     draggable
                     className={`list-item${isFolder ? ' folder' : ''}${selectedIdx === index ? ' selected' : ''}${dragIdx === index ? ' dragging' : ''}${dropClass}`}
                     style={{
@@ -355,7 +343,7 @@ export function LorebookStudio({
                       marginTop: 0,
                       paddingLeft: !isFolder && item.folder_id ? 24 : 12,
                     }}
-                    onClick={() => setSelectedIdx(index)}
+                    onClick={() => selectEntry(item)}
                     onDragStart={(e) => {
                       setDragIdx(index);
                       e.dataTransfer.effectAllowed = 'move';
@@ -393,7 +381,7 @@ export function LorebookStudio({
                       aria-current={selectedIdx === index ? 'true' : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setSelectedIdx(index);
+                        selectEntry(item);
                       }}
                     >
                       <span className="list-item-title">
@@ -668,7 +656,7 @@ export function LorebookStudio({
             )}
 
             <CodeEditor
-              docKey={`${doc.workspace_dir}:lore:${active.id || active.file_path}`}
+              docKey={`${doc.workspace_dir}:lore:${editorKey}`}
               value={active.content}
               onChange={(val) => updateActive({ content: val })}
               prose

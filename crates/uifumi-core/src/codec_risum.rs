@@ -25,7 +25,7 @@ pub struct RisumFileLayout {
 }
 
 pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
-    let layout = inspect_risum_reader(&mut std::io::Cursor::new(buf), buf.len() as u64)?;
+    let layout = inspect_risum_reader(std::io::Cursor::new(buf))?;
     let mut assets = Vec::with_capacity(layout.asset_spans.len());
     for (offset, len) in layout.asset_spans {
         let start = offset as usize;
@@ -39,35 +39,58 @@ pub fn parse_risum(buf: &[u8]) -> Result<RisumArchive> {
 }
 
 pub fn build_risum(module_json: &Value, assets: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let json_bytes = serde_json::to_vec(module_json)?;
-    let main_len = u32::try_from(json_bytes.len())
-        .map_err(|_| UifumiError::Format("RISUM 본문 크기가 4GB 제한을 초과합니다.".into()))?;
-
-    let total_len = 2
-        + 4
-        + json_bytes.len()
-        + assets.iter().map(|a| 1 + 4 + a.len()).sum::<usize>()
-        + 1;
-
-    let mut out = Vec::with_capacity(total_len);
-    out.push(RISUM_MAGIC);
-    out.push(0x00);
-    out.extend_from_slice(&main_len.to_le_bytes());
-    rpack::encode_into(&json_bytes, &mut out);
-
-    for asset in assets {
-        let asset_len = u32::try_from(asset.len())
-            .map_err(|_| UifumiError::Format("RISUM 에셋 크기가 4GB 제한을 초과합니다.".into()))?;
-        out.push(0x01);
-        out.extend_from_slice(&asset_len.to_le_bytes());
-        rpack::encode_into(asset, &mut out);
-    }
-
-    out.push(0x00);
+    let mut out = encode_risum_header(module_json)?;
+    out.reserve_exact(1 + assets.iter().map(|a| a.len() + 5).sum::<usize>());
+    write_risum_payloads(assets.iter().map(Ok), &mut out)?;
     Ok(out)
 }
 
-fn inspect_risum_reader<R: Read + Seek>(reader: &mut R, total_len: u64) -> Result<RisumFileLayout> {
+// The same framing is used for a standalone file and the module inside a
+// CHARX. Embedded blobs can be decoded from the sidecar one at a time.
+pub(crate) fn write_risum_bytes(
+    module_json: &Value,
+    assets: impl IntoIterator<Item = Result<impl AsRef<[u8]>>>,
+    mut out: impl Write,
+) -> Result<()> {
+    let mut header = encode_risum_header(module_json)?;
+    let mut assets = assets.into_iter().peekable();
+    // A metadata-only module used to be written in one call. Splitting that
+    // write can change the DEFLATE stream and hence the published ZIP digest.
+    if assets.peek().is_none() {
+        header.push(0);
+        out.write_all(&header)?;
+        return Ok(());
+    }
+    out.write_all(&header)?;
+    drop(header);
+    write_risum_payloads(assets, out)
+}
+
+fn write_risum_payloads(
+    assets: impl IntoIterator<Item = Result<impl AsRef<[u8]>>>,
+    mut out: impl Write,
+) -> Result<()> {
+    for data in assets {
+        let data = data?;
+        let mut bytes = data.as_ref();
+        write_asset_header(bytes.len() as u64, &mut out)?;
+        rpack::copy_encoded(&mut bytes, &mut out)?;
+    }
+    out.write_all(&[0])?;
+    Ok(())
+}
+
+fn write_asset_header(len: u64, mut out: impl Write) -> Result<()> {
+    let len = u32::try_from(len)
+        .map_err(|_| UifumiError::Format("RISUM 에셋 크기가 4GB 제한을 초과합니다.".into()))?;
+    out.write_all(&[0x01])?;
+    out.write_all(&len.to_le_bytes())?;
+    Ok(())
+}
+
+pub(crate) fn inspect_risum_reader(mut reader: impl Read + Seek) -> Result<RisumFileLayout> {
+    let total_len = reader.seek(SeekFrom::End(0))?;
+    reader.rewind()?;
     if total_len < 6 {
         return Err(UifumiError::Format("RISUM 데이터가 너무 짧습니다.".into()));
     }
@@ -144,14 +167,18 @@ fn inspect_risum_reader<R: Read + Seek>(reader: &mut R, total_len: u64) -> Resul
 }
 
 pub fn inspect_risum_file(path: &Path) -> Result<RisumFileLayout> {
-    let file = File::open(path)?;
-    let file_len = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
-    inspect_risum_reader(&mut reader, file_len)
+    inspect_risum_reader(BufReader::new(File::open(path)?))
 }
 
 pub fn peek_risum_asset_magic(src_path: &Path, offset: u64, len: u32) -> Result<[u8; 16]> {
-    let mut file = File::open(src_path)?;
+    peek_risum_magic(File::open(src_path)?, offset, len)
+}
+
+pub(crate) fn peek_risum_magic(
+    mut file: impl Read + Seek,
+    offset: u64,
+    len: u32,
+) -> Result<[u8; 16]> {
     file.seek(SeekFrom::Start(offset))?;
     let mut head = [0u8; 16];
     let n = (len as usize).min(head.len());
@@ -166,49 +193,54 @@ pub fn extract_risum_asset_streaming(
     len: u32,
     dst_path: &Path,
 ) -> Result<String> {
-    let mut src = File::open(src_path)?;
-    src.seek(SeekFrom::Start(offset))?;
-    let mut limited = src.take(len as u64);
-
+    let src = File::open(src_path)?;
     if let Some(parent) = dst_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
 
+    crate::archive_io::write_atomic_asset(dst_path, |out| hash_risum_asset(src, offset, len, out))
+}
+
+pub(crate) fn hash_risum_asset(
+    mut src: impl Read + Seek,
+    offset: u64,
+    len: u32,
+    mut writer: impl Write,
+) -> Result<String> {
+    src.seek(SeekFrom::Start(offset))?;
+    let mut limited = src.take(len as u64);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-    let parent = dst_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let tmp = tempfile::Builder::new()
-        .prefix(".uifumi-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
     let mut total_read: u64 = 0;
-    {
-        let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file());
-        loop {
-            let n = limited.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            rpack::decode_in_place(&mut buf[..n]);
-            hasher.update(&buf[..n]);
-            writer.write_all(&buf[..n])?;
-            total_read += n as u64;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        writer.flush()?;
+        rpack::decode_in_place(&mut buf[..n]);
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+        total_read += n as u64;
     }
+    writer.flush()?;
     if total_read != len as u64 {
         return Err(UifumiError::Format(format!(
             "RISUM 에셋 데이터가 예상 길이({len} B)보다 짧습니다({total_read} B)."
         )));
     }
-    tmp.persist(dst_path).map_err(|e| e.error)?;
-
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn encode_risum_header(module_json: &Value) -> Result<Vec<u8>> {
+    let mut header = vec![RISUM_MAGIC, 0, 0, 0, 0, 0];
+    serde_json::to_writer(&mut header, module_json)?;
+    let main_len = u32::try_from(header.len() - 6)
+        .map_err(|_| UifumiError::Format("RISUM 본문 크기가 4GB 제한을 초과합니다.".into()))?;
+    header[2..6].copy_from_slice(&main_len.to_le_bytes());
+    rpack::encode_in_place(&mut header[6..]);
+    Ok(header)
 }
 
 pub fn build_risum_streaming_to_writer<W: Write>(
@@ -217,23 +249,15 @@ pub fn build_risum_streaming_to_writer<W: Write>(
     writer: W,
 ) -> Result<u64> {
     let mut out = BufWriter::with_capacity(64 * 1024, writer);
-    let mut json_bytes = serde_json::to_vec(module_json)?;
-    let main_len = u32::try_from(json_bytes.len())
-        .map_err(|_| UifumiError::Format("RISUM 본문 크기가 4GB 제한을 초과합니다.".into()))?;
-
-    out.write_all(&[RISUM_MAGIC, 0x00])?;
-    out.write_all(&main_len.to_le_bytes())?;
-    rpack::encode_in_place(&mut json_bytes);
-    out.write_all(&json_bytes)?;
-    let mut written = 6u64 + json_bytes.len() as u64;
+    let header = encode_risum_header(module_json)?;
+    out.write_all(&header)?;
+    let mut written = header.len() as u64;
+    drop(header);
 
     for path in asset_paths {
         let mut file = File::open(path)?;
         let expected_len = file.metadata()?.len();
-        let asset_len = u32::try_from(expected_len)
-            .map_err(|_| UifumiError::Format("RISUM 에셋 크기가 4GB 제한을 초과합니다.".into()))?;
-        out.write_all(&[0x01])?;
-        out.write_all(&asset_len.to_le_bytes())?;
+        write_asset_header(expected_len, &mut out)?;
         let copied = rpack::copy_encoded(&mut file, &mut out)?;
         if copied != expected_len {
             return Err(UifumiError::Format(format!(

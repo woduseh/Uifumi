@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ROOT_FIELD_KEYS, type RootTextFieldKey } from '../doc-diff';
+import { ROOT_FIELD_KEYS, type RootTextFieldKey, computeDirtyPaths } from '../doc-diff';
 import { mergeAcceptedDiskPaths, mergeExternalWorkspace } from '../merge-doc';
 import type { LorebookItem, RootTextField, WorkspaceDocument } from '../types';
 
@@ -88,7 +88,61 @@ describe('mergeExternalWorkspace', () => {
     expect(res.merged.first_message).toBe('gui hello');
     expect(res.merged.lorebook[0].content).toBe('gui A');
     expect(res.conflicts).toContain('첫 메시지');
-    expect(res.conflicts).toContain('로어북 (a)');
+    expect(res.conflicts).toContain('로어북 (lorebook/a.md)');
+    expect(res.conflictPaths).toEqual(['first-message.md', 'lorebook/a.md']);
+    expect(res.baseline).toEqual(base);
+  });
+
+  it('takes a disk reorder while retaining the active local edit', () => {
+    const a = makeLore('a', 'base A');
+    const b = makeLore('b', 'base B');
+    const base = makeDoc({ lorebook: [a, b] });
+    const current = makeDoc({ lorebook: [makeLore('a', 'draft A'), b] });
+    const disk = makeDoc({ lorebook: [b, makeLore('c', 'new C'), a] });
+    const result = mergeExternalWorkspace(base, current, disk);
+    expect(result.conflicts).toEqual([]);
+    expect(result.merged.lorebook.map((item) => item.content)).toEqual([
+      'base B',
+      'new C',
+      'draft A',
+    ]);
+    expect(result.updatedLabels).toContain('로어북');
+  });
+
+  it('merges edits to same-named files in different folders independently', () => {
+    const a = { ...makeLore('entry', 'A'), file_path: 'lorebook/a/entry.md' };
+    const b = { ...makeLore('entry', 'B'), file_path: 'lorebook/b/entry.md' };
+    const result = mergeExternalWorkspace(
+      makeDoc({ lorebook: [a, b] }),
+      makeDoc({ lorebook: [{ ...a, content: 'local A' }, b] }),
+      makeDoc({ lorebook: [a, { ...b, content: 'disk B' }] }),
+    );
+    expect(result.conflicts).toEqual([]);
+    expect(result.merged.lorebook.map((item) => item.content)).toEqual(['local A', 'disk B']);
+  });
+
+  it('reports edits that collide with deletions or competing orders', () => {
+    const a = makeLore('a', 'base A');
+    const b = makeLore('b', 'base B');
+    const c = makeLore('c', 'base C');
+    const base = makeDoc({ lorebook: [a, b, c] });
+    const edited = makeDoc({ lorebook: [a, makeLore('b', 'edited B'), c] });
+    const removed = makeDoc({ lorebook: [a, c] });
+    for (const [local, disk] of [
+      [edited, removed],
+      [removed, edited],
+    ]) {
+      const result = mergeExternalWorkspace(base, local, disk);
+      expect(result.conflicts).toContain('로어북 (lorebook/b.md)');
+      expect(result.merged.lorebook).toEqual(local.lorebook);
+    }
+    const order = mergeExternalWorkspace(
+      base,
+      makeDoc({ lorebook: [b, a, c] }),
+      makeDoc({ lorebook: [a, c, b] }),
+    );
+    expect(order.conflicts).toContain('로어북 순서');
+    expect(order.conflictPaths).toEqual(['lorebook/_order.yaml']);
   });
 
   it('removes untouched items deleted on disk and falls back to disk when base is null', () => {
@@ -127,6 +181,46 @@ describe('mergeExternalWorkspace', () => {
 });
 
 describe('mergeAcceptedDiskPaths', () => {
+  it('merges Lua text separately from trigger metadata in the order file', () => {
+    const trigger = {
+      id: 'lua_001',
+      file_path: 'scripts/lua/start.lua',
+      name: 'Start',
+      event: 'start',
+      trigger_id: 'trig',
+      low_level_access: false,
+      content: 'base',
+    };
+    const metadata = { ...trigger, event: 'output', conditions: ['x'], extra: { private: true } };
+    const base = makeDoc({ lua_triggers: [trigger] });
+    const local = makeDoc({ lua_triggers: [{ ...trigger, content: 'draft' }] });
+    const disk = makeDoc({ lua_triggers: [metadata] });
+    const order = 'scripts/lua/_order.yaml';
+    expect(computeDirtyPaths(base, disk)).toEqual([order]);
+    expect(computeDirtyPaths(base, local)).toEqual([trigger.file_path]);
+    const result = mergeExternalWorkspace(base, local, disk);
+    expect(result.conflicts).toEqual([]);
+    expect(result.merged.lua_triggers).toEqual([{ ...metadata, content: 'draft' }]);
+    expect(mergeAcceptedDiskPaths(local, disk, [order]).lua_triggers).toEqual(
+      result.merged.lua_triggers,
+    );
+    expect(mergeAcceptedDiskPaths(disk, local, [trigger.file_path]).lua_triggers).toEqual(
+      result.merged.lua_triggers,
+    );
+  });
+
+  it('accepts the disk order without dropping a new, unsaved local entry', () => {
+    const a = makeLore('a', 'A');
+    const b = makeLore('b', 'B');
+    const draft = { ...makeLore('new', 'new draft'), file_path: '' };
+    const result = mergeAcceptedDiskPaths(
+      makeDoc({ lorebook: [a, b, draft] }),
+      makeDoc({ lorebook: [b, a] }),
+      ['lorebook/_order.yaml'],
+    );
+    expect(result.lorebook).toEqual([b, a, draft]);
+  });
+
   it('replaces only accepted conflict paths without wiping unrelated unsaved edits', () => {
     const current = makeDoc({
       description: 'unsaved local desc',

@@ -1,6 +1,8 @@
 use super::sync_preset::reconcile_risup_values;
 use super::*;
-use crate::workspace::{init_workspace, save_workspace};
+use crate::workspace::{
+    init_workspace, load_workspace, pack_to_bytes, save_workspace, unpack_bytes_to_dir,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use std::thread;
 use std::time::Duration;
@@ -151,6 +153,141 @@ fn pushes_charx_links_and_syncs_in_place_on_second_save() {
 }
 
 #[test]
+fn new_import_sends_the_exact_previewed_archive_with_a_content_length() {
+    for (kind, size) in [
+        (ArtifactKind::Charx, 5 * 1024 * 1024),
+        (ArtifactKind::Risum, 256),
+    ] {
+        let stage = tempfile::tempdir().unwrap();
+        let dir = stage.path();
+        init_workspace(dir, kind, "Import").unwrap();
+        let assets = dir.join("assets/other");
+        fs::create_dir_all(&assets).unwrap();
+        let data = vec![0x55; size];
+        fs::write(assets.join("large.webp"), &data).unwrap();
+        let (name, _, bytes) = pack_to_bytes(dir).unwrap();
+        let len = bytes.len() as u64;
+        assert!(len > size as u64);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let request = UimoriPushRequest {
+            base_url: format!("http://{}", server.server_addr()),
+            create_new: true,
+            ..Default::default()
+        };
+        let preview = preview_push_to_uimori(dir, &request).unwrap();
+        assert_eq!(preview["byte_size"], len);
+        let handle = thread::spawn(move || {
+            for (method, url, reply) in [
+                ("GET", "/api/session", json!({"required": false})),
+                ("POST", "/api/uploads", json!({"uploadId": "upload"})),
+                (
+                    "POST",
+                    "/api/risu-imports/prepare",
+                    json!({"digest": "prepared"}),
+                ),
+                (
+                    "POST",
+                    "/api/risu-imports/apply",
+                    json!({"receipt": {"id": "new_id"}}),
+                ),
+            ] {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((req.method().as_str(), req.url()), (method, url));
+                let mut body = Vec::new();
+                req.as_reader().read_to_end(&mut body).unwrap();
+                if url == "/api/uploads" {
+                    assert_eq!(req.body_length(), Some(bytes.len()));
+                    assert!(body == bytes, "upload differs from local export");
+                } else if method == "POST" {
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(payload["source"]["name"], name);
+                    assert_eq!(payload["kind"], preview["content_kind"]);
+                }
+                req.respond(tiny_http::Response::from_string(reply.to_string()))
+                    .unwrap();
+            }
+        });
+        let result = push_to_uimori(dir, &request).unwrap();
+        handle.join().unwrap();
+        assert_eq!(result.byte_size, len);
+        let link = get_uimori_link(dir).unwrap();
+        assert_eq!(
+            link.asset_hashes["assets/other/large.webp"],
+            crate::sha256_hex(&data)
+        );
+    }
+}
+
+#[test]
+fn dry_run_and_save_reject_the_same_incompatible_risu_targets_before_writing() {
+    for (kind, resource, target, reason) in [
+        (
+            ArtifactKind::Charx,
+            "content",
+            json!({"kind": "module", "package":{"nativeRisu":{}}}),
+            "종류",
+        ),
+        (
+            ArtifactKind::Charx,
+            "content",
+            json!({"kind": "bot", "package":{}}),
+            "package.nativeRisu",
+        ),
+        (
+            ArtifactKind::Risup,
+            "prompt-preset",
+            json!({"program":{}}),
+            "program.nativeRisuPreset",
+        ),
+    ] {
+        let stage = tempfile::tempdir().unwrap();
+        init_workspace(stage.path(), kind, "Rejected").unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let request = UimoriPushRequest {
+            base_url: format!("http://{}", server.server_addr()),
+            target_id: Some("existing".into()),
+            ..Default::default()
+        };
+        let handle = thread::spawn(move || {
+            let mut remote = target;
+            remote["id"] = json!("existing");
+            remote["revision"] = json!(4);
+            for _ in 0..2 {
+                for (path, reply) in [
+                    ("/api/session".to_owned(), json!({"required": false})),
+                    (
+                        format!("/api/resources/{resource}/existing"),
+                        remote.clone(),
+                    ),
+                ] {
+                    let req = server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(req.method().as_str(), "GET");
+                    assert_eq!(req.url(), path);
+                    req.respond(tiny_http::Response::from_string(reply.to_string()))
+                        .unwrap();
+                }
+            }
+        });
+        let preview = preview_push_to_uimori(stage.path(), &request)
+            .unwrap_err()
+            .to_string();
+        let save = push_to_uimori(stage.path(), &request)
+            .unwrap_err()
+            .to_string();
+        handle.join().unwrap();
+        assert!(preview.contains(reason), "{preview}");
+        assert_eq!(preview, save);
+        assert!(get_uimori_link(stage.path()).is_none());
+    }
+}
+
+#[test]
 fn revokes_session_on_drop_even_when_request_fails_and_retries_transient_logout_error() {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
@@ -227,7 +364,11 @@ fn lists_and_pulls_charx_from_mock_uimori_library() {
     let src_dir = src_stage.path();
     let dst_dir = dst_stage.path();
     init_workspace(src_dir, ArtifactKind::Charx, "LibraryBot").unwrap();
+    let image = vec![0x42; 5 * 1024 * 1024];
+    fs::create_dir_all(src_dir.join("assets")).unwrap();
+    fs::write(src_dir.join("assets/large.webp"), &image).unwrap();
     let (_, _, charx_bytes) = pack_to_bytes(src_dir).unwrap();
+    let byte_size = charx_bytes.len() as u64;
 
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
@@ -285,10 +426,16 @@ fn lists_and_pulls_charx_from_mock_uimori_library() {
     handle.join().unwrap();
 
     assert_eq!(pulled.title, "LibraryBot");
+    assert_eq!(pulled.byte_size, byte_size);
+    assert!(fs::read(dst_dir.join("assets/large.webp")).unwrap() == image);
     assert_eq!(pulled.revision, Some(3));
     let link = get_uimori_link(dst_dir).expect("uimori link must be recorded");
     assert_eq!(link.target_id, "bot_9");
     assert_eq!(link.last_revision, Some(3));
+    assert_eq!(
+        link.asset_hashes["assets/large.webp"],
+        crate::sha256_hex(&image)
+    );
 }
 
 #[test]
@@ -376,13 +523,20 @@ fn incremental_asset_sync_uploads_only_changed_blobs_in_place() {
             "description": "",
             "images": [{
                 "id": "image-0",
-                "title": "main",
+                "title": "원격에서 편집한 제목",
                 "description": "원본 설명",
                 "blobHash": hash_a_c,
                 "mime": "image/webp",
                 "allowedUse": "both"
+            }, {
+                "id": "image-1",
+                "title": "대표 이미지",
+                "description": "두 번째 별칭",
+                "blobHash": hash_a_c,
+                "mime": "image/webp",
+                "allowedUse": "profile"
             }],
-            "portraitImageId": "image-0",
+            "portraitImageId": "image-1",
             "lore": [],
             "nativeRisu": {
                 "version": 1,
@@ -393,13 +547,23 @@ fn incremental_asset_sync_uploads_only_changed_blobs_in_place() {
                         "uri": "embeded://assets/icon/main.png",
                         "name": "main",
                         "ext": "png"
+                    }, {
+                        "type": "x-risu-asset",
+                        "uri": "embeded://assets/icon/main.png",
+                        "name": "avatar",
+                        "ext": "png",
+                        "custom": {"keep": true}
                     }]
                 },
-                "module": { "assets": [] },
+                "module": { "assets": [], "extensions": { "uimori": { "flag": true } } },
                 "assets": [{
                     "name": "main",
                     "uri": "embeded://assets/icon/main.png",
                     "imageId": "image-0"
+                }, {
+                    "name": "avatar",
+                    "uri": "embeded://assets/icon/main.png",
+                    "imageId": "image-1"
                 }],
                 "sourceHash": "0".repeat(64)
             }
@@ -457,15 +621,22 @@ fn incremental_asset_sync_uploads_only_changed_blobs_in_place() {
                     stored_pkg = parsed["model"]["package"].clone();
                     let native = &stored_pkg["nativeRisu"];
                     let images = native["assets"].as_array().unwrap();
+                    assert_eq!(images[0]["imageId"], "image-0");
+                    assert_eq!(images[1]["imageId"], "image-1");
+                    assert_eq!(images[1]["name"], "avatar");
+                    assert_eq!(native["card"]["assets"][1]["custom"]["keep"], true);
                     if rev == 1 {
-                        assert_eq!(images.len(), 3);
-                        assert_eq!(images[1]["name"], "happy");
-                        assert_eq!(images[2]["name"], "cheer");
-                        assert_eq!(images[1]["imageId"], images[2]["imageId"]);
-                        assert_eq!(native["card"]["assets"][2]["name"], "cheer");
+                        assert_eq!(images.len(), 4);
+                        assert_eq!(images[2]["name"], "happy");
+                        assert_eq!(images[3]["name"], "cheer");
+                        assert_eq!(images[2]["imageId"], images[3]["imageId"]);
+                        assert_eq!(native["card"]["assets"][3]["name"], "cheer");
                     } else {
-                        assert_eq!(images.len(), 1);
-                        assert_eq!(native["card"]["assets"].as_array().unwrap().len(), 1);
+                        assert_eq!(images.len(), 3);
+                        assert_eq!(images[2]["name"], "pose");
+                        assert_eq!(images[2]["imageId"], "image-0");
+                        assert_eq!(native["card"]["assets"].as_array().unwrap().len(), 3);
+                        assert_eq!(native["card"]["assets"][2]["vendor"], "added");
                     }
                     rev += 1;
                     tiny_http::Response::from_string(
@@ -499,6 +670,11 @@ fn incremental_asset_sync_uploads_only_changed_blobs_in_place() {
 
     fs::write(&icon_path, &png_a_v2).unwrap();
     fs::remove_file(&extra_path).unwrap();
+    raw.card = Some(json!({"data": {"assets": [
+        {"uri": "embeded://assets/icon/main.png", "name": "avatar", "custom": {"keep": false}},
+        {"uri": "embedded://assets/icon/main.png", "name": "pose", "vendor": "added"}
+    ]}}));
+    crate::workspace::write_raw_sidecar(dir, &raw).unwrap();
 
     let mod_del_res = push_to_uimori(
         dir,
@@ -519,12 +695,547 @@ fn incremental_asset_sync_uploads_only_changed_blobs_in_place() {
     assert_eq!(mod_del_res.target_id, "bot_assets_1");
     assert_eq!(mod_del_res.revision, Some(3));
     assert_eq!(blob_uploads, 2);
-    assert_eq!(final_pkg["portraitImageId"], "image-0");
+    assert_eq!(final_pkg["portraitImageId"], "image-1");
     let final_imgs = final_pkg["images"].as_array().unwrap();
-    assert_eq!(final_imgs.len(), 1);
+    assert_eq!(final_imgs.len(), 2);
     assert_eq!(final_imgs[0]["id"], "image-0");
     assert_eq!(final_imgs[0]["blobHash"], hash_a_v2);
+    assert_eq!(final_imgs[0]["title"], "원격에서 편집한 제목");
     assert_eq!(final_imgs[0]["description"], "원본 설명");
+    assert_eq!(final_imgs[1]["id"], "image-1");
+    assert_eq!(final_imgs[1]["blobHash"], hash_a_v2);
+    assert_eq!(final_imgs[1]["title"], "대표 이미지");
+    assert_eq!(final_imgs[1]["description"], "두 번째 별칭");
+    assert_eq!(final_imgs[1]["allowedUse"], "profile");
+    assert_eq!(
+        final_pkg["nativeRisu"]["module"]["extensions"]["uimori"]["flag"],
+        true
+    );
+}
+
+type ImageSaves = Vec<(Vec<u8>, Value)>;
+
+fn linked_image_server(
+    dir: &Path,
+    kind: &'static str,
+    mut package: Value,
+    save_count: usize,
+) -> (UimoriPushRequest, thread::JoinHandle<ImageSaves>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let (asset_hashes, asset_stats) = compute_workspace_asset_hashes_with_cache(dir, None, true);
+    save_uimori_link(
+        dir,
+        &UimoriLinkState {
+            base_url: base_url.clone(),
+            resource_kind: "content".into(),
+            content_kind: Some(kind.into()),
+            target_id: "image_sync".into(),
+            title: "Order".into(),
+            last_revision: Some(1),
+            asset_hashes,
+            asset_stats,
+        },
+    )
+    .unwrap();
+
+    let handle = thread::spawn(move || {
+        let mut uploads = Vec::new();
+        let mut saves = Vec::new();
+        while saves.len() < save_count {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let mut body = Vec::new();
+            request.as_reader().read_to_end(&mut body).unwrap();
+            let response = match (request.method().as_str(), request.url()) {
+                ("GET", "/api/session") => json!({"required": false}),
+                ("GET", "/api/resources/content/image_sync") => {
+                    json!({"id": "image_sync", "kind": kind, "revision": saves.len() + 1, "package": package})
+                }
+                ("POST", "/api/package-image-blobs") => {
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    let bytes = B64.decode(payload["base64"].as_str().unwrap()).unwrap();
+                    uploads.push(*bytes.last().unwrap());
+                    json!({"hash": crate::sha256_hex(&bytes), "mime": "image/png"})
+                }
+                ("POST", "/api/resources/save") => {
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    package = payload["model"]["package"].clone();
+                    uploads.sort_unstable();
+                    saves.push((std::mem::take(&mut uploads), package.clone()));
+                    json!({"saved": {"revision": saves.len() + 1}})
+                }
+                other => panic!("unexpected image request: {other:?}"),
+            };
+            request
+                .respond(tiny_http::Response::from_string(response.to_string()))
+                .unwrap();
+        }
+        saves
+    });
+    let req = UimoriPushRequest {
+        base_url,
+        force_rehash: true,
+        ..Default::default()
+    };
+    (req, handle)
+}
+
+#[test]
+fn remote_onboarding_survives_until_the_workspace_owns_it_and_can_then_be_removed() {
+    let ws = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    init_workspace(dir, ArtifactKind::Charx, "Intro").unwrap();
+    let remote = json!({"title": "remote", "html": "<p>hello</p>", "vendor": {"keep": 42}});
+    let package = json!({
+        "images": [],
+        "nativeRisu": {
+            "card": {"extensions": {"risuai": {"onboarding": remote}}},
+            "assets": []
+        }
+    });
+    let (req, handle) = linked_image_server(dir, "bot", package, 3);
+    fs::write(dir.join("description.md"), "Only the text changed").unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    fs::create_dir_all(dir.join("onboarding")).unwrap();
+    let config = dir.join("onboarding/config.yaml");
+    fs::write(&config, "enabled: true\ntitle: local\n").unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    fs::remove_file(config).unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    let saves = handle.join().unwrap();
+    let key = "/nativeRisu/card/extensions/risuai/onboarding";
+    assert_eq!(saves[0].1.pointer(key), Some(&remote));
+    assert_eq!(saves[1].1.pointer(key).unwrap()["title"], "local");
+    assert!(saves[2].1.pointer(key).is_none());
+    assert!(saves.iter().all(|(uploads, _)| uploads.is_empty()));
+}
+
+#[test]
+fn charx_sync_reuses_pulled_images_and_keeps_an_unbound_remote_portrait_until_explicit_wipe() {
+    let ws = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    init_workspace(dir, ArtifactKind::Charx, "Images").unwrap();
+    let image = |tag: u8| [b"\x89PNG\r\n\x1a\n".as_slice(), &[tag]].concat();
+    fs::create_dir_all(dir.join("assets/uimori")).unwrap();
+    let drawing = dir.join("assets/uimori/drawing.png");
+    let old = dir.join("assets/old.png");
+    fs::write(&drawing, image(1)).unwrap();
+    fs::write(&old, image(2)).unwrap();
+    let row = |id: &str, tag| {
+        json!({
+            "id": id, "title": id, "mime": "image/png", "blobHash": crate::sha256_hex(&image(tag)),
+            "description": format!("remote-{id}"), "allowedUse": "both",
+        })
+    };
+    let portrait = row("portrait", 3);
+    let package = json!({
+        "images": [row("drawing", 1), row("old", 2), portrait],
+        "portraitImageId": "portrait",
+        "nativeRisu": {
+            "version": 1,
+            "card": {"assets": [{"name": "old", "uri": "embeded://assets/old.png"}]},
+            "assets": [{"name": "old", "uri": "embeded://assets/old.png", "imageId": "old"}]
+        }
+    });
+    let (req, handle) = linked_image_server(dir, "bot", package, 3);
+    fs::remove_file(old).unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    fs::write(&drawing, image(4)).unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    fs::remove_file(drawing).unwrap();
+    push_to_uimori(
+        dir,
+        &UimoriPushRequest {
+            allow_empty_assets: true,
+            ..req
+        },
+    )
+    .unwrap();
+    let saves = handle.join().unwrap();
+    assert!(saves[0].0.is_empty());
+    assert_eq!(saves[1].0, [4]);
+    for (index, tag) in [1, 4].into_iter().enumerate() {
+        let pkg = &saves[index].1;
+        let images = pkg["images"].as_array().unwrap();
+        assert_eq!(images.len(), 2);
+        assert!(images.contains(&portrait));
+        assert_eq!(pkg["portraitImageId"], "portrait");
+        let drawn = images.iter().find(|img| img["id"] == "drawing").unwrap();
+        assert_eq!(drawn["description"], "remote-drawing");
+        assert_eq!(drawn["blobHash"], crate::sha256_hex(&image(tag)));
+        assert_eq!(pkg["nativeRisu"]["assets"][0]["imageId"], "drawing");
+    }
+    assert_eq!(saves[2].1["images"], json!([]));
+    assert_eq!(saves[2].1["nativeRisu"]["assets"], json!([]));
+    assert!(saves[2].1.get("portraitImageId").is_none());
+}
+
+#[test]
+fn standalone_module_does_not_promote_an_asset_named_main_to_an_icon() {
+    let ws = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    init_workspace(dir, ArtifactKind::Risum, "No icon").unwrap();
+    let package = json!({
+        "images": [],
+        "nativeRisu": {"version": 1, "card": {}, "assets": [], "module": {"assets": []}}
+    });
+    let (req, handle) = linked_image_server(dir, "module", package, 1);
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::write(dir.join("assets/main.png"), b"\x89PNG\r\n\x1a\nA").unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    let saves = handle.join().unwrap();
+    let pkg = &saves[0].1;
+    assert_eq!(
+        pkg["nativeRisu"]["module"]["assets"],
+        json!([["main", "", "png"]])
+    );
+    assert!(pkg.get("portraitImageId").is_none());
+    assert!(pkg["nativeRisu"]["module"].get("icon").is_none());
+}
+
+#[test]
+fn risum_sync_keeps_export_order_duplicate_names_and_the_separate_icon() {
+    let ws = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    let image = |tag: u8| [b"\x89PNG\r\n\x1a\n".as_slice(), &[tag]].concat();
+    let tuples = json!([
+        ["Z", "original/z.png", "png", {"author": "Z"}],
+        ["A", "original/a.png", "png"],
+        ["Twin", "original/one.png", "png"],
+        ["Twin", "original/two.png", "png", {"author": "Twin 2"}],
+        ["main", "original/main.png", "png"]
+    ]);
+    let source = json!({"type": "risuModule", "module": {"name": "Order", "assets": tuples}});
+    let bytes = (0..5).map(image).collect::<Vec<_>>();
+    let archive = crate::codec_risum::build_risum(&source, &bytes).unwrap();
+    unpack_bytes_to_dir("risum", "Order", &archive, dir).unwrap();
+    let mut raw = crate::workspace::load_raw_sidecar(dir).unwrap();
+    // Legacy sidecars had only three fields. Keep this tuple's server-only tail.
+    raw.risum_asset_map[3].extra.clear();
+    crate::workspace::write_raw_sidecar(dir, &raw).unwrap();
+    let file = |index: usize| dir.join(&raw.risum_asset_map[index].file_path);
+    // The standalone Uimori importer appends a separate icon after module.assets.
+    let icon = format!("data:image/png;base64,{}", B64.encode(image(5)));
+    let mut package = json!({
+        "images": [],
+        "portraitImageId": "image-5",
+        "nativeRisu": {
+            "version": 1, "card": {}, "assets": [],
+            "module": {"name": "Order", "assets": tuples, "icon": icon}
+        }
+    });
+    for index in 0..=5 {
+        let name = tuples[index][0].as_str().unwrap_or("main");
+        let id = format!("image-{index}");
+        package["images"].as_array_mut().unwrap().push(json!({
+            "id": id, "title": name, "description": format!("metadata-{index}"),
+            "mime": "image/png", "blobHash": crate::sha256_hex(&image(index as u8)),
+            "allowedUse": if index == 5 { "profile" } else { "both" }
+        }));
+        package["nativeRisu"]["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": name, "uri": format!("embeded://module-assets/{index}"), "imageId": id,
+            }));
+    }
+    let (req, handle) = linked_image_server(dir, "module", package, 4);
+    fs::write(file(0), image(10)).unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    fs::remove_file(file(0)).unwrap();
+    fs::remove_file(file(2)).unwrap();
+    fs::write(dir.join("assets/0-before.png"), image(11)).unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    fs::write(file(2), image(12)).unwrap();
+    fs::write(file(3), image(13)).unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    fs::write(dir.join("description.md"), "only text").unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    let saves = handle.join().unwrap();
+    let added = json!(["0-before", "", "png"]);
+    for (step, expected, tags, uploads) in [
+        (0, tuples.clone(), vec![10, 1, 2, 3, 4], vec![10]),
+        (
+            1,
+            json!([tuples[1], tuples[3], tuples[4], added]),
+            vec![1, 3, 4, 11],
+            vec![11],
+        ),
+        (
+            2,
+            json!([tuples[1], tuples[2], tuples[3], tuples[4], added]),
+            vec![1, 12, 13, 4, 11],
+            vec![12, 13],
+        ),
+        (
+            3,
+            json!([tuples[1], tuples[2], tuples[3], tuples[4], added]),
+            vec![1, 12, 13, 4, 11],
+            vec![],
+        ),
+    ] {
+        let (actual_uploads, pkg) = &saves[step];
+        let native = &pkg["nativeRisu"];
+        assert_eq!(native["module"]["assets"], expected, "step {step}");
+        assert_eq!(actual_uploads, &uploads, "step {step}");
+        assert_eq!(pkg["portraitImageId"], "image-5");
+        assert_eq!(native["module"]["icon"], icon);
+        let bindings = native["assets"].as_array().unwrap();
+        let images = pkg["images"].as_array().unwrap();
+        assert_eq!(bindings.len(), tags.len() + 1);
+        assert_eq!(images.len(), tags.len() + 1);
+        // risu-export.ts chooses the numbered URI first, independently of array order.
+        for (index, tag) in tags.iter().chain([5].iter()).enumerate() {
+            let uri = format!("embeded://module-assets/{index}");
+            let binding = bindings.iter().find(|b| b["uri"] == uri).unwrap();
+            let row = images
+                .iter()
+                .find(|im| im["id"] == binding["imageId"])
+                .unwrap();
+            assert_eq!(
+                row["blobHash"],
+                crate::sha256_hex(&image(*tag)),
+                "step {step}, index {index}"
+            );
+            if *tag == 3 || *tag == 13 {
+                assert_eq!(row["id"], "image-3");
+                assert_eq!(row["description"], "metadata-3");
+            }
+            if *tag == 5 {
+                assert_eq!(row["id"], "image-5");
+                assert_eq!(row["allowedUse"], "profile");
+            } else {
+                assert_eq!(binding["name"], expected[index][0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn sync_stages_one_blob_per_digest_and_tracks_edits_during_the_request() {
+    let ws = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    init_workspace(dir, ArtifactKind::Charx, "Snapshot").unwrap();
+    let assets = dir.join("assets/other");
+    fs::create_dir_all(&assets).unwrap();
+    let a = b"\x89PNG\r\n\x1a\nA";
+    // Force the batch to spill, whichever order the hashing workers finish in.
+    let mut large = b"\x89PNG\r\n\x1a\nB".to_vec();
+    large.resize(5 * 1024 * 1024, 7);
+    let b = large.as_slice();
+    let edited = b"\x89PNG\r\n\x1a\nedited";
+    let changing_path = assets.join("a.png");
+    fs::write(&changing_path, a).unwrap();
+    fs::write(assets.join("alias.png"), a).unwrap();
+    fs::write(assets.join("b.png"), b).unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let handle = thread::spawn(move || {
+        let mut pkg = json!({"images": [], "nativeRisu": {"card": {"assets": []}, "assets": []}});
+        let mut uploads = Vec::new();
+        let mut saves = Vec::new();
+        let mut preview = true;
+        while saves.len() < 3 {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let mut body = Vec::new();
+            req.as_reader().read_to_end(&mut body).unwrap();
+            let response = match (req.method().as_str(), req.url()) {
+                ("GET", "/api/session") => json!({"required": false}),
+                ("GET", "/api/resources/content/bot_snapshot") => {
+                    // An editor saves after the local snapshot, before upload.
+                    if preview {
+                        preview = false;
+                    } else if saves.is_empty() {
+                        fs::write(&changing_path, edited).unwrap();
+                    }
+                    json!({"id": "bot_snapshot", "kind": "bot", "revision": saves.len() + 1, "package": pkg})
+                }
+                ("POST", "/api/package-image-blobs") => {
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    let bytes = B64.decode(payload["base64"].as_str().unwrap()).unwrap();
+                    let hash = crate::sha256_hex(&bytes);
+                    uploads.push(hash.clone());
+                    json!({"hash": hash, "mime": "image/png"})
+                }
+                ("POST", "/api/resources/save") => {
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    pkg = payload["model"]["package"].clone();
+                    saves.push((std::mem::take(&mut uploads), pkg.clone()));
+                    if saves.len() == 1 {
+                        // A remote edit links two paths to one image. Only the first
+                        // path was edited locally and needs a new image on the next push.
+                        let shared = pkg["images"][0]["id"].clone();
+                        pkg["nativeRisu"]["assets"][1]["imageId"] = shared.clone();
+                        pkg["portraitImageId"] = shared;
+                        pkg["images"].as_array_mut().unwrap().remove(1);
+                    }
+                    json!({"saved": {"revision": saves.len() + 1}})
+                }
+                other => panic!("unexpected snapshot request: {other:?}"),
+            };
+            req.respond(tiny_http::Response::from_string(response.to_string()))
+                .unwrap();
+        }
+        saves
+    });
+    let req = UimoriPushRequest {
+        base_url,
+        target_id: Some("bot_snapshot".into()),
+        ..Default::default()
+    };
+    let preview = preview_push_to_uimori(dir, &req).unwrap();
+    assert_eq!(preview["changed_asset_count"], 3);
+    assert!(get_uimori_link(dir).is_none());
+    push_to_uimori(dir, &req).unwrap();
+    let first = get_uimori_link(dir).unwrap();
+    push_to_uimori(dir, &req).unwrap();
+    fs::write(dir.join("description.md"), "text only").unwrap();
+    push_to_uimori(
+        dir,
+        &UimoriPushRequest {
+            force_rehash: true,
+            ..req
+        },
+    )
+    .unwrap();
+    let saves = handle.join().unwrap();
+    let (uploads, pkg) = &saves[0];
+    assert_eq!(uploads.len(), 2);
+    assert!(uploads.contains(&crate::sha256_hex(a)));
+    assert!(uploads.contains(&crate::sha256_hex(b)));
+    let images = pkg["images"].as_array().unwrap();
+    assert_eq!(images.len(), 3);
+    assert_ne!(images[0]["id"], images[1]["id"]);
+    assert_eq!(
+        images[0]["blobHash"],
+        first.asset_hashes["assets/other/a.png"]
+    );
+    assert_eq!(
+        images[1]["blobHash"],
+        first.asset_hashes["assets/other/alias.png"]
+    );
+    let stat = &first.asset_stats["assets/other/a.png"];
+    assert_eq!(stat.sha256, crate::sha256_hex(a));
+    assert_eq!(stat.size, a.len() as u64);
+    assert_eq!(saves[1].0, [crate::sha256_hex(edited)]);
+    let second = &saves[1].1;
+    assert_ne!(second["images"][0]["id"], images[0]["id"]);
+    assert_eq!(second["images"][0]["blobHash"], crate::sha256_hex(edited));
+    assert_eq!(second["images"][1]["id"], images[0]["id"]);
+    assert_eq!(second["images"][1]["blobHash"], crate::sha256_hex(a));
+    assert_eq!(second["portraitImageId"], images[0]["id"]);
+    assert_eq!(
+        second["nativeRisu"]["assets"][1]["imageId"],
+        images[0]["id"]
+    );
+    assert!(saves[2].0.is_empty());
+    assert_eq!(saves[2].1["images"], saves[1].1["images"]);
+    let last = get_uimori_link(dir).unwrap();
+    assert_eq!(
+        last.asset_hashes["assets/other/a.png"],
+        crate::sha256_hex(edited)
+    );
+    let stat = &last.asset_stats["assets/other/a.png"];
+    assert_eq!(stat.sha256, crate::sha256_hex(edited));
+    assert_eq!(stat.size, edited.len() as u64);
+}
+
+#[test]
+fn rejected_parallel_upload_never_saves_content_or_advances_the_link() {
+    let ws = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    init_workspace(dir, ArtifactKind::Charx, "Rejected").unwrap();
+    let assets = dir.join("assets/other");
+    fs::create_dir_all(&assets).unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            assets.join(format!("{name}.png")),
+            [b"\x89PNG\r\n\x1a\n", name.as_bytes()].concat(),
+        )
+        .unwrap();
+    }
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    save_uimori_link(
+        dir,
+        &UimoriLinkState {
+            base_url: base_url.clone(),
+            resource_kind: "content".into(),
+            content_kind: Some("bot".into()),
+            target_id: "bot_rejected".into(),
+            title: "Rejected".into(),
+            last_revision: Some(7),
+            asset_hashes: BTreeMap::new(),
+            asset_stats: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    let link_path = dir.join(".uifumi/uimori-link.json");
+    let before = fs::read(&link_path).unwrap();
+    let handle = thread::spawn(move || {
+        let mut uploads = 0;
+        loop {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let mut body = Vec::new();
+            req.as_reader().read_to_end(&mut body).unwrap();
+            let response = match (req.method().as_str(), req.url()) {
+                ("GET", "/api/session") => tiny_http::Response::from_string(r#"{"required":true}"#),
+                ("POST", "/api/session") => tiny_http::Response::from_string("{}").with_header(
+                    tiny_http::Header::from_bytes("Set-Cookie", "session=mock; Path=/").unwrap(),
+                ),
+                ("GET", "/api/resources/content/bot_rejected") => tiny_http::Response::from_string(
+                    r#"{"id":"bot_rejected","kind":"bot","revision":7,"package":{"nativeRisu":{"card":{}}}}"#,
+                ),
+                ("POST", "/api/package-image-blobs") => {
+                    assert!(req
+                        .headers()
+                        .iter()
+                        .any(|h| h.field.equiv("Cookie") && h.value.as_str() == "session=mock"));
+                    uploads += 1;
+                    if uploads == 1 {
+                        tiny_http::Response::from_string(r#"{"hash":"first","mime":"image/png"}"#)
+                    } else {
+                        tiny_http::Response::from_string(r#"{"message":"image rejected"}"#)
+                            .with_status_code(413)
+                    }
+                }
+                ("DELETE", "/api/session") => {
+                    req.respond(tiny_http::Response::from_string("{}")).unwrap();
+                    return uploads;
+                }
+                other => panic!("unexpected request after failed upload: {other:?}"),
+            };
+            req.respond(response).unwrap();
+        }
+    });
+    let error = push_to_uimori(
+        dir,
+        &UimoriPushRequest {
+            base_url,
+            access_token: Some("mock".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(handle.join().unwrap(), 2);
+    assert!(
+        error.contains("assets/other/")
+            && error.contains("413")
+            && error.contains("image rejected"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&link_path).unwrap(), before);
 }
 
 #[test]
@@ -2021,6 +2732,7 @@ fn sync_content_surfaces_actionable_errors_for_unsupported_or_rejected_assets() 
     init_workspace(ws.path(), ArtifactKind::Charx, "BadAssetBot").unwrap();
     let bad_dir = ws.path().join("assets").join("other");
     fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join("first.png"), b"\x89PNG\r\n\x1a\nvalid").unwrap();
     fs::write(bad_dir.join("mystery.bin"), b"not-an-image").unwrap();
 
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -2235,6 +2947,15 @@ fn in_place_sync_preserves_uimori_v1_linked_modules_and_package_extensions() {
     let dir = stage.path().join("linked_v1_bot");
     init_workspace(&dir, ArtifactKind::Charx, "LinkedV1Bot").unwrap();
 
+    let mut raw = crate::workspace::read_raw_sidecar(&dir);
+    raw.module_json = Some(json!({"x-flat-vendor": 17, "extensions":{"uimori":{"local":true}}}));
+    crate::workspace::write_raw_sidecar(&dir, &raw).unwrap();
+    fs::write(
+        dir.join("translation-guide.json"),
+        r#"{"instructions":"local guide"}"#,
+    )
+    .unwrap();
+
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
     let base_url = format!("http://{addr}");
@@ -2273,9 +2994,11 @@ fn in_place_sync_preserves_uimori_v1_linked_modules_and_package_extensions() {
                                     "name": "LinkedV1Bot",
                                     "assets": [],
                                     "extensions": {
-                                        "uimori": {"customFlag": true}
+                                        "risuai": {"onboarding":{"title":"remote only"}},
+                                        "uimori": {"customFlag": true, "translationGuide":{"instructions":"old"}}
                                     }
                                 },
+                                "module": {"extensions":{"uimori":{"remote":true}}},
                                 "assets": [],
                                 "sourceHash": "old"
                             }
@@ -2301,6 +3024,15 @@ fn in_place_sync_preserves_uimori_v1_linked_modules_and_package_extensions() {
                         parsed.pointer("/model/package/nativeRisu/card/extensions/uimori/customFlag"),
                         Some(&json!(true))
                     );
+                    let native = &parsed["model"]["package"]["nativeRisu"];
+                    assert_eq!(native["card"]["extensions"]["risuai"]["onboarding"]["title"], "remote only");
+                    assert_eq!(
+                        native["card"]["extensions"]["uimori"]["translationGuide"]["instructions"],
+                        "local guide"
+                    );
+                    assert_eq!(native["module"]["x-flat-vendor"], 17);
+                    assert_eq!(native["module"]["extensions"]["uimori"]["local"], true);
+                    assert_eq!(native["module"]["extensions"]["uimori"]["remote"], true);
                     tiny_http::Response::from_string(
                         r#"{"saved":{"id":"bot_v1_linked","revision":8},"created":false}"#,
                     )

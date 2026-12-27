@@ -26,18 +26,6 @@ export function reorderList<T>(
   return { next: copy, insertedIndex: dest };
 }
 
-export function remapSelectedIndex(
-  selected: number,
-  fromIndex: number,
-  insertedIndex: number,
-): number {
-  if (selected < 0 || fromIndex === insertedIndex) return selected;
-  if (selected === fromIndex) return insertedIndex;
-  if (fromIndex < selected && selected <= insertedIndex) return selected - 1;
-  if (insertedIndex <= selected && selected < fromIndex) return selected + 1;
-  return selected;
-}
-
 export function reorderLorebook(
   list: readonly LorebookItem[],
   fromIndex: number,

@@ -146,9 +146,16 @@ pub fn append_workspace_sidecar_diagnostics(
 
 pub fn diagnose_workspace(workspace_dir: &Path) -> Result<DiagnosisReport> {
     let doc = load_workspace(workspace_dir)?;
-    let mut report = diagnose_document(&doc);
-    append_workspace_sidecar_diagnostics(workspace_dir, &doc, &mut report);
-    Ok(report)
+    Ok(diagnose_loaded_workspace(workspace_dir, &doc))
+}
+
+pub(crate) fn diagnose_loaded_workspace(
+    workspace_dir: &Path,
+    doc: &WorkspaceDocument,
+) -> DiagnosisReport {
+    let mut report = diagnose_document(doc);
+    append_workspace_sidecar_diagnostics(workspace_dir, doc, &mut report);
+    report
 }
 
 pub(crate) fn parallel_map<T, R, F>(items: &[T], f: F) -> Vec<R>

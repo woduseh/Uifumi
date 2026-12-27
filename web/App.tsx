@@ -18,6 +18,7 @@ import { PackModal } from './components/PackModal';
 import { SectionRail } from './components/SectionRail';
 import { StudioHeader } from './components/StudioHeader';
 import { UimoriModal } from './components/UimoriModal';
+import { useItemSelection } from './hooks/useItemSelection';
 import { useUimoriSync } from './hooks/useUimoriSync';
 import { useWorkspaceSession } from './hooks/useWorkspaceSession';
 import {
@@ -101,7 +102,6 @@ export function App() {
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [previewMode, setPreviewMode] = useState<PreviewMode>('closed');
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('preview');
-  const [activeGreetingIdx, setActiveGreetingIdx] = useState<number>(-1);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -197,15 +197,17 @@ export function App() {
       setOnboardingOpen(false);
       setDiagnosticsOpen(false);
       setPreviewMode('closed');
-      setActiveGreetingIdx(-1);
+      selectGreeting();
       setFocusRequest(null);
       setSection(defaultSectionForKind(loaded.kind));
       refreshUimoriLinkRef.current(loaded.workspace_dir);
     },
     onWorkspaceClosed: () => {
       resetUimoriLinkRef.current();
+      setToast(null);
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       setPreviewMode('closed');
-      setActiveGreetingIdx(-1);
+      selectGreeting();
       setFocusRequest(null);
       setDiagnosticsOpen(false);
       setOnboardingOpen(false);
@@ -240,6 +242,7 @@ export function App() {
     openWorkspaceDir,
     closeWorkspace,
     syncBackendDocument,
+    reviewConflicts,
     resolveKeepOurs,
     resolveAcceptDisk,
     removeRecent,
@@ -249,6 +252,12 @@ export function App() {
     handleCreate,
     runPack,
   } = session;
+
+  const [activeGreetingIdx, selectGreeting, greetingKey] = useItemSelection(doc?.greetings ?? []);
+  const setActiveGreetingIdx = useCallback(
+    (idx: number) => selectGreeting(docRef.current?.greetings[idx]),
+    [docRef, selectGreeting],
+  );
 
   useEffect(() => {
     if (conflicts.length === 0) {
@@ -481,11 +490,10 @@ export function App() {
         emitFocusFile(file, line);
         if (file.startsWith('lorebook/')) setSection('lorebook');
         else if (file === 'first-message.md') {
-          setActiveGreetingIdx(-1);
+          selectGreeting();
           setSection('greetings');
         } else if (file.startsWith('greetings/')) {
-          const idx = docRef.current?.greetings.findIndex((g) => g.file_path === file) ?? -1;
-          setActiveGreetingIdx(idx);
+          selectGreeting(docRef.current?.greetings.find((g) => g.file_path === file));
           setSection('greetings');
         } else if (file.startsWith('onboarding/')) setSection('onboarding');
         else if (file.startsWith('scripts/')) setSection('scripts');
@@ -498,7 +506,7 @@ export function App() {
         } else setSection('overview');
       });
     },
-    [docRef, emitFocusFile],
+    [docRef, emitFocusFile, selectGreeting],
   );
 
   const handleSelectPalette = useCallback(
@@ -507,17 +515,12 @@ export function App() {
       setOnboardingOpen(false);
       setPreviewMode((m) => (m === 'fullscreen' ? 'closed' : m));
       if (entry.section === 'greetings' && entry.file) {
-        if (entry.file === 'first-message.md') {
-          setActiveGreetingIdx(-1);
-        } else {
-          const idx = docRef.current?.greetings.findIndex((g) => g.file_path === entry.file) ?? -1;
-          setActiveGreetingIdx(idx);
-        }
+        selectGreeting(docRef.current?.greetings.find((g) => g.file_path === entry.file));
       }
       setSection(entry.section);
       if (entry.file) emitFocusFile(entry.file);
     },
-    [docRef, emitFocusFile],
+    [docRef, emitFocusFile, selectGreeting],
   );
 
   const dismissOnboarding = () => {
@@ -671,7 +674,9 @@ export function App() {
             <button
               type="button"
               className="btn-primary btn-compact"
-              onClick={() => setConflictModalOpen(true)}
+              onClick={async () => {
+                if (await reviewConflicts()) setConflictModalOpen(true);
+              }}
             >
               충돌 해결하기
             </button>
@@ -806,9 +811,10 @@ export function App() {
                       <GreetingsStudio
                         doc={doc}
                         selectedIdx={activeGreetingIdx}
+                        selectedKey={greetingKey}
                         focusRequest={focusRequest}
                         findings={diagnosis?.findings}
-                        onSelectIdx={setActiveGreetingIdx}
+                        onSelect={selectGreeting}
                         onOpenFullscreenPreview={(idx) => {
                           setActiveGreetingIdx(idx);
                           setDiagnosticsOpen(false);

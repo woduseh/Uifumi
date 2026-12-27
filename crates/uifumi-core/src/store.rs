@@ -11,7 +11,7 @@ use crate::{
         collect_normalized_managed_disk_files, collect_normalized_managed_disk_files_under,
         load_workspace, materialize_workspace_files, read_normalized_disk_file,
         reload_workspace_paths, save_delta_files_with_cas, save_workspace_incremental_with_options,
-        workspace_changes, FileDelta, SaveConflict, WorkspaceDocument, WorkspacePatch,
+        workspace_changes, FileDelta, SaveConflict, SavePolicy, WorkspaceDocument, WorkspacePatch,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,7 @@ impl WorkspaceEdit {
             path,
             &mut self.disk_baselines,
             &delta,
-            &HashSet::new(),
+            &SavePolicy::default(),
             &self.document,
         )?;
         check_save_conflicts(&conflicts)
@@ -80,7 +80,7 @@ impl WorkspaceEntry {
         &mut self,
         path: &Path,
         mut next: WorkspaceDocument,
-        force: &HashSet<String>,
+        policy: &SavePolicy,
         mode: SaveMode,
     ) -> Result<StoreSaveResult, String> {
         let mut pending = self.pending.clone();
@@ -89,12 +89,12 @@ impl WorkspaceEntry {
             Default::default()
         } else {
             let (written, deleted, conflicts) =
-                save_delta_files_with_cas(path, &mut self.disk_baselines, &pending, force, &next)
+                save_delta_files_with_cas(path, &mut self.disk_baselines, &pending, policy, &next)
                     .map_err(|e| e.to_string())?;
             if matches!(mode, SaveMode::AbortOnConflict) {
                 check_save_conflicts(&conflicts).map_err(|e| e.to_string())?;
             }
-            pending.retain(|p, _| !conflicts.is_empty() && !force.contains(p));
+            pending.retain(|p, _| !policy.resolved(p, &conflicts));
             (written, deleted, conflicts)
         };
 
@@ -343,6 +343,21 @@ impl WorkspaceStore {
         save: bool,
         force_paths: Vec<String>,
     ) -> Result<StoreSaveResult, String> {
+        self.apply_patches_with_policy(
+            workspace_dir,
+            patches,
+            save,
+            SavePolicy::force_only(force_paths.into_iter().collect()),
+        )
+    }
+
+    pub(crate) fn apply_patches_with_policy(
+        &self,
+        workspace_dir: &str,
+        patches: Vec<WorkspacePatch>,
+        save: bool,
+        policy: SavePolicy,
+    ) -> Result<StoreSaveResult, String> {
         let lock = self.slot(workspace_dir);
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         let ws_path = Path::new(workspace_dir);
@@ -356,7 +371,7 @@ impl WorkspaceStore {
         let saved = entry.persist(
             ws_path,
             next_doc,
-            &force_paths.into_iter().collect(),
+            &policy,
             if save {
                 SaveMode::ResolveConflicts
             } else {
@@ -379,7 +394,12 @@ impl WorkspaceStore {
         let force_set = force_paths.into_iter().collect();
         let saved = if let Some(entry) = guard.as_mut() {
             let next = document.unwrap_or_else(|| entry.document.clone());
-            entry.persist(ws_path, next, &force_set, SaveMode::ResolveConflicts)?
+            entry.persist(
+                ws_path,
+                next,
+                &SavePolicy::force_only(force_set),
+                SaveMode::ResolveConflicts,
+            )?
         } else {
             let target =
                 document.ok_or_else(|| "열린 워크스페이스 세션이 없습니다.".to_string())?;
@@ -525,7 +545,7 @@ impl WorkspaceStore {
         let report = entry.persist(
             ws_path,
             candidate,
-            &HashSet::new(),
+            &SavePolicy::default(),
             SaveMode::AbortOnConflict,
         )?;
         let self_written = report.written.into_iter().chain(report.deleted).collect();

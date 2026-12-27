@@ -1,82 +1,23 @@
 use super::{
-    client::{build_uimori_agent, parse_json_or_err, HttpBytesResponse, UimoriClient},
-    get_uimori_link, save_uimori_link, AssetStatEntry, UimoriLinkState, UimoriPushResult,
-    MAX_UIMORI_IMAGE_BYTES,
+    client::{parse_json_or_err, UimoriClient},
+    sync_assets::AssetSnapshot,
+    write_link, LinkedWorkspace, UimoriLinkState, UimoriPushRequest, UimoriPushResult,
 };
 use crate::{
-    codec_charx::{
-        normalize_zip_path, reconcile_card_asset_paths, resolve_local_asset_path,
-    },
-    diagnose::parallel_map,
-    sha256_file_hex, sha256_hex,
+    codec_charx::{reconcile_card_asset_paths, resolve_local_asset_path},
+    sha256_hex,
     workspace::{
-        build_charx_doc_values, build_risum_doc_value, scan_assets, ArtifactKind, RawSidecar,
-        WorkspaceDocument,
+        build_charx_doc_values, build_risum_doc_value, risum_asset_entries, ArtifactKind,
+        AssetEntry,
     },
     Result, UifumiError,
 };
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fs,
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex,
-    },
-    time::{SystemTime, UNIX_EPOCH},
+    collections::{HashMap, HashSet},
+    path::Path,
 };
 use uuid::Uuid;
-
-fn detect_supported_uimori_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.is_empty() || bytes.len() > MAX_UIMORI_IMAGE_BYTES {
-        return None;
-    }
-    if bytes.len() >= 8 && bytes[..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
-        return Some("image/png");
-    }
-    if bytes.len() >= 4
-        && bytes[0] == 255
-        && bytes[1] == 216
-        && bytes[bytes.len() - 2] == 255
-        && bytes[bytes.len() - 1] == 217
-    {
-        return Some("image/jpeg");
-    }
-    if bytes.len() >= 20 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-        let chunk = &bytes[12..16];
-        if riff_len + 8 == bytes.len() && (chunk == b"VP8 " || chunk == b"VP8L" || chunk == b"VP8X")
-        {
-            return Some("image/webp");
-        }
-    }
-    if bytes.len() >= 14
-        && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a")
-        && *bytes.last().unwrap_or(&0) == 0x3b
-    {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 24 && &bytes[4..8] == b"ftyp" {
-        let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        if (24..=bytes.len()).contains(&box_size) {
-            let major = &bytes[8..12];
-            if major == b"avif" || major == b"avis" {
-                return Some("image/avif");
-            }
-            let compat_count = (box_size - 16) / 4;
-            for idx in 0..compat_count {
-                let start = 16 + idx * 4;
-                let brand = &bytes[start..start + 4];
-                if brand == b"avif" || brand == b"avis" {
-                    return Some("image/avif");
-                }
-            }
-        }
-    }
-    None
-}
 
 fn mime_to_ext(mime: &str) -> &str {
     if mime == "image/jpeg" {
@@ -94,538 +35,428 @@ fn is_embedded_module_uri(uri: &str) -> bool {
     uri.starts_with("embeded://__risu_module__/") || uri.starts_with("embedded://__risu_module__/")
 }
 
-
-const RACY_STAT_WINDOW_NS: u128 = 50_000_000;
-
-fn file_mtime_parts(meta: &fs::Metadata) -> Option<(u64, u32)> {
-    let dur = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some((dur.as_secs(), dur.subsec_nanos()))
+#[derive(Clone, Copy)]
+struct ImageBinding<'a> {
+    name: &'a str,
+    uri: &'a str,
+    image_id: Option<&'a str>,
 }
 
-fn system_now_ns() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
+struct ImageBindings<'a> {
+    ordered: Vec<(&'a AssetEntry, Vec<ImageBinding<'a>>)>,
+    embedded: Vec<ImageBinding<'a>>,
+    module_icon: Option<&'a str>,
 }
 
-type AssetHashes = (BTreeMap<String, String>, BTreeMap<String, AssetStatEntry>);
+fn card_bindings<'a>(
+    linked: &'a LinkedWorkspace,
+    card: &'a Value,
+    native: &[ImageBinding<'a>],
+    unmapped: &[&'a Value],
+    portrait: Option<&str>,
+) -> ImageBindings<'a> {
+    let mut by_path: HashMap<String, Vec<ImageBinding<'a>>> = HashMap::new();
+    let mut embedded = Vec::new();
+    for &binding in native {
+        if is_embedded_module_uri(binding.uri) {
+            if !linked.doc.assets.is_empty() {
+                embedded.push(binding);
+            }
+        } else if let Some(path) = resolve_local_asset_path(binding.uri) {
+            by_path.entry(path).or_default().push(binding);
+        }
+    }
+    // Imported aliases can have separate image IDs and metadata even when they
+    // point to one file. A new local alias shares the path's first image.
+    let rows = card.pointer("/data/assets").and_then(Value::as_array);
+    for row in rows.into_iter().flatten() {
+        let (Some(uri), Some(name)) = (row["uri"].as_str(), row["name"].as_str()) else {
+            continue;
+        };
+        if let Some(path) = resolve_local_asset_path(uri) {
+            let bindings = by_path.entry(path).or_default();
+            if !bindings.iter().any(|b| b.uri == uri && b.name == name) {
+                let image_id = bindings.first().and_then(|b| b.image_id);
+                bindings.push(ImageBinding {
+                    name,
+                    uri,
+                    image_id,
+                });
+            }
+        }
+    }
 
-pub fn compute_workspace_asset_hashes_with_cache(
-    workspace_dir: &Path,
-    prev_stats: Option<&BTreeMap<String, AssetStatEntry>>,
-    force_rehash: bool,
-) -> AssetHashes {
-    checked_asset_hashes(workspace_dir, prev_stats, force_rehash).unwrap_or_default()
+    // Uimori exports images added outside nativeRisu at these paths. Only reuse
+    // the ID when the previous pull actually saw the corresponding blob there.
+    for image in unmapped {
+        let (Some(id), Some(mime)) = (image["id"].as_str(), image["mime"].as_str()) else {
+            continue;
+        };
+        let ext = mime_to_ext(mime);
+        let mut rebind = |path: String| {
+            if linked
+                .link
+                .asset_hashes
+                .get(&path)
+                .is_some_and(|hash| image["blobHash"] == *hash)
+            {
+                if let Some(bindings) = by_path.get_mut(&path) {
+                    for binding in bindings {
+                        binding.image_id.get_or_insert(id);
+                    }
+                }
+            }
+        };
+        rebind(format!("assets/uimori/{id}.{ext}"));
+        if Some(id) == portrait {
+            rebind(format!("assets/icon/image/main.{ext}"));
+        }
+    }
+    let ordered = linked
+        .doc
+        .assets
+        .iter()
+        .map(|asset| {
+            let bindings = by_path.remove(&asset.path).unwrap_or_else(|| {
+                vec![ImageBinding {
+                    name: &asset.name,
+                    uri: "",
+                    image_id: None,
+                }]
+            });
+            (asset, bindings)
+        })
+        .collect();
+    ImageBindings {
+        ordered,
+        embedded,
+        module_icon: None,
+    }
 }
 
-pub(super) fn checked_asset_hashes(
-    workspace_dir: &Path,
-    prev_stats: Option<&BTreeMap<String, AssetStatEntry>>,
-    force_rehash: bool,
-) -> Result<AssetHashes> {
-    let assets = scan_assets(workspace_dir)?;
-    let now_ns = system_now_ns();
-    let mut hashes = BTreeMap::new();
-    let mut next_stats = BTreeMap::new();
-    let mut to_hash: Vec<(String, PathBuf, u64, u64, u32)> = Vec::new();
+fn module_slot(uri: &str) -> Option<usize> {
+    let suffix = uri
+        .strip_prefix("embeded://module-assets/")
+        .or_else(|| uri.strip_prefix("embeded://__risu_module__/module-assets/"))?;
+    suffix.split('.').next()?.parse().ok()
+}
 
-    for a in assets {
-        let full = workspace_dir.join(a.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let meta = fs::metadata(&full)?;
-        let size = meta.len();
-        let (mtime_sec, mtime_nsec) = file_mtime_parts(&meta).unwrap_or((0, 0));
-        let mtime_ns = (mtime_sec as u128) * 1_000_000_000 + (mtime_nsec as u128);
-        let is_racy = now_ns.saturating_sub(mtime_ns) < RACY_STAT_WINDOW_NS;
+fn module_bindings<'a, 'doc: 'a>(
+    linked: &LinkedWorkspace,
+    pkg: &Value,
+    entries: &'a mut [(&'doc AssetEntry, Value)],
+    native: &[ImageBinding<'a>],
+    images: &HashMap<&'a str, &Value>,
+    unmapped: &[&'a Value],
+) -> ImageBindings<'a> {
+    let module = &pkg["nativeRisu"]["module"];
+    let old = module["assets"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut by_name: HashMap<&str, Vec<ImageBinding<'a>>> = HashMap::new();
+    for &binding in native {
+        by_name.entry(binding.name).or_default().push(binding);
+    }
 
-        if !force_rehash && !is_racy {
-            if let Some(cached) = prev_stats.and_then(|m| m.get(&a.path)) {
-                if cached.size == size
-                    && cached.mtime_sec == mtime_sec
-                    && cached.mtime_nsec == mtime_nsec
-                    && !cached.sha256.is_empty()
+    // The separate module icon follows all numbered payloads, even if a normal
+    // asset is also named "main". It is not part of the module.assets array.
+    let module_icon = by_name.get_mut("main").and_then(|main| {
+        let ordinary = old.iter().filter(|tuple| tuple[0] == "main").count();
+        if main.len() <= ordinary {
+            return None;
+        }
+        let position = main
+            .iter()
+            .position(|b| module_slot(b.uri) == Some(old.len()))
+            .or_else(|| {
+                main.iter()
+                    .position(|b| b.image_id == pkg["portraitImageId"].as_str())
+            })
+            .or_else(|| module.get("icon").map(|_| main.len() - 1))?;
+        main.remove(position)
+            .image_id
+            .filter(|id| !entries.is_empty() && images.contains_key(id))
+    });
+
+    // Give previously linked paths first claim on their image. Inserting a new
+    // same-name file must not steal a surviving sibling's ID and description.
+    let mut ids = vec![None; entries.len()];
+    for linked_first in [true, false] {
+        for (index, (asset, tuple)) in entries.iter_mut().enumerate() {
+            let previous = linked.link.asset_hashes.get(&asset.path);
+            if previous.is_some() != linked_first {
+                continue;
+            }
+            let name = tuple[0].as_str().unwrap_or(&asset.name);
+            let Some(candidates) = by_name.get_mut(name).filter(|items| !items.is_empty()) else {
+                if let Some(hash) = previous {
+                    ids[index] = unmapped
+                        .iter()
+                        .find(|img| img["blobHash"] == *hash && img["title"] == name)
+                        .and_then(|img| img["id"].as_str());
+                }
+                continue;
+            };
+            let (choice, _) = candidates
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, binding)| {
+                    let slot = module_slot(binding.uri);
+                    let same_origin = slot
+                        .and_then(|i| old.get(i))
+                        .is_some_and(|original| original[0] == tuple[0] && original[1] == tuple[1]);
+                    let same_bytes = binding
+                        .image_id
+                        .and_then(|id| images.get(id))
+                        .is_some_and(|img| previous.is_some_and(|hash| img["blobHash"] == *hash));
+                    (same_origin, same_bytes, slot == Some(index))
+                })
+                .unwrap();
+            let matched = candidates.remove(choice);
+            ids[index] = matched.image_id;
+            // Older Uifumi workspaces kept only the three standard tuple fields.
+            if let Some(original) = module_slot(matched.uri)
+                .and_then(|i| old.get(i))
+                .and_then(Value::as_array)
+            {
+                if let Some(fields) = tuple
+                    .as_array_mut()
+                    .filter(|f| f.len() == 3 && original.starts_with(f))
                 {
-                    hashes.insert(a.path.clone(), cached.sha256.clone());
-                    next_stats.insert(a.path, cached.clone());
-                    continue;
+                    fields.extend_from_slice(&original[3..]);
                 }
             }
         }
-        to_hash.push((a.path, full, size, mtime_sec, mtime_nsec));
     }
-
-    let computed: Vec<Result<(String, AssetStatEntry)>> =
-        parallel_map(&to_hash, |(rel, full, size, mtime_sec, mtime_nsec)| {
-            let sha = sha256_file_hex(full)?;
-            Ok((
-                rel.clone(),
-                AssetStatEntry {
-                    size: *size,
-                    mtime_sec: *mtime_sec,
-                    mtime_nsec: *mtime_nsec,
-                    sha256: sha,
-                },
-            ))
-        });
-
-    for item in computed {
-        let item = item?;
-        hashes.insert(item.0.clone(), item.1.sha256.clone());
-        next_stats.insert(item.0, item.1);
+    let ordered = entries
+        .iter()
+        .zip(ids)
+        .map(|((asset, tuple), image_id)| {
+            let name = tuple[0].as_str().unwrap_or(&asset.name);
+            (
+                *asset,
+                vec![ImageBinding {
+                    name,
+                    uri: "",
+                    image_id,
+                }],
+            )
+        })
+        .collect();
+    ImageBindings {
+        ordered,
+        embedded: Vec::new(),
+        module_icon,
     }
-
-    Ok((hashes, next_stats))
 }
 
-pub fn compute_workspace_asset_hashes(workspace_dir: &Path) -> BTreeMap<String, String> {
-    let existing = get_uimori_link(workspace_dir);
-    let prev = existing.as_ref().map(|l| &l.asset_stats);
-    let (hashes, _) = compute_workspace_asset_hashes_with_cache(workspace_dir, prev, false);
-    hashes
+fn new_image_id() -> String {
+    format!("img-{}", &Uuid::new_v4().simple().to_string()[..16])
 }
 
-
-struct ExistingAssetRef {
-    name: String,
-    uri: String,
-    image_id: String,
-}
-
-#[allow(clippy::too_many_arguments)]
 fn sync_content_assets_in_place(
     client: &mut UimoriClient,
     workspace_dir: &Path,
-    doc: &crate::workspace::WorkspaceDocument,
-    raw: &crate::workspace::RawSidecar,
-    link: &UimoriLinkState,
-    current_hashes: &BTreeMap<String, String>,
+    linked: &LinkedWorkspace,
+    snapshot: &mut AssetSnapshot,
     pkg: &mut Value,
-    card_full: Option<&mut Value>,
+    card: Option<&Value>,
     next_mod_inner: &mut Value,
-) -> Result<Option<()>> {
-    let existing_images: HashMap<String, Value> = pkg
-        .get("images")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|img| {
-                    let id = img.get("id").and_then(|v| v.as_str())?;
-                    Some((id.to_string(), img.clone()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let existing_portrait = pkg
-        .get("portraitImageId")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    let existing_native_assets: Vec<ExistingAssetRef> = pkg
-        .pointer("/nativeRisu/assets")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    Some(ExistingAssetRef {
-                        name: item.get("name")?.as_str()?.to_string(),
-                        uri: item.get("uri")?.as_str()?.to_string(),
-                        image_id: item.get("imageId")?.as_str()?.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut by_local_path: HashMap<String, ExistingAssetRef> = HashMap::new();
-    let mut by_name: HashMap<String, ExistingAssetRef> = HashMap::new();
-    let mut preserved_embedded: Vec<ExistingAssetRef> = Vec::new();
-
-    for entry in existing_native_assets {
-        if is_embedded_module_uri(&entry.uri) {
-            if !doc.assets.is_empty() {
-                preserved_embedded.push(entry);
-            }
-            continue;
-        }
-        if let Some(local_path) = resolve_local_asset_path(&entry.uri) {
-            by_local_path.entry(local_path).or_insert_with(|| ExistingAssetRef {
-                name: entry.name.clone(),
-                uri: entry.uri.clone(),
-                image_id: entry.image_id.clone(),
-            });
-        }
-        by_name.entry(entry.name.clone()).or_insert(entry);
-    }
-
-    let risum_path_map: HashMap<String, (&str, &str)> = raw
-        .risum_asset_map
-        .iter()
-        .map(|rec| (normalize_zip_path(&rec.file_path), (rec.name.as_str(), rec.uri.as_str())))
+) -> Result<()> {
+    let LinkedWorkspace { doc, link, .. } = linked;
+    let existing_images: HashMap<&str, &Value> = pkg["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|img| Some((img["id"].as_str()?, img)))
         .collect();
-
-    let mut pending_reads: HashMap<String, (String, Vec<u8>)> = HashMap::new();
-    for asset in &doc.assets {
-        let norm_path = normalize_zip_path(&asset.path);
-        let unchanged = link.asset_hashes.contains_key(&asset.path)
-            && link.asset_hashes.get(&asset.path) == current_hashes.get(&asset.path);
-        let matched = if doc.kind == ArtifactKind::Charx {
-            by_local_path.get(&norm_path)
-        } else {
-            risum_path_map
-                .get(&norm_path)
-                .and_then(|(name, _)| by_name.get(*name))
-                .or_else(|| by_name.get(&asset.name))
-        };
-        if unchanged && matched.is_some_and(|m| existing_images.contains_key(&m.image_id)) {
-            continue;
-        }
-        let full = workspace_dir.join(asset.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let bytes = fs::read(&full)?;
-        if bytes.is_empty() {
-            return Err(UifumiError::Format(format!(
-                "에셋 파일이 비어 있어 Uimori에 업로드할 수 없습니다: {}",
-                asset.path
-            )));
-        }
-        if bytes.len() > MAX_UIMORI_IMAGE_BYTES {
-            return Err(UifumiError::Format(format!(
-                "에셋 크기가 Uimori 이미지 업로드 한도(90 MiB)를 초과했습니다: {} ({} bytes)",
-                asset.path,
-                bytes.len()
-            )));
-        }
-        if detect_supported_uimori_image_mime(&bytes).is_none() {
-            return Err(UifumiError::Format(format!(
-                "Uimori 인플레이스 이미지 업로드는 PNG·JPEG·WebP·GIF·AVIF만 지원합니다: {} (원격 에셋을 유지하려면 keep_remote_assets: true, 아카이브 전체 임포트가 필요하면 --create-new를 사용하세요)",
-                asset.path
-            )));
-        }
-        let sha = sha256_hex(&bytes);
-        pending_reads.insert(asset.path.clone(), (sha, bytes));
-    }
-
-    let mut unique_uploads: Vec<(String, String, Vec<u8>)> = Vec::new();
-    let mut seen_shas: HashSet<String> = HashSet::new();
-    for (rel_path, (sha, bytes)) in &pending_reads {
-        if seen_shas.insert(sha.clone()) {
-            unique_uploads.push((rel_path.clone(), sha.clone(), bytes.clone()));
-        }
-    }
-
-    let mut uploaded_blobs: HashMap<String, (String, String)> = HashMap::new();
-    if unique_uploads.len() <= 1 {
-        for (rel_path, sha, bytes) in &unique_uploads {
-            let resp = client.post_json(
-                "/api/package-image-blobs",
-                &json!({ "base64": B64.encode(bytes) }),
-            )?;
-            let parsed = parse_json_or_err(&resp, &format!("에셋 이미지 업로드 ({rel_path})"))?;
-            let hash = parsed
-                .get("hash")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    UifumiError::Format(format!(
-                        "Uimori 이미지 업로드 응답에 hash가 없습니다 ({rel_path})."
-                    ))
-                })?
-                .to_string();
-            let mime = parsed
-                .get("mime")
-                .and_then(|v| v.as_str())
-                .unwrap_or("image/webp")
-                .to_string();
-            uploaded_blobs.insert(sha.clone(), (hash, mime));
-        }
+    let existing_portrait = pkg["portraitImageId"].as_str();
+    let native: Vec<_> = pkg["nativeRisu"]["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(ImageBinding {
+                name: row["name"].as_str()?,
+                uri: row["uri"].as_str()?,
+                image_id: Some(row["imageId"].as_str()?),
+            })
+        })
+        .collect();
+    let bound: HashSet<_> = native.iter().filter_map(|b| b.image_id).collect();
+    let unmapped: Vec<_> = pkg["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|img| img["id"].as_str().is_some_and(|id| !bound.contains(id)))
+        .collect();
+    let mut module_entries = Vec::new();
+    let ImageBindings {
+        ordered,
+        embedded,
+        module_icon,
+    } = if let Some(card) = card {
+        card_bindings(linked, card, &native, &unmapped, existing_portrait)
     } else {
-        let base_url = client.base.clone();
-        let origin = client.origin.clone();
-        let cookie_hdr = client.cookie_header();
-        let workers = unique_uploads.len().min(8);
-        let next_idx = AtomicUsize::new(0);
-        type UploadOutcome = Result<(String, String, String)>;
-        let results: Mutex<Vec<UploadOutcome>> =
-            Mutex::new(Vec::with_capacity(unique_uploads.len()));
+        module_entries = risum_asset_entries(doc, &linked.raw)?;
+        module_bindings(
+            linked,
+            pkg,
+            &mut module_entries,
+            &native,
+            &existing_images,
+            &unmapped,
+        )
+    };
 
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let base_url = base_url.clone();
-                let origin = origin.clone();
-                let cookie_hdr = cookie_hdr.clone();
-                let uploads_ref = &unique_uploads;
-                let next_ref = &next_idx;
-                let results_ref = &results;
-                s.spawn(move || {
-                    let agent = build_uimori_agent();
-                    let url = format!("{base_url}/api/package-image-blobs");
-                    loop {
-                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if i >= uploads_ref.len() {
-                            break;
-                        }
-                        let (rel_path, sha, bytes) = &uploads_ref[i];
-                        let payload = match serde_json::to_vec(&json!({ "base64": B64.encode(bytes) })) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                if let Ok(mut g) = results_ref.lock() {
-                                    g.push(Err(e.into()));
-                                }
-                                break;
-                            }
-                        };
-                        let mut req = agent
-                            .post(&url)
-                            .header("Origin", &origin)
-                            .header("Content-Type", "application/json");
-                        if let Some(ref c) = cookie_hdr {
-                            req = req.header("Cookie", c);
-                        }
-                        let outcome = match req.send(&payload) {
-                            Ok(resp) => {
-                                let status = resp.status().as_u16();
-                                let headers = UimoriClient::collect_headers(&resp);
-                                match resp
-                                    .into_body()
-                                    .with_config()
-                                    .limit(256 * 1024 * 1024)
-                                    .read_to_vec()
-                                {
-                                    Ok(body) => {
-                                        let http_resp = HttpBytesResponse {
-                                            status,
-                                            body,
-                                            headers,
-                                        };
-                                        parse_json_or_err(
-                                            &http_resp,
-                                            &format!("에셋 이미지 업로드 ({rel_path})"),
-                                        )
-                                        .and_then(|parsed| {
-                                            let hash = parsed
-                                                .get("hash")
-                                                .and_then(|v| v.as_str())
-                                                .ok_or_else(|| {
-                                                    UifumiError::Format(format!(
-                                                        "Uimori 이미지 업로드 응답에 hash가 없습니다 ({rel_path})."
-                                                    ))
-                                                })?
-                                                .to_string();
-                                            let mime = parsed
-                                                .get("mime")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("image/webp")
-                                                .to_string();
-                                            Ok((sha.clone(), hash, mime))
-                                        })
-                                    }
-                                    Err(e) => Err(UifumiError::Format(format!(
-                                        "Uimori 응답 읽기 실패 ({url}, {rel_path}): {e}"
-                                    ))),
-                                }
-                            }
-                            Err(e) => Err(UifumiError::Format(format!(
-                                "Uimori 서버에 연결하지 못했습니다 ({url}, {rel_path}): {e}"
-                            ))),
-                        };
-                        if let Ok(mut g) = results_ref.lock() {
-                            g.push(outcome);
-                        }
-                    }
-                });
-            }
-        });
-
-        for item in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            let (sha, hash, mime) = item?;
-            uploaded_blobs.insert(sha, (hash, mime));
-        }
-    }
-
-    let mut next_images: Vec<Value> = Vec::new();
-    let mut next_native_assets: Vec<Value> = Vec::new();
-    let mut used_image_ids: HashSet<String> = HashSet::new();
-    let mut risum_tuples: Vec<Value> = Vec::new();
-    let mut portrait_candidates: Vec<(bool, String)> = Vec::new();
-
-    if doc.kind == ArtifactKind::Charx {
-        for emb in preserved_embedded {
-            if let Some(img) = existing_images.get(&emb.image_id) {
-                if used_image_ids.insert(emb.image_id.clone()) {
-                    next_images.push(img.clone());
-                }
-                next_native_assets.push(json!({
-                    "name": emb.name,
-                    "uri": emb.uri,
-                    "imageId": emb.image_id,
-                }));
-            }
-        }
-    }
-
-    let mut has_main_icon = false;
-    for asset in &doc.assets {
-        let norm_path = normalize_zip_path(&asset.path);
-        let unchanged = link.asset_hashes.contains_key(&asset.path)
-            && link.asset_hashes.get(&asset.path) == current_hashes.get(&asset.path);
-        let matched = if doc.kind == ArtifactKind::Charx {
-            by_local_path.get(&norm_path)
-        } else {
-            risum_path_map
-                .get(&norm_path)
-                .and_then(|(name, _)| by_name.get(*name))
-                .or_else(|| by_name.get(&asset.name))
-        };
-
-        if unchanged {
-            if let Some(m) = matched {
-                if let Some(existing_img) = existing_images.get(&m.image_id) {
-                    if used_image_ids.insert(m.image_id.clone()) {
-                        next_images.push(existing_img.clone());
-                    }
-                    let is_icon = norm_path.starts_with("assets/icon/");
-                    if is_icon && m.name == "main" {
-                        has_main_icon = true;
-                    }
-                    let allowed_use = existing_img
-                        .get("allowedUse")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("both");
-                    if allowed_use != "inline" && (is_icon || m.name == "main") {
-                        portrait_candidates.push((is_icon && m.name == "main", m.image_id.clone()));
-                    }
-                    next_native_assets.push(json!({
-                        "name": m.name,
-                        "uri": m.uri,
-                        "imageId": m.image_id,
-                    }));
-                    if doc.kind == ArtifactKind::Risum {
-                        let ext = existing_img
-                            .get("mime")
-                            .and_then(|v| v.as_str())
-                            .map(mime_to_ext)
-                            .unwrap_or(if asset.ext.is_empty() { "webp" } else { &asset.ext });
-                        risum_tuples.push(json!([m.name, m.uri, ext]));
-                    }
-                    continue;
-                }
-            }
-        }
-
-        let (sha, _) = pending_reads
+    // Resolve each binding once and validate the whole batch before the first POST.
+    let mut uploads = snapshot.uploads(workspace_dir);
+    let mut sources = Vec::with_capacity(doc.assets.len());
+    let mut unchanged_ids = HashSet::new();
+    for (asset, bindings) in ordered {
+        let stat = snapshot
+            .stats
             .get(&asset.path)
-            .ok_or_else(|| UifumiError::Format(format!("에셋 읽기 실패: {}", asset.path)))?;
-        let (server_hash, server_mime) = uploaded_blobs
-            .get(sha)
-            .ok_or_else(|| UifumiError::Format(format!("에셋 업로드 결과 누락: {}", asset.path)))?;
-
-        let image_id = match matched {
-            Some(m) if !used_image_ids.contains(&m.image_id) => m.image_id.clone(),
-            _ => format!("img-{}", &Uuid::new_v4().simple().to_string()[..16]),
-        };
-        used_image_ids.insert(image_id.clone());
-
-        let prev_img = existing_images.get(&image_id);
-        let ext = mime_to_ext(server_mime);
-        let is_icon = norm_path.starts_with("assets/icon/");
-        let asset_name = if let Some(m) = matched {
-            m.name.clone()
-        } else if doc.kind == ArtifactKind::Charx && is_icon && !has_main_icon {
-            has_main_icon = true;
-            "main".to_string()
-        } else {
-            asset.name.clone()
-        };
-        if is_icon && asset_name == "main" {
-            has_main_icon = true;
+            .ok_or_else(|| UifumiError::Format(format!("에셋 정보 누락: {}", asset.path)))?;
+        let changed = link.asset_hashes.get(&asset.path) != Some(&stat.sha256);
+        for binding in &bindings {
+            if let Some(id) = binding
+                .image_id
+                .filter(|id| !changed && existing_images.contains_key(id))
+            {
+                unchanged_ids.insert(id);
+            } else {
+                uploads.prepare(&asset.path, stat.size, &stat.sha256)?;
+            }
         }
+        sources.push((asset, &stat.sha256, changed, bindings));
+    }
+    let uploaded_blobs = uploads.send(client)?;
 
-        let uri = if doc.kind == ArtifactKind::Charx {
-            matched
-                .map(|m| m.uri.clone())
-                .unwrap_or_else(|| format!("embeded://{norm_path}"))
-        } else {
-            matched
-                .filter(|m| m.uri.starts_with("embeded://module-assets/"))
-                .map(|m| m.uri.clone())
-                .unwrap_or_else(|| format!("embeded://module-assets/{image_id}.{ext}"))
-        };
-
-        let allowed_use = prev_img
-            .and_then(|v| v.get("allowedUse"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("both");
-        let description = prev_img
-            .and_then(|v| v.get("description"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let title_raw = if asset_name.trim().is_empty() {
-            "image"
-        } else {
-            asset_name.trim()
-        };
-
-        next_images.push(json!({
-            "id": image_id,
-            "title": truncate_chars(title_raw, 200),
-            "description": description,
-            "blobHash": server_hash,
-            "mime": server_mime,
-            "allowedUse": allowed_use,
-        }));
-        if allowed_use != "inline" && (is_icon || asset_name == "main") {
-            portrait_candidates.push((is_icon && asset_name == "main", image_id.clone()));
-        }
-        next_native_assets.push(json!({
-            "name": asset_name,
-            "uri": uri,
-            "imageId": image_id,
-        }));
-        if doc.kind == ArtifactKind::Risum {
-            risum_tuples.push(json!([asset_name, uri, ext]));
+    let mut next_images = Vec::new();
+    let mut native_assets = Vec::new();
+    let mut used_image_ids = HashSet::new();
+    unchanged_ids.extend(module_icon);
+    let mut portrait_candidates = Vec::new();
+    for binding in embedded {
+        if let Some(id) = binding
+            .image_id
+            .filter(|id| existing_images.contains_key(id))
+        {
+            if used_image_ids.insert(id.to_string()) {
+                next_images.push(existing_images[id].clone());
+            }
+            native_assets.push(json!({"name": binding.name, "uri": binding.uri, "imageId": id}));
         }
     }
 
-    if doc.kind == ArtifactKind::Charx {
-        if let Some(card) = card_full {
-            reconcile_card_asset_paths(card, doc.assets.iter().map(|asset| asset.path.as_str()));
-            let mut names_by_path = HashMap::<String, Vec<(&str, &str)>>::new();
-            if let Some(rows) = card.pointer("/data/assets").and_then(Value::as_array) {
-                for row in rows {
-                    if let (Some(uri), Some(name)) = (row["uri"].as_str(), row["name"].as_str()) {
-                        if let Some(path) = resolve_local_asset_path(uri) {
-                            names_by_path.entry(path).or_default().push((uri, name));
+    let mut replaced_ids = HashMap::new();
+    for (asset, digest, changed, bindings) in sources {
+        let mut new_id = None;
+        for binding in bindings {
+            let previous = binding
+                .image_id
+                .and_then(|id| existing_images.get(id))
+                .copied();
+            let uploaded = if changed || previous.is_none() {
+                Some(uploaded_blobs.get(digest.as_str()).ok_or_else(|| {
+                    UifumiError::Format(format!("에셋 업로드 결과 누락: {}", asset.path))
+                })?)
+            } else {
+                None
+            };
+            let image_id = match binding.image_id {
+                Some(id) if uploaded.is_none() => id.to_string(),
+                // If two paths shared an image ID, changing one must not replace
+                // the other's image. Aliases for the same blob stay together.
+                Some(id) => replaced_ids
+                    .entry((id, digest))
+                    .or_insert_with(|| {
+                        if unchanged_ids.contains(id) || used_image_ids.contains(id) {
+                            new_image_id()
+                        } else {
+                            id.to_string()
                         }
-                    }
+                    })
+                    .clone(),
+                None => new_id.get_or_insert_with(new_image_id).clone(),
+            };
+
+            if used_image_ids.insert(image_id.clone()) {
+                let mut image = previous.cloned().unwrap_or_else(|| {
+                    let title = if binding.name.trim().is_empty() {
+                        "image"
+                    } else {
+                        binding.name.trim()
+                    };
+                    json!({
+                        "id": image_id,
+                        "title": truncate_chars(title, 200),
+                        "description": "",
+                        "allowedUse": "both",
+                    })
+                });
+                if let Some(blob) = uploaded {
+                    image["id"] = json!(image_id);
+                    image["blobHash"] = json!(blob.hash);
+                    image["mime"] = json!(blob.mime);
                 }
+                next_images.push(image);
             }
-            let mut bindings = Vec::new();
-            for asset in next_native_assets {
-                let names = asset["uri"].as_str()
-                    .filter(|uri| !is_embedded_module_uri(uri))
-                    .and_then(resolve_local_asset_path)
-                    .and_then(|path| names_by_path.get(&path));
-                if let Some(names) = names {
-                    for (uri, name) in names {
-                        bindings.push(json!({"name": name, "uri": uri, "imageId": asset["imageId"]}));
-                    }
-                } else {
-                    bindings.push(asset);
-                }
+            let profile_allowed = previous.is_none_or(|img| img["allowedUse"] != "inline");
+            // Standalone modules keep their icon outside the regular asset list.
+            if doc.kind == ArtifactKind::Charx
+                && profile_allowed
+                && (asset.is_icon || binding.name == "main")
+            {
+                portrait_candidates
+                    .push((asset.is_icon && binding.name == "main", image_id.clone()));
             }
-            next_native_assets = bindings;
+
+            let uri = if doc.kind == ArtifactKind::Risum {
+                // risu-export matches these positions before trying a name.
+                format!("embeded://module-assets/{}", native_assets.len())
+            } else if binding.uri.is_empty() {
+                format!("embeded://{}", asset.path)
+            } else {
+                binding.uri.to_string()
+            };
+            native_assets.push(json!({"name": binding.name, "uri": uri, "imageId": image_id}));
         }
-    } else if let Some(obj) = next_mod_inner.as_object_mut() {
-        obj.insert("assets".into(), Value::Array(risum_tuples));
+    }
+    if doc.kind == ArtifactKind::Risum {
+        if let Some(id) = module_icon {
+            if used_image_ids.insert(id.to_string()) {
+                next_images.push(existing_images[id].clone());
+            }
+            native_assets.push(json!({
+                "name": "main", "imageId": id,
+                "uri": format!("embeded://module-assets/{}", native_assets.len()),
+            }));
+        }
+        if let Some(obj) = next_mod_inner.as_object_mut() {
+            // These are authored tuples, including their original URIs and extra fields.
+            let tuples = module_entries.into_iter().map(|(_, tuple)| tuple).collect();
+            obj.insert("assets".into(), Value::Array(tuples));
+        }
+    }
+    // Deleting a local binding removes its image. An image that was never
+    // managed by Risu survives unless the explicit empty-assets guard passed.
+    if !doc.assets.is_empty() {
+        for image in unmapped {
+            if let Some(id) = image["id"].as_str() {
+                if used_image_ids.insert(id.to_string()) {
+                    next_images.push(image.clone());
+                }
+            }
+        }
     }
 
-    let valid_portrait_ids: HashSet<String> = next_images
-        .iter()
-        .filter(|img| img.get("allowedUse").and_then(|v| v.as_str()) != Some("inline"))
-        .filter_map(|img| img.get("id").and_then(|v| v.as_str()).map(String::from))
-        .collect();
-
-    let next_portrait = existing_portrait
-        .filter(|id| valid_portrait_ids.contains(id))
+    let portrait = existing_portrait
+        .filter(|id| {
+            next_images
+                .iter()
+                .any(|img| img["id"] == *id && img["allowedUse"] != "inline")
+        })
+        .map(String::from)
         .or_else(|| {
             portrait_candidates
                 .iter()
@@ -633,85 +464,168 @@ fn sync_content_assets_in_place(
                 .or_else(|| portrait_candidates.first())
                 .map(|(_, id)| id.clone())
         });
-
-    if let Some(pkg_obj) = pkg.as_object_mut() {
-        pkg_obj.insert("images".into(), Value::Array(next_images));
-        match next_portrait {
-            Some(pid) => {
-                pkg_obj.insert("portraitImageId".into(), Value::String(pid));
-            }
-            None => {
-                pkg_obj.remove("portraitImageId");
-            }
-        }
+    pkg["images"] = Value::Array(next_images);
+    if let Some(id) = portrait {
+        pkg["portraitImageId"] = Value::String(id);
+    } else if let Some(obj) = pkg.as_object_mut() {
+        obj.remove("portraitImageId");
     }
-    if let Some(native_obj) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
-        native_obj.insert("assets".into(), Value::Array(next_native_assets));
-    }
-    Ok(Some(()))
+    pkg["nativeRisu"]["assets"] = Value::Array(native_assets);
+    Ok(())
 }
 
-
-fn preserve_server_uimori_extensions(
-    existing_container: Option<&Value>,
-    next_container: &mut Value,
-) {
-    let Some(existing_uimori) = existing_container
+fn preserve_server_uimori_extensions(existing: Option<&Value>, next: &mut Value) {
+    let Some(remote) = existing
         .and_then(|c| c.pointer("/extensions/uimori"))
-        .filter(|v| v.is_object())
+        .and_then(Value::as_object)
     else {
         return;
     };
-    if next_container.pointer("/extensions/uimori").is_some() {
-        return;
-    }
-    let Some(next_obj) = next_container.as_object_mut() else {
+    let Some(object) = next.as_object_mut() else {
         return;
     };
-    let exts = next_obj
-        .entry("extensions".to_string())
-        .or_insert_with(|| json!({}));
-    if !exts.is_object() {
-        *exts = json!({});
+    let extensions = object.entry("extensions").or_insert_with(|| json!({}));
+    if !extensions.is_object() {
+        *extensions = json!({});
     }
-    exts.as_object_mut()
+    // A hand-authored translation guide only owns its own key. Other server
+    // fields (including image references) must survive a partial local overlay.
+    let local = extensions
+        .as_object_mut()
         .unwrap()
-        .insert("uimori".into(), existing_uimori.clone());
+        .entry("uimori")
+        .or_insert_with(|| json!({}));
+    if let Some(fields) = local.as_object_mut() {
+        for (key, value) in remote {
+            fields.entry(key).or_insert_with(|| value.clone());
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sync_content_in_place(
-    client: &mut UimoriClient,
-    workspace_dir: &Path,
-    doc: &WorkspaceDocument,
-    raw: &RawSidecar,
-    link: &UimoriLinkState,
-    current_hashes: &BTreeMap<String, String>,
-    current_stats: &BTreeMap<String, AssetStatEntry>,
-    keep_remote_assets: bool,
-    allow_empty_assets: bool,
-    expected_revision: Option<i64>,
-) -> Result<Option<UimoriPushResult>> {
-    if link.resource_kind != "content" {
-        return Ok(None);
+fn preserve_remote_onboarding(linked: &LinkedWorkspace, pkg: &mut Value, next: &mut Value) {
+    // A text-only workspace can link to an existing card. Absence means
+    // deletion only after this workspace has supplied an onboarding.
+    if linked.doc.onboarding.is_some() || linked.had_local_onboarding {
+        return;
     }
-    let get_resp = client.get_bytes(&format!("/api/resources/content/{}", link.target_id))?;
-    let existing = parse_json_or_err(&get_resp, "콘텐츠 조회")?;
-    if let Some(fmt) = super::native_content_format(&existing) {
-        return Err(super::native_content_unsupported_error(&link.target_id, fmt));
+    let Some(remote) = pkg.pointer_mut("/nativeRisu/card/extensions/risuai/onboarding") else {
+        return;
+    };
+    let mut parent = next;
+    for key in ["extensions", "risuai"] {
+        let Some(fields) = parent.as_object_mut() else {
+            return;
+        };
+        parent = fields.entry(key).or_insert_with(|| json!({}));
     }
-    let revision = super::resolve_sync_revision(&link.target_id, expected_revision, &existing)?;
+    if let Some(risu) = parent.as_object_mut() {
+        risu.entry("onboarding").or_insert_with(|| remote.take());
+    }
+}
+
+// Uimori resolves a card entry by URI and alias. Preserve server metadata for
+// existing names while allowing another name to point at the same local file.
+fn merge_card_bindings(card: &mut Value, mut remote: Vec<Value>) {
+    let key = |row: &Value| {
+        let path = resolve_local_asset_path(row["uri"].as_str()?)?;
+        Some((path, row["name"].as_str().unwrap_or_default().to_owned()))
+    };
+    let known: HashSet<_> = remote.iter().filter_map(key).collect();
+    if let Some(rows) = card
+        .pointer_mut("/data/assets")
+        .and_then(Value::as_array_mut)
+    {
+        remote.extend(
+            rows.drain(..)
+                .filter(|row| key(row).is_some_and(|k| !known.contains(&k))),
+        );
+    }
+    card["data"]["assets"] = Value::Array(remote);
+}
+
+pub(super) fn checked_remote_asset_count(
+    pkg: &Value,
+    linked: &LinkedWorkspace,
+    req: &UimoriPushRequest,
+) -> Result<usize> {
+    let count = pkg["images"]
+        .as_array()
+        .map_or(0, Vec::len)
+        .max(pkg["nativeRisu"]["assets"].as_array().map_or(0, Vec::len));
+    if !req.keep_remote_assets
+        && !req.allow_empty_assets
+        && linked.doc.assets.is_empty()
+        && count > 0
+    {
+        return Err(UifumiError::Format(format!(
+            "로컬 assets/ 폴더가 비어 있는데 원격 서재 항목({})에 에셋 {}개가 있습니다. 원격 에셋을 유지하려면 --keep-remote-assets(keep_remote_assets: true), 원격 에셋을 모두 비우려면 --allow-empty-assets(allow_empty_assets: true)를 사용하세요.",
+            linked.link.target_id, count
+        )));
+    }
+    Ok(count)
+}
+
+pub(super) fn check_content_target(
+    linked: &LinkedWorkspace,
+    existing: &Value,
+    req: &UimoriPushRequest,
+) -> Result<(i64, String)> {
+    let LinkedWorkspace { doc, link, .. } = linked;
+    if let Some(fmt) = super::native_content_format(existing) {
+        return Err(super::native_content_unsupported_error(
+            &link.target_id,
+            fmt,
+        ));
+    }
+    let revision = super::resolve_sync_revision(&link.target_id, req.expected_revision, existing)?;
     let content_kind = existing
         .get("kind")
         .and_then(|v| v.as_str())
         .ok_or_else(|| UifumiError::Format("서재 콘텐츠 종류를 확인할 수 없습니다.".into()))?
         .to_string();
-    if !matches!((doc.kind, content_kind.as_str()),
-        (ArtifactKind::Risum, "module") | (ArtifactKind::Charx, "bot" | "persona"))
-        || link.content_kind.as_ref().is_some_and(|k| k != &content_kind)
+    if !matches!(
+        (doc.kind, content_kind.as_str()),
+        (ArtifactKind::Risum, "module") | (ArtifactKind::Charx, "bot" | "persona")
+    ) || link
+        .content_kind
+        .as_ref()
+        .is_some_and(|k| k != &content_kind)
     {
-        return Err(UifumiError::Format("공방 종류와 연결된 서재 콘텐츠 종류가 다릅니다.".into()));
+        return Err(UifumiError::Format(
+            "공방 종류와 연결된 서재 콘텐츠 종류가 다릅니다.".into(),
+        ));
     }
+    if !existing
+        .pointer("/package/nativeRisu")
+        .is_some_and(Value::is_object)
+    {
+        return Err(UifumiError::Format(format!(
+            "서재 항목({})에 Risu 패키지(package.nativeRisu)가 없어 인플레이스 동기화할 수 없습니다. 네이티브 콘텐츠는 Uimori MCP(resource_read / resource_patch / resource_save)를 사용해 주세요.",
+            link.target_id
+        )));
+    }
+
+    Ok((revision, content_kind))
+}
+
+pub(super) fn sync_content_in_place(
+    client: &mut UimoriClient,
+    workspace_dir: &Path,
+    linked: &LinkedWorkspace,
+    mut snapshot: AssetSnapshot,
+    req: &UimoriPushRequest,
+) -> Result<Option<UimoriPushResult>> {
+    let LinkedWorkspace { doc, raw, link, .. } = linked;
+    let keep_remote_assets = req.keep_remote_assets;
+    let allow_empty_assets = req.allow_empty_assets;
+    if link.resource_kind != "content" {
+        return Ok(None);
+    }
+    let mut existing = parse_json_or_err(
+        &client.get_bytes(&format!("/api/resources/content/{}", link.target_id))?,
+        "콘텐츠 조회",
+    )?;
+    let (revision, content_kind) = check_content_target(linked, &existing, req)?;
     let loading = existing
         .get("loading")
         .and_then(|v| v.as_str())
@@ -721,49 +635,24 @@ pub(super) fn sync_content_in_place(
         .get("relatedIds")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let mut pkg = existing.get("package").cloned().unwrap_or_else(|| json!({}));
+    let mut pkg = existing["package"].take();
 
-    if !pkg.get("nativeRisu").is_some_and(Value::is_object) {
-        return Err(UifumiError::Format(format!(
-            "서재 항목({})에 Risu 패키지(package.nativeRisu)가 없어 인플레이스 동기화할 수 없습니다. 네이티브 콘텐츠는 Uimori MCP(resource_read / resource_patch / resource_save)를 사용해 주세요.",
-            link.target_id
-        )));
-    }
-
-    let remote_asset_count = pkg
-        .get("images")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0)
-        .max(
-            pkg.pointer("/nativeRisu/assets")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0),
-        );
-    if !keep_remote_assets && !allow_empty_assets && doc.assets.is_empty() && remote_asset_count > 0 {
-        return Err(UifumiError::Format(format!(
-            "로컬 assets/ 폴더가 비어 있는데 원격 서재 항목({})에 에셋 {}개가 있습니다. 원격 에셋을 유지하려면 --keep-remote-assets(keep_remote_assets: true), 원격 에셋을 모두 비우려면 --allow-empty-assets(allow_empty_assets: true)를 사용하세요.",
-            link.target_id, remote_asset_count
-        )));
-    }
+    checked_remote_asset_count(&pkg, linked, req)?;
 
     let assets_changed =
-        !keep_remote_assets && (allow_empty_assets || current_hashes != &link.asset_hashes);
+        !keep_remote_assets && (allow_empty_assets || snapshot.hashes != link.asset_hashes);
 
     if doc.kind == ArtifactKind::Charx {
-        let (mut card_full, mod_full) = build_charx_doc_values(doc, raw);
-        let existing_card_assets = pkg
-            .pointer("/nativeRisu/card/assets")
-            .cloned();
+        let (mut card_full, mut mod_full) = build_charx_doc_values(doc, raw);
+        let existing_card_assets = pkg.pointer_mut("/nativeRisu/card/assets").map(Value::take);
         let existing_mod_assets = pkg
-            .pointer("/nativeRisu/module/assets")
-            .cloned();
+            .pointer_mut("/nativeRisu/module/assets")
+            .map(Value::take);
 
         let mut next_mod_inner = mod_full
-            .get("module")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+            .get_mut("module")
+            .map(Value::take)
+            .unwrap_or(mod_full);
         if let Some(obj) = next_mod_inner.as_object_mut() {
             if allow_empty_assets && doc.assets.is_empty() {
                 obj.insert("assets".into(), json!([]));
@@ -775,34 +664,22 @@ pub(super) fn sync_content_in_place(
         }
 
         if assets_changed {
-            if let Some(existing) = existing_card_assets.and_then(|v| v.as_array().cloned()) {
-                let mut bindings = existing;
-                let known: HashSet<_> = bindings.iter()
-                    .filter_map(|v| v["uri"].as_str().and_then(resolve_local_asset_path))
-                    .collect();
-                if let Some(rows) = card_full.pointer("/data/assets").and_then(Value::as_array) {
-                    bindings.extend(rows.iter().filter(|row| {
-                        row["uri"].as_str().and_then(resolve_local_asset_path)
-                            .is_some_and(|path| !known.contains(&path))
-                    }).cloned());
-                }
-                card_full["data"]["assets"] = Value::Array(bindings);
+            if let Some(Value::Array(bindings)) = existing_card_assets {
+                merge_card_bindings(&mut card_full, bindings);
             }
-            if sync_content_assets_in_place(
+            reconcile_card_asset_paths(
+                &mut card_full,
+                doc.assets.iter().map(|asset| asset.path.as_str()),
+            );
+            sync_content_assets_in_place(
                 client,
                 workspace_dir,
-                doc,
-                raw,
-                link,
-                current_hashes,
+                linked,
+                &mut snapshot,
                 &mut pkg,
-                Some(&mut card_full),
+                Some(&card_full),
                 &mut next_mod_inner,
-            )?
-            .is_none()
-            {
-                return Ok(None);
-            }
+            )?;
         } else if let Some(data_obj) = card_full.get_mut("data").and_then(|v| v.as_object_mut()) {
             if let Some(assets_val) = existing_card_assets {
                 data_obj.insert("assets".into(), assets_val);
@@ -812,10 +689,12 @@ pub(super) fn sync_content_in_place(
         }
 
         let mut next_card_data = card_full
-            .get("data")
-            .cloned()
+            .get_mut("data")
+            .map(Value::take)
             .unwrap_or_else(|| json!({}));
+        preserve_remote_onboarding(linked, &mut pkg, &mut next_card_data);
         preserve_server_uimori_extensions(pkg.pointer("/nativeRisu/card"), &mut next_card_data);
+        preserve_server_uimori_extensions(pkg.pointer("/nativeRisu/module"), &mut next_mod_inner);
         let keep_module = pkg
             .pointer("/nativeRisu/module")
             .is_some_and(Value::is_object)
@@ -831,35 +710,34 @@ pub(super) fn sync_content_in_place(
             }
         }
     } else {
-        let mod_full = build_risum_doc_value(doc, raw);
-        let existing_mod_assets = pkg
-            .pointer("/nativeRisu/module/assets")
-            .cloned();
+        let mut mod_full = build_risum_doc_value(doc, raw);
         let mut next_mod_inner = mod_full
-            .get("module")
-            .cloned()
+            .get_mut("module")
+            .map(Value::take)
             .unwrap_or(mod_full);
         if assets_changed {
-            if sync_content_assets_in_place(
+            sync_content_assets_in_place(
                 client,
                 workspace_dir,
-                doc,
-                raw,
-                link,
-                current_hashes,
+                linked,
+                &mut snapshot,
                 &mut pkg,
                 None,
                 &mut next_mod_inner,
-            )?
-            .is_none()
-            {
-                return Ok(None);
-            }
+            )?;
         } else if let Some(obj) = next_mod_inner.as_object_mut() {
-            if let Some(assets_val) = existing_mod_assets {
-                obj.insert("assets".into(), assets_val);
+            if let Some(assets_val) = pkg.pointer_mut("/nativeRisu/module/assets") {
+                obj.insert("assets".into(), assets_val.take());
             } else if keep_remote_assets {
                 obj.insert("assets".into(), json!([]));
+            }
+        }
+        if !(allow_empty_assets && doc.assets.is_empty()) {
+            if let (Some(module), Some(icon)) = (
+                next_mod_inner.as_object_mut(),
+                pkg.pointer_mut("/nativeRisu/module/icon"),
+            ) {
+                module.entry("icon").or_insert_with(|| icon.take());
             }
         }
         preserve_server_uimori_extensions(pkg.pointer("/nativeRisu/module"), &mut next_mod_inner);
@@ -870,7 +748,10 @@ pub(super) fn sync_content_in_place(
 
     if let Some(native) = pkg.get_mut("nativeRisu").and_then(|v| v.as_object_mut()) {
         let source_bytes = serde_json::to_vec(native)?;
-        native.insert("sourceHash".into(), Value::String(sha256_hex(&source_bytes)));
+        native.insert(
+            "sourceHash".into(),
+            Value::String(sha256_hex(&source_bytes)),
+        );
     }
 
     let description_summary = if doc.kind == ArtifactKind::Charx {
@@ -879,7 +760,7 @@ pub(super) fn sync_content_in_place(
         truncate_chars(&doc.description, 4000)
     };
 
-    let save_payload = json!({
+    let mut save_payload = json!({
         "kind": "content",
         "id": link.target_id,
         "expectedRevision": revision,
@@ -889,10 +770,10 @@ pub(super) fn sync_content_in_place(
             "description": description_summary,
             "text": doc.description,
             "loading": loading,
-            "relatedIds": related_ids,
-            "package": pkg
+            "relatedIds": related_ids
         }
     });
+    save_payload["model"]["package"] = pkg;
     let payload_bytes = serde_json::to_vec(&save_payload)?;
     let save_resp = client.post_bytes("/api/resources/save", "application/json", &payload_bytes)?;
     let saved = parse_json_or_err(&save_resp, "콘텐츠 인플레이스 반영")?;
@@ -901,7 +782,7 @@ pub(super) fn sync_content_in_place(
         .and_then(|v| v.as_i64())
         .or(Some(revision + 1));
 
-    save_uimori_link(
+    write_link(
         workspace_dir,
         &UimoriLinkState {
             base_url: client.base.clone(),
@@ -910,9 +791,10 @@ pub(super) fn sync_content_in_place(
             target_id: link.target_id.clone(),
             title: doc.manifest.name.clone(),
             last_revision: next_rev,
-            asset_hashes: current_hashes.clone(),
-            asset_stats: current_stats.clone(),
+            asset_hashes: snapshot.hashes,
+            asset_stats: snapshot.stats,
         },
+        (doc.kind == ArtifactKind::Charx).then_some(doc.onboarding.is_some()),
     )?;
 
     Ok(Some(UimoriPushResult {

@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, useState } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PatchWorkspaceResponse, SaveConflict, WorkspaceDocument } from '../../lib/types';
+import type {
+  DiagnosisReport,
+  PatchWorkspaceResponse,
+  SaveConflict,
+  WorkspaceDocument,
+} from '../../lib/types';
 
 // Let React 19 know act() is enabled in this jsdom test environment.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -29,13 +34,7 @@ const apiMocks = vi.hoisted(() => ({
   isTauriRuntime: vi.fn(() => false),
   onCloseRequested: vi.fn(),
   destroy: vi.fn(),
-  diagnoseWorkspace: vi.fn().mockResolvedValue({
-    ok: true,
-    error_count: 0,
-    warning_count: 0,
-    findings: [],
-    var_references: {},
-  }),
+  diagnoseWorkspace: vi.fn(),
   subscribeExternalChanges: vi.fn(),
   externalChangeHandler: null as null | ((dir: string, paths?: string[]) => void),
 }));
@@ -70,11 +69,13 @@ vi.mock('../../lib/api', async (importOriginal) => {
   };
 });
 
+import { useItemSelection } from '../../hooks/useItemSelection';
 import { useUimoriSync } from '../../hooks/useUimoriSync';
 import { useWorkspaceSession } from '../../hooks/useWorkspaceSession';
 import { recordConfirmedServerDoc } from '../../lib/api';
 import { CharacterOnboardingStudio } from '../CharacterOnboardingStudio';
 import { ConflictModal } from '../ConflictModal';
+import { DraftListInput } from '../DraftListInput';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { Modal } from '../Modal';
 import { RisupStudio } from '../RisupStudio';
@@ -158,6 +159,13 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   vi.clearAllMocks();
+  apiMocks.diagnoseWorkspace.mockReset().mockResolvedValue({
+    ok: true,
+    error_count: 0,
+    warning_count: 0,
+    findings: [],
+    var_references: {},
+  });
 });
 
 afterEach(async () => {
@@ -182,6 +190,15 @@ const saved: PatchWorkspaceResponse = {
   deleted: [],
   conflicts: [],
   resolved_paths: [],
+};
+
+const descriptionConflict: SaveConflict = {
+  path: 'description.md',
+  baseline: 'base desc',
+  ours: 'local draft',
+  disk: 'external draft',
+  disk_deleted: false,
+  ours_deleted: false,
 };
 
 async function openStudio() {
@@ -257,6 +274,93 @@ describe('Studio hardening UI components & hooks', () => {
       );
     });
     expect(container.textContent).toContain('커스텀 토글 및 기본 변수');
+  });
+
+  it('keeps the selected prompt after an external reorder', async () => {
+    const doc = makeRisupDoc();
+    const render = (next: WorkspaceDocument) =>
+      act(async () =>
+        root.render(
+          <RisupStudio doc={next} mode="prompts" onChange={vi.fn()} onJumpFile={vi.fn()} />,
+        ),
+      );
+    await render(doc);
+    await act(async () => {
+      container.querySelectorAll<HTMLButtonElement>('.list-item-main')[1].click();
+    });
+    expect(container.querySelector('.list-item.selected')?.textContent).toContain('Cache Point');
+    await render({
+      ...doc,
+      prompts: [...doc.prompts]
+        .reverse()
+        .map((item, idx) => ({ ...item, id: doc.prompts[idx].id })),
+    });
+    expect(container.querySelector('.list-item.selected')?.textContent).toContain('Cache Point');
+  });
+
+  it('distinguishes files sharing an ID and keeps a new editor mounted on path assignment', async () => {
+    const a = { id: 'entry', file_path: 'lorebook/a/entry.md' };
+    const b = { id: 'entry', file_path: 'lorebook/b/entry.md' };
+    const added = { id: 'new', file_path: '' };
+    function Harness({ items }: { items: (typeof a)[] }) {
+      const [index, select, editorKey] = useItemSelection(items, () => items[0]);
+      return (
+        <>
+          <output>{items[index]?.file_path ?? 'none'}</output>
+          <input key={editorKey} />
+          {items.map((item) => (
+            <button type="button" key={item.file_path || item.id} onClick={() => select(item)} />
+          ))}
+        </>
+      );
+    }
+    const render = (items: (typeof a)[]) => act(async () => root.render(<Harness items={items} />));
+    const selectSecond = () => act(async () => container.querySelectorAll('button')[1].click());
+    await render([a, b]);
+    await selectSecond();
+    expect(container.textContent).toBe(b.file_path);
+    await render([a]);
+    expect(container.textContent).toBe('none');
+    await render([a, added]);
+    await selectSecond();
+    const editor = container.querySelector('input');
+    await render([a, { ...added, file_path: 'lorebook/new.md' }]);
+    await selectSecond();
+    expect(container.textContent).toBe('lorebook/new.md');
+    expect(container.querySelector('input')).toBe(editor);
+  });
+
+  it('publishes list drafts before blur and never re-commits stale values after an external edit', async () => {
+    const onCommit = vi.fn();
+    function Harness({ external }: { external?: string[] }) {
+      const [values, setValues] = useState(['A']);
+      return (
+        <DraftListInput
+          values={external ?? values}
+          onCommit={(list) => {
+            onCommit(list);
+            setValues(list);
+          }}
+        />
+      );
+    }
+    await act(async () => root.render(<Harness />));
+    const input = container.querySelector('input');
+    if (!input) throw new Error('Missing draft input');
+    await act(async () => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        input,
+        'A, 새 태그, ',
+      );
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith(['A', '새 태그']);
+    expect(input.value).toBe('A, 새 태그, ');
+    await act(async () => root.render(<Harness external={['external']} />));
+    await act(async () => input.blur());
+    expect(input.value).toBe('external');
+    expect(onCommit).toHaveBeenCalledTimes(1);
   });
 
   it('ErrorBoundary catches render errors and recovers on resetKey change', async () => {
@@ -355,6 +459,248 @@ describe('Studio hardening UI components & hooks', () => {
       );
     });
     expect(container.textContent).toContain('앞부분(각 120줄)만 요약 표시');
+  });
+
+  it('ignores out-of-order diagnosis responses after edits, saves and external changes', async () => {
+    const initial = deferred<DiagnosisReport>();
+    const savedReport = deferred<DiagnosisReport>();
+    const report = (warning_count: number): DiagnosisReport => ({
+      ok: true,
+      error_count: 0,
+      warning_count,
+      findings: [],
+      var_references: {},
+    });
+    apiMocks.diagnoseWorkspace
+      .mockReturnValueOnce(initial.promise)
+      .mockReturnValueOnce(savedReport.promise)
+      .mockResolvedValueOnce(report(3));
+    const { getSession, edit, dir } = await openStudio();
+    await edit('my draft');
+    await act(async () => initial.resolve(report(1)));
+    expect(getSession().diagnosis).toBeNull();
+    await act(async () => {
+      await getSession().flushSave();
+      apiMocks.reloadWorkspacePaths.mockResolvedValueOnce(
+        makeCharxDoc({ description: 'my draft', first_message: 'agent change' }),
+      );
+      apiMocks.externalChangeHandler?.(dir, ['first-message.md']);
+    });
+    expect(getSession().diagnosis?.warning_count).toBe(3);
+    await act(async () => savedReport.resolve(report(2)));
+    expect(getSession().diagnosis?.warning_count).toBe(3);
+    expect(getSession().doc?.first_message).toBe('agent change');
+  });
+
+  it('keeps the newest diagnosis when two requests inspect the same document', async () => {
+    const { getSession, dir } = await openStudio();
+    const first = deferred<DiagnosisReport>();
+    const report = getSession().diagnosis as DiagnosisReport;
+    apiMocks.diagnoseWorkspace
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({ ...report, warning_count: 2 });
+    await act(async () => {
+      void getSession().refreshDiagnosis(dir, getSession().doc ?? undefined);
+      await getSession().refreshDiagnosis(dir, getSession().doc ?? undefined);
+      first.resolve({ ...report, warning_count: 1 });
+    });
+    expect(getSession().diagnosis?.warning_count).toBe(2);
+  });
+
+  it('does not overwrite an external change when typing starts during reload', async () => {
+    const { getSession, edit, dir } = await openStudio();
+    const reload = deferred<WorkspaceDocument>();
+    apiMocks.reloadWorkspacePaths.mockReturnValueOnce(reload.promise);
+    apiMocks.patchWorkspace.mockImplementation(async (_dir, _patches, _save, guards) =>
+      guards?.conflictPaths.includes('description.md') && !guards.forcePaths?.length
+        ? { ...saved, ok: false, written: [], conflicts: [descriptionConflict] }
+        : saved,
+    );
+    await act(async () => apiMocks.externalChangeHandler?.(dir, ['description.md']));
+    expect(apiMocks.reloadWorkspacePaths).toHaveBeenCalledWith(
+      dir,
+      ['description.md'],
+      undefined,
+      [],
+    );
+    await edit('local draft');
+    await act(async () => reload.resolve(makeCharxDoc({ description: 'external draft' })));
+    expect(getSession().doc?.description).toBe('local draft');
+    expect(getSession().saveState).toBe('conflict');
+    expect(getSession().conflicts).toEqual([descriptionConflict]);
+    await act(async () => {
+      expect(await getSession().flushSave(true)).toBe(false);
+    });
+    await act(async () => getSession().resolveKeepOurs(['description.md']));
+    expect(apiMocks.patchWorkspace).toHaveBeenLastCalledWith(dir, [], true, {
+      conflictPaths: ['description.md'],
+      forcePaths: ['description.md'],
+      expectedDisk: { 'description.md': 'external draft' },
+    });
+    expect(getSession().saveState).toBe('saved');
+  });
+
+  it('continues saving a draft typed during an unrelated external reload', async () => {
+    const { getSession, edit, dir } = await openStudio();
+    const reload = deferred<WorkspaceDocument>();
+    apiMocks.reloadWorkspacePaths.mockReturnValueOnce(reload.promise);
+    await act(async () => apiMocks.externalChangeHandler?.(dir, ['first-message.md']));
+    await edit('local draft');
+    await act(async () => {
+      reload.resolve(makeCharxDoc({ first_message: 'external greeting' }));
+      expect(await getSession().flushSave()).toBe(true);
+    });
+    expect(getSession().doc?.first_message).toBe('external greeting');
+    expect(getSession().doc?.description).toBe('local draft');
+    expect(apiMocks.patchWorkspace).toHaveBeenCalledExactlyOnceWith(
+      dir,
+      [{ op: 'set_root_field', field: 'description', value: 'local draft' }],
+      true,
+      undefined,
+    );
+  });
+
+  it('keeps a pending draft protected across unrelated and repeated external changes', async () => {
+    const { getSession, edit, dir } = await openStudio();
+    apiMocks.patchWorkspace.mockResolvedValue({
+      ...saved,
+      ok: false,
+      written: [],
+      conflicts: [descriptionConflict],
+    });
+    await edit('local draft');
+    await act(async () => {
+      expect(await getSession().flushSave()).toBe(false);
+    });
+    // A partial reload starts from the server's buffered document, including
+    // unresolved local content for files omitted from changedPaths.
+    apiMocks.reloadWorkspacePaths
+      .mockResolvedValueOnce(makeCharxDoc({ description: 'local draft', first_message: 'new B' }))
+      .mockResolvedValueOnce(makeCharxDoc({ description: 'new A', first_message: 'new B' }));
+    await act(async () => apiMocks.externalChangeHandler?.(dir, ['first-message.md']));
+    await act(async () => apiMocks.externalChangeHandler?.(dir, ['description.md']));
+    expect(apiMocks.reloadWorkspacePaths).toHaveBeenLastCalledWith(
+      dir,
+      ['description.md'],
+      undefined,
+      ['description.md'],
+    );
+    expect(getSession().doc?.description).toBe('local draft');
+    expect(getSession().doc?.first_message).toBe('new B');
+    expect(getSession().saveState).toBe('conflict');
+  });
+
+  it('does not treat a buffered earlier draft as a new external edit to the same file', async () => {
+    const { getSession, dir } = await openStudio();
+    apiMocks.patchWorkspace.mockResolvedValue({
+      ...saved,
+      ok: false,
+      written: [],
+      conflicts: [descriptionConflict],
+    });
+    const buffered = makeCharxDoc({ description: 'local draft', first_message: 'draft one' });
+    await act(async () => {
+      getSession().mutateDoc(() => buffered);
+      expect(await getSession().flushSave()).toBe(false);
+      getSession().mutateDoc((doc) => ({ ...doc, first_message: 'draft two' }));
+    });
+    apiMocks.reloadWorkspacePaths.mockResolvedValueOnce({ ...buffered, scenario: 'external' });
+    await act(async () => apiMocks.externalChangeHandler?.(dir, ['scenario.md']));
+    expect(apiMocks.patchWorkspace).toHaveBeenCalledTimes(1);
+    expect(getSession().doc?.first_message).toBe('draft two');
+    expect(getSession().doc?.scenario).toBe('external');
+    expect(getSession().conflicts).toEqual([descriptionConflict]);
+  });
+
+  it.each(['unchanged', 'edited'])(
+    'accepts greeting titles from disk without overwriting the %s body',
+    async (body) => {
+      const { getSession, dir } = await openStudio();
+      const item = { id: 'g1', file_path: 'greetings/one.md', title: 'Base', content: 'unchanged' };
+      const base = makeCharxDoc({ greetings: [item] });
+      const external = { ...base, greetings: [{ ...item, title: 'External' }] };
+      const order = 'greetings/_order.yaml';
+      await act(async () => getSession().syncBackendDocument(base));
+      await act(async () => {
+        getSession().mutateDoc((doc) => ({
+          ...doc,
+          greetings: [{ ...item, title: 'Local', content: body }],
+        }));
+      });
+      apiMocks.reloadWorkspacePaths.mockResolvedValue(external);
+      apiMocks.patchWorkspace.mockResolvedValueOnce({
+        ...saved,
+        ok: false,
+        written: [],
+        conflicts: [{ ...descriptionConflict, path: order }],
+      });
+      await act(async () => apiMocks.externalChangeHandler?.(dir, [order]));
+      expect(getSession().saveState).toBe('conflict');
+      await act(async () => getSession().resolveAcceptDisk([order]));
+      expect(getSession().doc?.greetings).toEqual([{ ...item, title: 'External', content: body }]);
+      expect(getSession().saveState).toBe('saved');
+      expect(apiMocks.patchWorkspace).toHaveBeenCalledTimes(body === 'edited' ? 2 : 1);
+      if (body === 'edited') {
+        expect(apiMocks.patchWorkspace.mock.calls[1][1]).toEqual([
+          {
+            op: 'upsert_greeting',
+            index: 0,
+            item: { ...item, title: 'External', content: body },
+          },
+        ]);
+      }
+    },
+  );
+
+  it('compares the latest draft when a delayed save reports a conflict', async () => {
+    const { getSession, edit } = await openStudio();
+    const first = deferred<PatchWorkspaceResponse>();
+    const conflict = { ...saved, ok: false, written: [], conflicts: [descriptionConflict] };
+    apiMocks.patchWorkspace.mockReturnValueOnce(first.promise).mockResolvedValueOnce({
+      ...conflict,
+      conflicts: [{ ...descriptionConflict, ours: 'latest' }],
+    });
+    await edit('local draft');
+    let saving: Promise<boolean>;
+    await act(async () => {
+      saving = getSession().flushSave();
+    });
+    await edit('latest');
+    await act(async () => {
+      first.resolve(conflict);
+      expect(await saving).toBe(false);
+    });
+    expect(apiMocks.patchWorkspace).toHaveBeenCalledTimes(2);
+    expect(getSession().conflicts[0].ours).toBe('latest');
+    expect(getSession().doc?.description).toBe('latest');
+  });
+
+  it('protects input made while a disk acceptance is still in flight', async () => {
+    const { getSession, edit } = await openStudio();
+    const conflict = { ...saved, ok: false, written: [], conflicts: [descriptionConflict] };
+    apiMocks.patchWorkspace.mockResolvedValueOnce(conflict).mockResolvedValueOnce({
+      ...conflict,
+      conflicts: [{ ...descriptionConflict, ours: 'newer local draft' }],
+    });
+    await edit('local draft');
+    await act(async () => {
+      expect(await getSession().flushSave()).toBe(false);
+    });
+    const reload = deferred<WorkspaceDocument>();
+    apiMocks.reloadWorkspacePaths.mockReturnValueOnce(reload.promise);
+    let accepting: Promise<void>;
+    await act(async () => {
+      accepting = getSession().resolveAcceptDisk(['description.md']);
+    });
+    await edit('newer local draft');
+    await act(async () => {
+      reload.resolve(makeCharxDoc({ description: 'external draft' }));
+      await accepting;
+    });
+    expect(getSession().saveState).toBe('conflict');
+    expect(getSession().doc?.description).toBe('newer local draft');
+    expect(getSession().conflicts[0].ours).toBe('newer local draft');
+    expect(apiMocks.patchWorkspace.mock.calls[1][3].conflictPaths).toEqual(['description.md']);
   });
 
   it('useWorkspaceSession passes skipBaselinePaths on external reload and preserves unrelated edits on resolveAcceptDisk', async () => {
@@ -519,14 +865,14 @@ describe('Studio hardening UI components & hooks', () => {
     await edit('override');
     let pending: Promise<boolean>;
     await act(async () => {
-      pending = getSession().flushSave(true, ['description.md']);
+      pending = getSession().flushSave(true, [descriptionConflict]);
     });
     await edit('fresh');
     await act(async () => {
       first.resolve(saved);
       await pending;
     });
-    expect(apiMocks.patchWorkspace.mock.calls.map((call) => call[3])).toEqual([
+    expect(apiMocks.patchWorkspace.mock.calls.map((call) => call[3]?.forcePaths)).toEqual([
       ['description.md'],
       undefined,
     ]);

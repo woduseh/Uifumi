@@ -44,6 +44,20 @@ impl McpProcess {
         self.stdin.flush().unwrap();
     }
 
+    fn initialize(&mut self) {
+        let init = self.call_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18" }
+        }));
+        assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
+        assert!(init["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("_order.yaml") && s.contains(".uifumi/raw.json")));
+        self.send_raw(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    }
+
     fn call_raw(&mut self, req: &Value) -> Value {
         let line = serde_json::to_string(req).unwrap();
         self.send_raw(&line);
@@ -61,7 +75,57 @@ impl McpProcess {
 }
 
 #[test]
-fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
+fn audit_reports_disk_only_findings_and_keeps_per_stage_errors_for_unreadable_workspaces() {
+    use uifumi_core::workspace::{init_workspace, ArtifactKind};
+    let stage = tempdir().unwrap();
+    let ws = stage.path().join("hand-written");
+    init_workspace(&ws, ArtifactKind::Charx, "Handwritten").unwrap();
+    let order = ws.join("lorebook/_order.yaml");
+    fs::create_dir_all(order.parent().unwrap()).unwrap();
+    let text = "# keep\nfolders:\n  - id: f1\n    name: One\norder:\n  - folder:missing\n";
+    fs::write(&order, text).unwrap();
+    let mut mcp = McpProcess::spawn();
+    mcp.initialize();
+    let audit = json!({
+        "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{
+            "name":"risu_diagnose", "arguments":{"action":"audit","workspace_dir":ws}
+        }
+    });
+    let response = mcp.call_raw(&audit);
+    let item = &response["result"]["structuredContent"]["items"][0];
+    assert!(
+        item["warnings"].as_array().is_some_and(|warnings| warnings
+            .iter()
+            .any(|f| f["code"] == "lore.folder-order-mismatch")),
+        "{response}"
+    );
+    assert!(item.get("tests_ok").is_none());
+    assert_eq!(fs::read_to_string(&order).unwrap(), text);
+
+    fs::create_dir_all(ws.join(".uifumi/tests")).unwrap();
+    fs::write(ws.join("uifumi.yaml"), "kind: [").unwrap();
+    let response = mcp.call_raw(&audit);
+    let item = &response["result"]["structuredContent"]["items"][0];
+    for field in [
+        "doctor_error",
+        "diagnose_error",
+        "simulate_error",
+        "tests_error",
+    ] {
+        assert!(
+            item[field]
+                .as_str()
+                .is_some_and(|s| s.contains("uifumi.yaml")),
+            "{response}"
+        );
+    }
+    assert_eq!(item["ok"], false);
+    assert_eq!(item["tests_ok"], false);
+    mcp.finish();
+}
+
+#[test]
+fn mcp_stdio_e2e_protocol_six_tools_image_preview_and_safety_guards() {
     let stage = tempdir().unwrap();
     let root = stage.path();
     let ws = root.join("demo-bot");
@@ -71,17 +135,7 @@ fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
     let mut mcp = McpProcess::spawn();
 
     // 1. Handshake (2025-06-18) + notification (must produce no output)
-    let init = mcp.call_raw(&json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": { "protocolVersion": "2025-06-18" }
-    }));
-    assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
-    assert!(init["result"]["instructions"]
-        .as_str()
-        .is_some_and(|s| s.contains("_order.yaml") && s.contains(".uifumi/raw.json")));
-    mcp.send_raw(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    mcp.initialize();
 
     // 2. tools/list: 6 tools with MCP annotations
     let list_resp = mcp.call_raw(&json!({
@@ -333,8 +387,35 @@ fn mcp_stdio_e2e_protocol_seven_tools_image_preview_and_safety_guards() {
             }
         }
     }));
-    assert_eq!(pack_dry["result"]["structuredContent"]["dry_run"], json!(true));
-    assert!(!dry_out.exists(), "dry_run pack must not write output archive");
+    assert_eq!(
+        pack_dry["result"]["structuredContent"]["dry_run"],
+        json!(true)
+    );
+    let packed_size = fs::metadata(root.join("ok.charx")).unwrap().len();
+    assert_eq!(
+        pack_dry["result"]["structuredContent"]["byte_size"],
+        packed_size
+    );
+    let dry_batch = mcp.call_raw(&json!({
+        "jsonrpc": "2.0", "id": "preview-batch", "method": "tools/call",
+        "params": {"name": "risu_pack", "arguments": {
+            "action": "pack", "dry_run": true,
+            "items": [
+                {"workspace_dir": ws, "output_path": dry_out},
+                {"workspace_dir": root.join("missing-ws"), "output_path": dry_out}
+            ]
+        }}
+    }));
+    let result = &dry_batch["result"]["structuredContent"];
+    assert_eq!(result["succeeded"], 1);
+    assert_eq!(result["failed"], 1);
+    assert_eq!(result["items"][0]["byte_size"], packed_size);
+    assert_eq!(result["items"][1]["dry_run"], true);
+    assert_eq!(result["items"][1]["ok"], false);
+    assert!(
+        !dry_out.exists(),
+        "dry_run pack must not write output archive"
+    );
 
     let unpack_alias_dir = root.join("unpacked-via-workspace-dir-alias");
     let unpack_alias = mcp.call_raw(&json!({

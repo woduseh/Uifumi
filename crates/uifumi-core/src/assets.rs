@@ -630,6 +630,7 @@ fn import_prepared(
                 ext: item.final_ext,
                 file_path: rel.clone(),
                 uri: String::new(),
+                extra: Vec::new(),
             });
         }
         report.imported.push(rel);

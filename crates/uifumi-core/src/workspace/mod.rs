@@ -25,15 +25,16 @@ pub(crate) fn require_empty_target(dir: &std::path::Path) -> crate::Result<()> {
     Ok(())
 }
 
+pub(crate) use load::load_workspace_with_raw;
 pub use load::{load_workspace, reload_workspace_paths, scan_assets};
-pub use materialize::{
-    materialize_workspace_files, materialize_workspace_with_doc, read_raw_sidecar, save_workspace,
-    save_workspace_incremental, save_workspace_incremental_with_options, write_raw_sidecar,
-};
 pub(crate) use materialize::{
     check_save_conflicts, check_workspace_baselines_clean, collect_normalized_managed_disk_files,
     collect_normalized_managed_disk_files_under, load_raw_sidecar, read_normalized_disk_file,
-    read_raw_bytes, save_delta_files_with_cas, workspace_changes, FileDelta,
+    read_raw_bytes, save_delta_files_with_cas, workspace_changes, FileDelta, SavePolicy,
+};
+pub use materialize::{
+    materialize_workspace_files, materialize_workspace_with_doc, read_raw_sidecar, save_workspace,
+    save_workspace_incremental, save_workspace_incremental_with_options, write_raw_sidecar,
 };
 pub use model::{
     ArtifactKind, AssetEntry, CharacterOnboarding, GreetingItem, IncrementalSaveReport,
@@ -46,14 +47,17 @@ pub use pack::{
     build_charx_doc_values, build_risum_doc_value, build_risup_doc_value, pack_from_dir,
     pack_to_bytes, summarize,
 };
-pub(crate) use pack::collect_risum_asset_plan;
+pub(crate) use pack::{
+    build_risum_plan, output_filename, pack_risup, pack_to_spool, pack_to_writer, preview_pack,
+    risum_asset_entries,
+};
 pub use slug::sanitize_slug;
 pub(crate) use slug::write_atomic;
 pub use triggers::rebuild_triggers;
 pub use unpack::{init_workspace, unpack_bytes_to_dir, unpack_to_dir};
 pub(crate) use unpack::{
-    unpack_charx_archive, unpack_charx_file_streaming, unpack_risum_file_streaming,
-    unpack_risup_archive,
+    unpack_charx_archive, unpack_charx_streaming, unpack_risum_streaming, unpack_risup_archive,
+    unpack_spool_to_dir,
 };
 
 #[cfg(test)]

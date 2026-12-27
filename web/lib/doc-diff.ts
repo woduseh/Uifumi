@@ -1,6 +1,8 @@
 import type {
   ArtifactKind,
   CharacterOnboarding,
+  GreetingItem,
+  LuaTriggerItem,
   ResolvedFilePath,
   RootTextField,
   WorkspaceDocument,
@@ -69,18 +71,6 @@ export function rootFieldPath(kind: ArtifactKind, field: RootTextField): string 
   }
 }
 
-function findSingleChangedIndex<T>(prev: T[], next: T[]): number | null {
-  if (prev === next || prev.length !== next.length) return null;
-  let changedIdx = -1;
-  for (let i = 0; i < prev.length; i += 1) {
-    if (prev[i] !== next[i]) {
-      if (changedIdx !== -1) return null;
-      changedIdx = i;
-    }
-  }
-  return changedIdx >= 0 ? changedIdx : null;
-}
-
 type StringDocKey = {
   [K in keyof WorkspaceDocument]: WorkspaceDocument[K] extends string ? K : never;
 }[keyof WorkspaceDocument];
@@ -99,6 +89,37 @@ export const ROOT_FIELD_KEYS = {
 } as const satisfies Record<RootTextField, StringDocKey>;
 
 export type RootTextFieldKey = (typeof ROOT_FIELD_KEYS)[RootTextField];
+
+// Legacy files can derive their ID from a non-unique stem or their list position.
+// New items only have an ID until the first save assigns their path.
+export function workspaceItemKey(item: { file_path: string; id: string }): string {
+  return item.file_path || item.id;
+}
+
+export type WorkspaceItem = WorkspaceDocument[
+  | 'greetings'
+  | 'lorebook'
+  | 'lua_triggers'
+  | 'regex_scripts'
+  | 'prompts'][number];
+
+// Greetings and Lua keep only content in the text file. Their other fields and
+// lore folder records belong to the section's _order.yaml.
+export function hasSeparateContent(item: WorkspaceItem): item is GreetingItem | LuaTriggerItem {
+  return 'title' in item || 'event' in item;
+}
+
+export function itemOrderPart(item: WorkspaceItem) {
+  if (hasSeparateContent(item)) return { ...item, content: undefined };
+  if ('mode' in item) return item.mode === 'folder' ? item : item.folder_id;
+  return undefined;
+}
+
+function itemBody(item: WorkspaceItem) {
+  if (hasSeparateContent(item)) return item.content;
+  if ('mode' in item && item.mode === 'folder') return undefined;
+  return item;
+}
 
 const ROOT_FIELDS = (
   Object.entries(ROOT_FIELD_KEYS) as Array<[RootTextField, RootTextFieldKey]>
@@ -127,7 +148,7 @@ export function computeWorkspacePatches(
 
   const patches: WorkspacePatch[] = [];
 
-  if (prev.manifest !== next.manifest) {
+  if (!deepEq(prev.manifest, next.manifest)) {
     patches.push({ op: 'set_manifest', manifest: next.manifest });
   }
 
@@ -137,58 +158,68 @@ export function computeWorkspacePatches(
     }
   }
 
-  if ((prev.onboarding ?? null) !== (next.onboarding ?? null)) {
+  if (!deepEq(prev.onboarding ?? null, next.onboarding ?? null)) {
     patches.push({ op: 'set_onboarding', onboarding: next.onboarding ?? null });
   }
 
-  if (prev.greetings !== next.greetings) {
-    const idx = findSingleChangedIndex(prev.greetings, next.greetings);
-    if (idx !== null) {
-      patches.push({ op: 'upsert_greeting', index: idx, item: next.greetings[idx] });
-    } else {
-      patches.push({ op: 'set_greetings', greetings: next.greetings });
+  // Reloaded documents have fresh object identities even for untouched files.
+  // Keep the same single-item patch shape after reload as during normal typing.
+  function appendList<T>(
+    before: T[],
+    after: T[],
+    replace: WorkspacePatch,
+    upsert: (index: number, item: T) => WorkspacePatch,
+  ) {
+    if (before === after) return;
+    if (before.length !== after.length) {
+      patches.push(replace);
+      return;
     }
+    let changed = -1;
+    for (let i = 0; i < before.length; i++) {
+      if (deepEq(before[i], after[i])) continue;
+      if (changed !== -1) {
+        patches.push(replace);
+        return;
+      }
+      changed = i;
+    }
+    if (changed !== -1) patches.push(upsert(changed, after[changed]));
   }
 
-  if (prev.lorebook !== next.lorebook) {
-    const idx = findSingleChangedIndex(prev.lorebook, next.lorebook);
-    if (idx !== null) {
-      patches.push({ op: 'upsert_lorebook_item', index: idx, item: next.lorebook[idx] });
-    } else {
-      patches.push({ op: 'set_lorebook', lorebook: next.lorebook });
-    }
-  }
-
-  if (prev.lua_triggers !== next.lua_triggers) {
-    const idx = findSingleChangedIndex(prev.lua_triggers, next.lua_triggers);
-    if (idx !== null) {
-      patches.push({ op: 'upsert_lua_trigger', index: idx, item: next.lua_triggers[idx] });
-    } else {
-      patches.push({ op: 'set_lua_triggers', lua_triggers: next.lua_triggers });
-    }
-  }
-
-  if (prev.regex_scripts !== next.regex_scripts) {
-    const idx = findSingleChangedIndex(prev.regex_scripts, next.regex_scripts);
-    if (idx !== null) {
-      patches.push({ op: 'upsert_regex_script', index: idx, item: next.regex_scripts[idx] });
-    } else {
-      patches.push({ op: 'set_regex_scripts', regex_scripts: next.regex_scripts });
-    }
-  }
-
-  if (prev.trigger_scripts !== next.trigger_scripts) {
+  appendList(
+    prev.greetings,
+    next.greetings,
+    { op: 'set_greetings', greetings: next.greetings },
+    (index, item) => ({ op: 'upsert_greeting', index, item }),
+  );
+  appendList(
+    prev.lorebook,
+    next.lorebook,
+    { op: 'set_lorebook', lorebook: next.lorebook },
+    (index, item) => ({ op: 'upsert_lorebook_item', index, item }),
+  );
+  appendList(
+    prev.lua_triggers,
+    next.lua_triggers,
+    { op: 'set_lua_triggers', lua_triggers: next.lua_triggers },
+    (index, item) => ({ op: 'upsert_lua_trigger', index, item }),
+  );
+  appendList(
+    prev.regex_scripts,
+    next.regex_scripts,
+    { op: 'set_regex_scripts', regex_scripts: next.regex_scripts },
+    (index, item) => ({ op: 'upsert_regex_script', index, item }),
+  );
+  if (!deepEq(prev.trigger_scripts, next.trigger_scripts)) {
     patches.push({ op: 'set_trigger_scripts', trigger_scripts: next.trigger_scripts });
   }
-
-  if (prev.prompts !== next.prompts) {
-    const idx = findSingleChangedIndex(prev.prompts, next.prompts);
-    if (idx !== null) {
-      patches.push({ op: 'upsert_prompt_block', index: idx, item: next.prompts[idx] });
-    } else {
-      patches.push({ op: 'set_prompts', prompts: next.prompts });
-    }
-  }
+  appendList(
+    prev.prompts,
+    next.prompts,
+    { op: 'set_prompts', prompts: next.prompts },
+    (index, item) => ({ op: 'upsert_prompt_block', index, item }),
+  );
 
   return patches;
 }
@@ -196,38 +227,46 @@ export function computeWorkspacePatches(
 export function applyResolvedPaths(
   curr: WorkspaceDocument,
   resolved: ResolvedFilePath[],
+  saved: WorkspaceDocument = curr,
 ): WorkspaceDocument {
   if (!resolved.length) return curr;
-  const mapByKind = new Map<string, Map<string, string>>();
+  const mapByKind = new Map<string, Map<string, string[]>>();
   for (const item of resolved) {
     let bucket = mapByKind.get(item.kind);
     if (!bucket) {
-      bucket = new Map<string, string>();
+      bucket = new Map<string, string[]>();
       mapByKind.set(item.kind, bucket);
     }
-    bucket.set(item.id, item.file_path);
+    const paths = bucket.get(item.id);
+    if (paths) paths.push(item.file_path);
+    else bucket.set(item.id, [item.file_path]);
   }
 
-  const patchArr = <T extends { id?: string; file_path: string }>(arr: T[], kind: string): T[] => {
+  const patchArr = <T extends { id: string; file_path: string }>(
+    arr: T[],
+    snapshot: T[],
+    kind: string,
+  ): T[] => {
     const bucket = mapByKind.get(kind);
     if (!bucket || bucket.size === 0) return arr;
-    let changed = false;
-    const next = arr.map((entry) => {
-      const nextPath = entry.id ? bucket.get(entry.id) : undefined;
-      if (nextPath && entry.file_path !== nextPath) {
-        changed = true;
-        return { ...entry, file_path: nextPath };
-      }
-      return entry;
+    // Rust returns paths in save order, which can differ from the latest local order.
+    const updates = new Map<string, string>();
+    for (const entry of snapshot) {
+      const path = bucket.get(entry.id)?.shift();
+      if (path && path !== entry.file_path) updates.set(workspaceItemKey(entry), path);
+    }
+    if (!updates.size) return arr;
+    return arr.map((entry) => {
+      const path = updates.get(workspaceItemKey(entry));
+      return path ? { ...entry, file_path: path } : entry;
     });
-    return changed ? next : arr;
   };
 
-  const greetings = patchArr(curr.greetings, 'greeting');
-  const lorebook = patchArr(curr.lorebook, 'lorebook');
-  const lua_triggers = patchArr(curr.lua_triggers, 'lua');
-  const regex_scripts = patchArr(curr.regex_scripts, 'regex');
-  const prompts = patchArr(curr.prompts, 'prompt');
+  const greetings = patchArr(curr.greetings, saved.greetings, 'greeting');
+  const lorebook = patchArr(curr.lorebook, saved.lorebook, 'lorebook');
+  const lua_triggers = patchArr(curr.lua_triggers, saved.lua_triggers, 'lua');
+  const regex_scripts = patchArr(curr.regex_scripts, saved.regex_scripts, 'regex');
+  const prompts = patchArr(curr.prompts, saved.prompts, 'prompt');
 
   if (
     greetings === curr.greetings &&
@@ -242,50 +281,45 @@ export function applyResolvedPaths(
   return { ...curr, greetings, lorebook, lua_triggers, regex_scripts, prompts };
 }
 
-function collectDirtyArrayPaths<T extends { id?: string; file_path: string }>(
+function collectDirtyArrayPaths<T extends WorkspaceItem>(
   baseArr: T[],
   currArr: T[],
   orderPath: string,
-  getKey: (item: T, idx: number) => string,
-  orderMetaChanged: (baseItem: T, currItem: T) => boolean,
   out: Set<string>,
 ) {
   if (deepEq(baseArr, currArr)) return;
 
-  const baseKeys = baseArr.map((item, idx) => getKey(item, idx));
-  const currKeys = currArr.map((item, idx) => getKey(item, idx));
+  const baseKeys = baseArr.map(workspaceItemKey);
+  const currKeys = currArr.map(workspaceItemKey);
   if (baseKeys.length !== currKeys.length || baseKeys.some((k, idx) => k !== currKeys[idx])) {
     out.add(orderPath);
   }
 
   const baseMap = new Map<string, T>();
-  baseArr.forEach((item, idx) => baseMap.set(getKey(item, idx), item));
+  baseArr.forEach((item, idx) => baseMap.set(baseKeys[idx], item));
   const currMap = new Map<string, T>();
-  currArr.forEach((item, idx) => currMap.set(getKey(item, idx), item));
+  currArr.forEach((item, idx) => currMap.set(currKeys[idx], item));
 
   for (const [key, currItem] of currMap) {
     const baseItem = baseMap.get(key);
     if (!baseItem) {
       out.add(orderPath);
-      if (currItem.file_path) out.add(currItem.file_path);
+      if (currItem.file_path && itemBody(currItem) !== undefined) out.add(currItem.file_path);
       continue;
     }
-    if (!deepEq(baseItem, currItem)) {
-      if (currItem.file_path) out.add(currItem.file_path);
-      if (baseItem.file_path && baseItem.file_path !== currItem.file_path) {
-        out.add(baseItem.file_path);
-        out.add(orderPath);
-      }
-      if (orderMetaChanged(baseItem, currItem)) {
-        out.add(orderPath);
-      }
+    if (baseItem === currItem) continue;
+    if (currItem.file_path && !deepEq(itemBody(baseItem), itemBody(currItem))) {
+      out.add(currItem.file_path);
+    }
+    if (!deepEq(itemOrderPart(baseItem), itemOrderPart(currItem))) {
+      out.add(orderPath);
     }
   }
 
   for (const [key, baseItem] of baseMap) {
     if (!currMap.has(key)) {
       out.add(orderPath);
-      if (baseItem.file_path) out.add(baseItem.file_path);
+      if (baseItem.file_path && itemBody(baseItem) !== undefined) out.add(baseItem.file_path);
     }
   }
 }
@@ -323,54 +357,11 @@ export function computeDirtyPaths(
     }
   }
 
-  collectDirtyArrayPaths(
-    base.greetings,
-    curr.greetings,
-    'greetings/_order.yaml',
-    (g, i) => g.id || g.file_path || `greeting_${i}`,
-    (b, c) => b.title !== c.title,
-    out,
-  );
-  collectDirtyArrayPaths(
-    base.lorebook,
-    curr.lorebook,
-    'lorebook/_order.yaml',
-    (l, i) => l.id || l.file_path || `lore_${i}`,
-    (b, c) =>
-      b.mode === 'folder' ||
-      c.mode === 'folder' ||
-      b.folder_id !== c.folder_id ||
-      b.comment !== c.comment,
-    out,
-  );
-  collectDirtyArrayPaths(
-    base.lua_triggers,
-    curr.lua_triggers,
-    'scripts/lua/_order.yaml',
-    (s, i) => s.id || s.file_path || s.name || `lua_${i}`,
-    (b, c) =>
-      b.name !== c.name ||
-      b.event !== c.event ||
-      b.trigger_id !== c.trigger_id ||
-      b.low_level_access !== c.low_level_access,
-    out,
-  );
-  collectDirtyArrayPaths(
-    base.regex_scripts,
-    curr.regex_scripts,
-    'scripts/regex/_order.yaml',
-    (r, i) => r.id || r.file_path || r.comment || `regex_${i}`,
-    () => false,
-    out,
-  );
-  collectDirtyArrayPaths(
-    base.prompts,
-    curr.prompts,
-    'prompts/_order.yaml',
-    (p, i) => p.id || p.file_path || `prompt_${i}`,
-    () => false,
-    out,
-  );
+  collectDirtyArrayPaths(base.greetings, curr.greetings, 'greetings/_order.yaml', out);
+  collectDirtyArrayPaths(base.lorebook, curr.lorebook, 'lorebook/_order.yaml', out);
+  collectDirtyArrayPaths(base.lua_triggers, curr.lua_triggers, 'scripts/lua/_order.yaml', out);
+  collectDirtyArrayPaths(base.regex_scripts, curr.regex_scripts, 'scripts/regex/_order.yaml', out);
+  collectDirtyArrayPaths(base.prompts, curr.prompts, 'prompts/_order.yaml', out);
 
   return [...out].sort();
 }

@@ -75,8 +75,6 @@ export function RegexRulePane({
     };
   }, [simDoc, activeRegex, testInput]);
 
-  const stableKey = activeRegex.id || activeRegex.file_path;
-
   return (
     <>
       <div className="props-panel">
@@ -134,7 +132,7 @@ export function RegexRulePane({
           <div className="field-row">
             <label>찾을 정규식 패턴 (IN)</label>
             <CodeEditor
-              docKey={`${doc.workspace_dir}:rx-in:${stableKey}`}
+              docKey="rx-in"
               value={activeRegex.in}
               onChange={(val) => onUpdate({ in: val })}
               language="plain"
@@ -144,7 +142,7 @@ export function RegexRulePane({
           <div className="field-row">
             <label>치환할 결과 템플릿 (OUT · 2-Pass CBS 지원)</label>
             <CodeEditor
-              docKey={`${doc.workspace_dir}:rx-out:${stableKey}`}
+              docKey="rx-out"
               value={activeRegex.out}
               onChange={(val) => onUpdate({ out: val })}
               language="html"

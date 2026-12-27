@@ -128,7 +128,7 @@ export function LuaTriggerPane({
       </div>
 
       <CodeEditor
-        docKey={`${doc.workspace_dir}:lua:${activeLua.id || activeLua.file_path}`}
+        docKey="lua"
         value={activeLua.content}
         onChange={(val) => onUpdate({ content: val })}
         language="lua"

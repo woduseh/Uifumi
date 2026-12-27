@@ -1,17 +1,19 @@
 mod client;
 mod deeplink;
 mod env;
+mod sync_assets;
 mod sync_content;
 mod sync_preset;
 
 pub use deeplink::{find_linked_workspace, parse_uifumi_uri, UimoriDeepLink};
 pub use env::{env_or_winreg, resolve_uimori_token, resolve_uimori_url, DEFAULT_UIMORI_URL};
-pub use sync_content::{compute_workspace_asset_hashes, compute_workspace_asset_hashes_with_cache};
+pub use sync_assets::{compute_workspace_asset_hashes, compute_workspace_asset_hashes_with_cache};
 
 use crate::{
     workspace::{
-        load_workspace, pack_to_bytes, unpack_bytes_to_dir, write_atomic,
-        ArtifactKind,
+        load_workspace_with_raw, output_filename, pack_risup, pack_to_spool, preview_pack,
+        scan_assets, unpack_spool_to_dir, write_atomic, ArtifactKind, RawSidecar,
+        WorkspaceDocument,
     },
     Result, UifumiError,
 };
@@ -19,12 +21,17 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use client::{ensure_ok_status, parse_json_or_err, validate_path_segment, UimoriClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Seek},
+    path::Path,
+};
+use sync_assets::AssetSnapshot;
 use sync_content::sync_content_in_place;
 use sync_preset::sync_preset_in_place;
 use uuid::Uuid;
 
-const MAX_UIMORI_IMAGE_BYTES: usize = 90 * 1024 * 1024;
 const NATIVE_WORK_FORMAT: &str = "native-work-v1";
 const NATIVE_PERSONA_FORMAT: &str = "native-persona-v1";
 const NATIVE_MODULE_FORMAT: &str = "native-module-v1";
@@ -267,7 +274,17 @@ pub struct UimoriPullResult {
     pub byte_size: u64,
 }
 
-fn read_link(workspace_dir: &Path) -> Result<Option<UimoriLinkState>> {
+// Keep sync bookkeeping out of the public link DTO. A missing flag on a
+// pre-0.11 link falls back to the original card's onboarding presence.
+#[derive(Serialize, Deserialize)]
+struct LinkFile<T = UimoriLinkState> {
+    #[serde(flatten)]
+    link: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    had_local_onboarding: Option<bool>,
+}
+
+fn read_link(workspace_dir: &Path) -> Result<Option<LinkFile>> {
     let path = workspace_dir.join(".uifumi").join("uimori-link.json");
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
@@ -279,7 +296,10 @@ fn read_link(workspace_dir: &Path) -> Result<Option<UimoriLinkState>> {
 }
 
 pub fn get_uimori_link(workspace_dir: &Path) -> Option<UimoriLinkState> {
-    read_link(workspace_dir).ok().flatten()
+    read_link(workspace_dir)
+        .ok()
+        .flatten()
+        .map(|file| file.link)
 }
 
 pub(super) fn resolve_sync_revision(
@@ -309,8 +329,19 @@ pub(super) fn resolve_sync_revision(
 }
 
 pub fn save_uimori_link(workspace_dir: &Path, state: &UimoriLinkState) -> Result<()> {
+    write_link(workspace_dir, state, None)
+}
+
+fn write_link(
+    workspace_dir: &Path,
+    state: &UimoriLinkState,
+    had_local_onboarding: Option<bool>,
+) -> Result<()> {
     let p = workspace_dir.join(".uifumi").join("uimori-link.json");
-    let bytes = serde_json::to_vec_pretty(state)?;
+    let bytes = serde_json::to_vec_pretty(&LinkFile {
+        link: state,
+        had_local_onboarding,
+    })?;
     write_atomic(&p, &bytes)
 }
 
@@ -444,33 +475,55 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     let auto_detect = req.resource_kind.trim().is_empty()
         || req.resource_kind.trim().eq_ignore_ascii_case("auto");
     let mut is_preset = req.resource_kind == "prompt-preset";
+    let mut download = |path: &str| client.get_into(path, crate::archive_io::archive_spool());
     let mut resp = if is_preset {
-        client.get_bytes(&format!("/api/prompt-presets/{}/risu-export", req.target_id))?
+        download(&format!(
+            "/api/prompt-presets/{}/risu-export",
+            req.target_id
+        ))?
     } else {
-        client.get_bytes(&format!("/api/content/{}/risu-export", req.target_id))?
+        download(&format!("/api/content/{}/risu-export", req.target_id))?
     };
     if auto_detect && resp.status == 404 {
-        let preset_resp =
-            client.get_bytes(&format!("/api/prompt-presets/{}/risu-export", req.target_id))?;
+        let preset_resp = download(&format!(
+            "/api/prompt-presets/{}/risu-export",
+            req.target_id
+        ))?;
         if preset_resp.status != 404 {
             is_preset = true;
             resp = preset_resp;
         }
     }
-    if resp.status == 400 || resp.status == 409 {
-        check_native_pull_rejection(&mut client, is_preset, &req.target_id, &resp)?;
+    let byte_size = resp.body.stream_position()?;
+    resp.body.rewind()?;
+    if !(200..300).contains(&resp.status) {
+        let mut error = client::HttpBytesResponse {
+            status: resp.status,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        resp.body.read_to_end(&mut error.body)?;
+        if matches!(error.status, 400 | 409) {
+            check_native_pull_rejection(&mut client, is_preset, &req.target_id, &error)?;
+        }
+        ensure_ok_status(&error, "내보내기")?;
     }
-    ensure_ok_status(&resp, "내보내기")?;
 
     let revision = resp
         .headers
         .get("x-uimori-revision")
         .and_then(|s| s.trim().parse::<i64>().ok());
-    let resolved_kind = if is_preset { "prompt-preset" } else { "content" };
-    let ext = detect_export_ext(resolved_kind, &resp.headers, &resp.body);
-    let byte_size = resp.body.len() as u64;
+    let resolved_kind = if is_preset {
+        "prompt-preset"
+    } else {
+        "content"
+    };
+    let mut magic = [0; 4];
+    let len = byte_size.min(magic.len() as u64) as usize;
+    resp.body.read_exact(&mut magic[..len])?;
+    let ext = detect_export_ext(resolved_kind, &resp.headers, &magic[..len]);
 
-    let summary = unpack_bytes_to_dir(ext, &req.target_id, &resp.body, target_dir)?;
+    let summary = unpack_spool_to_dir(ext, &req.target_id, resp.body, target_dir)?;
     let pulled_content_kind = if !is_preset {
         resp.headers
             .get("x-uimori-content-kind")
@@ -480,7 +533,7 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
         None
     };
     let (asset_hashes, asset_stats) =
-        sync_content::checked_asset_hashes(target_dir, None, true)?;
+        sync_assets::checked_asset_hashes(target_dir, &scan_assets(target_dir)?, None, true)?;
 
     save_uimori_link(
         target_dir,
@@ -510,53 +563,33 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_in_place_sync(
-    client: &mut UimoriClient,
-    workspace_dir: &Path,
-    link: &UimoriLinkState,
-    current_hashes: &BTreeMap<String, String>,
-    current_stats: &BTreeMap<String, AssetStatEntry>,
-    keep_remote_assets: bool,
-    allow_empty_assets: bool,
-    expected_revision: Option<i64>,
-) -> Result<Option<UimoriPushResult>> {
-    validate_path_segment(&link.target_id, "Uimori 링크")?;
-    let doc = load_workspace(workspace_dir)?;
-    let raw = crate::workspace::load_raw_sidecar(workspace_dir)?;
+struct LinkedWorkspace {
+    link: UimoriLinkState,
+    doc: WorkspaceDocument,
+    raw: RawSidecar,
+    had_local_onboarding: bool,
+}
 
-    match doc.kind {
-        ArtifactKind::Risup => sync_preset_in_place(
-            client,
-            workspace_dir,
-            &doc,
-            &raw,
-            link,
-            current_hashes,
-            current_stats,
-            expected_revision,
-        ),
-        ArtifactKind::Charx | ArtifactKind::Risum => sync_content_in_place(
-            client,
-            workspace_dir,
-            &doc,
-            &raw,
-            link,
-            current_hashes,
-            current_stats,
-            keep_remote_assets,
-            allow_empty_assets,
-            expected_revision,
-        ),
+impl LinkFile {
+    fn with_workspace(self, doc: WorkspaceDocument, raw: RawSidecar) -> LinkedWorkspace {
+        let had_local_onboarding = self
+            .had_local_onboarding
+            .unwrap_or_else(|| raw.present_keys.contains("card.risuai.onboarding"));
+        LinkedWorkspace {
+            link: self.link,
+            doc,
+            raw,
+            had_local_onboarding,
+        }
     }
 }
 
-fn resolve_effective_push_link(
+fn resolve_linked_workspace(
     workspace_dir: &Path,
     req: &UimoriPushRequest,
     create_new: bool,
     client_base: &str,
-) -> Result<Option<UimoriLinkState>> {
+) -> Result<Option<LinkedWorkspace>> {
     let create_new = create_new || req.create_new;
     let explicit_target = req
         .target_id
@@ -593,29 +626,32 @@ fn resolve_effective_push_link(
     let stored_link = read_link(workspace_dir)?;
     if let Some(tid) = explicit_target {
         validate_path_segment(tid, "Uimori 대상")?;
-        let doc = load_workspace(workspace_dir)?;
+        let (doc, raw) = load_workspace_with_raw(workspace_dir)?;
         let rkind = if doc.kind == ArtifactKind::Risup {
             "prompt-preset"
         } else {
             "content"
         };
-        if let Some(existing) = stored_link.filter(|l| {
-            l.base_url.trim_end_matches('/') == client_base
-                && l.target_id == tid
-                && l.resource_kind == rkind
-        }) {
-            return Ok(Some(existing));
-        }
-        return Ok(Some(UimoriLinkState {
-            base_url: client_base.to_string(),
-            resource_kind: rkind.to_string(),
-            content_kind: None,
-            target_id: tid.to_string(),
-            title: doc.manifest.name,
-            last_revision: None,
-            asset_hashes: BTreeMap::new(),
-            asset_stats: BTreeMap::new(),
-        }));
+        let file = stored_link
+            .filter(|file| {
+                file.link.base_url.trim_end_matches('/') == client_base
+                    && file.link.target_id == tid
+                    && file.link.resource_kind == rkind
+            })
+            .unwrap_or_else(|| LinkFile {
+                had_local_onboarding: Some(false),
+                link: UimoriLinkState {
+                    base_url: client_base.to_string(),
+                    resource_kind: rkind.to_string(),
+                    content_kind: None,
+                    target_id: tid.to_string(),
+                    title: doc.manifest.name.clone(),
+                    last_revision: None,
+                    asset_hashes: BTreeMap::new(),
+                    asset_stats: BTreeMap::new(),
+                },
+            });
+        return Ok(Some(file.with_workspace(doc, raw)));
     }
 
     let link = stored_link.filter(|_| !create_new);
@@ -634,14 +670,18 @@ fn resolve_effective_push_link(
             "연결된 서재 항목이 없어 expected_revision을 검사할 수 없습니다. 기존 항목에 연결하려면 target_id를 함께 지정하세요.".into(),
         ));
     }
-    if let Some(link) = &link {
+    if let Some(file) = link {
+        let link = &file.link;
         if link.base_url.trim_end_matches('/') != client_base {
             return Err(UifumiError::Format(
                 "연결된 서재와 다른 서버입니다. 연결을 확인하거나 새 항목 등록 시 --create-new(또는 대상 ID 지정 시 --target-id)를 사용하세요.".into(),
             ));
         }
+        validate_path_segment(&link.target_id, "Uimori 링크")?;
+        let (doc, raw) = load_workspace_with_raw(workspace_dir)?;
+        return Ok(Some(file.with_workspace(doc, raw)));
     }
-    Ok(link)
+    Ok(None)
 }
 
 fn resolve_new_content_uimori_kind(
@@ -666,30 +706,16 @@ fn resolve_new_content_uimori_kind(
 
 pub fn preview_push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Result<Value> {
     let mut client = UimoriClient::new(&req.base_url)?;
-    let link = resolve_effective_push_link(workspace_dir, req, false, &client.base)?;
-    if let Some(link) = &link {
-        validate_path_segment(&link.target_id, "Uimori 링크")?;
-        let doc = load_workspace(workspace_dir)?;
+    if let Some(linked) = resolve_linked_workspace(workspace_dir, req, false, &client.base)? {
+        let LinkedWorkspace { link, doc, .. } = &linked;
         client.ensure_authenticated(req.access_token.as_deref())?;
-        let (asset_hashes, _) = if req.keep_remote_assets {
-            (link.asset_hashes.clone(), link.asset_stats.clone())
-        } else {
-            sync_content::checked_asset_hashes(
-                workspace_dir,
-                Some(&link.asset_stats),
-                req.force_rehash,
-            )?
-        };
 
         let remote_path = format!("/api/resources/{}/{}", link.resource_kind, link.target_id);
         let get_resp = client.get_bytes(&remote_path)?;
         let existing = parse_json_or_err(&get_resp, "서재 항목 사전 점검")?;
         if link.resource_kind == "prompt-preset" {
-            if let Some(kind) = native_preset_program_kind(&existing) {
-                return Err(native_preset_unsupported_error(&link.target_id, kind));
-            }
             let current_rev =
-                resolve_sync_revision(&link.target_id, req.expected_revision, &existing)?;
+                sync_preset::check_preset_target(link, &existing, req.expected_revision)?;
             return Ok(json!({
                 "dry_run": true,
                 "mode": "in_place",
@@ -701,41 +727,10 @@ pub fn preview_push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> 
             }));
         }
 
-        if let Some(fmt) = native_content_format(&existing) {
-            return Err(native_content_unsupported_error(&link.target_id, fmt));
-        }
-        let current_rev =
-            resolve_sync_revision(&link.target_id, req.expected_revision, &existing)?;
-        let pkg = existing.get("package").cloned().unwrap_or_else(|| json!({}));
-        let remote_asset_count = pkg
-            .get("images")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0)
-            .max(
-                pkg.pointer("/nativeRisu/assets")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0),
-            );
-        if !req.keep_remote_assets
-            && !req.allow_empty_assets
-            && doc.assets.is_empty()
-            && remote_asset_count > 0
-        {
-            return Err(UifumiError::Format(format!(
-                "로컬 assets/ 폴더가 비어 있는데 원격 서재 항목({})에 에셋 {}개가 있습니다. 원격 에셋을 유지하려면 --keep-remote-assets(keep_remote_assets: true), 원격 에셋을 모두 비우려면 --allow-empty-assets(allow_empty_assets: true)를 사용하세요.",
-                link.target_id, remote_asset_count
-            )));
-        }
-        let changed_assets = if req.keep_remote_assets {
-            0usize
-        } else {
-            doc.assets
-                .iter()
-                .filter(|a| link.asset_hashes.get(&a.path) != asset_hashes.get(&a.path))
-                .count()
-        };
+        let (current_rev, _) = sync_content::check_content_target(&linked, &existing, req)?;
+        let remote_asset_count =
+            sync_content::checked_remote_asset_count(&existing["package"], &linked, req)?;
+        let changed_assets = sync_assets::preview_change_count(workspace_dir, &linked, req)?;
         return Ok(json!({
             "dry_run": true,
             "mode": "in_place",
@@ -753,8 +748,8 @@ pub fn preview_push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> 
     }
 
     let prev_link_kind = get_uimori_link(workspace_dir).and_then(|l| l.content_kind);
-    let doc = load_workspace(workspace_dir)?;
-    let (_, kind, bytes) = pack_to_bytes(workspace_dir)?;
+    let (summary, byte_size) = preview_pack(workspace_dir)?;
+    let kind = summary.kind;
     let content_kind = match kind {
         ArtifactKind::Charx | ArtifactKind::Risum => Some(resolve_new_content_uimori_kind(
             kind,
@@ -769,8 +764,8 @@ pub fn preview_push_to_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> 
         "base_url": client.base,
         "artifact_kind": kind,
         "content_kind": content_kind,
-        "title": doc.manifest.name,
-        "byte_size": bytes.len(),
+        "title": summary.name,
+        "byte_size": byte_size,
         "create_chat": req.create_chat && content_kind == Some("bot")
     }))
 }
@@ -785,39 +780,35 @@ pub fn push_to_uimori_as_new(workspace_dir: &Path, req: &UimoriPushRequest) -> R
 
 fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: bool) -> Result<UimoriPushResult> {
     let mut client = UimoriClient::new(&req.base_url)?;
-    let link = resolve_effective_push_link(workspace_dir, req, create_new, &client.base)?;
+    let linked = resolve_linked_workspace(workspace_dir, req, create_new, &client.base)?;
     client.ensure_authenticated(req.access_token.as_deref())?;
-    let (asset_hashes, asset_stats) = if req.keep_remote_assets {
-        let linked = link.as_ref().unwrap();
-        (linked.asset_hashes.clone(), linked.asset_stats.clone())
-    } else {
-        sync_content::checked_asset_hashes(
-            workspace_dir,
-            link.as_ref().map(|l| &l.asset_stats),
-            req.force_rehash,
-        )?
-    };
-
-    if let Some(link) = &link {
-        return try_in_place_sync(
-            &mut client,
-            workspace_dir,
-            link,
-            &asset_hashes,
-            &asset_stats,
-            req.keep_remote_assets,
-            req.allow_empty_assets,
-            req.expected_revision,
-        )?
-        .ok_or_else(|| UifumiError::Format(format!(
-            "연결된 서재 항목({})을 갱신할 수 없습니다. 대상과 형식, 에셋을 확인하세요. 별도 항목 등록은 --create-new를 사용하세요.",
-            link.target_id
-        )));
+    if let Some(linked) = linked {
+        let assets = AssetSnapshot::for_push(workspace_dir, &linked, req)?;
+        let result = match linked.doc.kind {
+            ArtifactKind::Risup => sync_preset_in_place(
+                &mut client,
+                workspace_dir,
+                &linked,
+                assets,
+                req.expected_revision,
+            ),
+            ArtifactKind::Charx | ArtifactKind::Risum => {
+                sync_content_in_place(&mut client, workspace_dir, &linked, assets, req)
+            }
+        }?;
+        return result
+            .ok_or_else(|| UifumiError::Format(format!(
+                "연결된 서재 항목({})을 갱신할 수 없습니다. 대상과 형식, 에셋을 확인하세요. 별도 항목 등록은 --create-new를 사용하세요.",
+                linked.link.target_id
+            )));
     }
 
+    let (doc, raw) = load_workspace_with_raw(workspace_dir)?;
+    let (asset_hashes, asset_stats) =
+        sync_assets::checked_asset_hashes(workspace_dir, &doc.assets, None, req.force_rehash)?;
     let prev_link_kind = get_uimori_link(workspace_dir).and_then(|l| l.content_kind);
-    let (file_name, kind, bytes) = pack_to_bytes(workspace_dir)?;
-    let byte_size = bytes.len() as u64;
+    let file_name = output_filename(&doc);
+    let kind = doc.kind;
 
     match kind {
         ArtifactKind::Charx | ArtifactKind::Risum => {
@@ -827,8 +818,19 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
                 prev_link_kind.as_deref(),
             )?;
 
-            let upload_resp =
-                client.post_bytes("/api/uploads", "application/octet-stream", &bytes)?;
+            let (archive, byte_size) = pack_to_spool(workspace_dir, &doc, &raw)?;
+            // Both send bodies have a known length. Keep Content-Length on the
+            // wire even for a large archive backed by a temporary file.
+            let upload_resp = match archive.into_inner() {
+                tempfile::SpooledData::InMemory(bytes) => client.post_bytes(
+                    "/api/uploads",
+                    "application/octet-stream",
+                    bytes.into_inner(),
+                )?,
+                tempfile::SpooledData::OnDisk(file) => {
+                    client.post_bytes("/api/uploads", "application/octet-stream", file)?
+                }
+            };
             let upload_json = parse_json_or_err(&upload_resp, "파일 업로드")?;
             let upload_id = upload_json
                 .get("uploadId")
@@ -892,7 +894,7 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
             if target_id.is_empty() {
                 return Err(UifumiError::Format("등록 응답에 대상 ID가 없습니다. 재시도 전 서재를 확인하세요.".into()));
             }
-            save_uimori_link(
+            write_link(
                     workspace_dir,
                     &UimoriLinkState {
                         base_url: client.base.clone(),
@@ -904,6 +906,7 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
                         asset_hashes,
                         asset_stats,
                     },
+                    (kind == ArtifactKind::Charx).then_some(doc.onboarding.is_some()),
                 ).map_err(|e| UifumiError::Format(format!(
                     "서재 등록 완료({target_id}), 연결 파일 저장 실패. 재등록 전 연결을 복구하세요: {e}"
                 )))?;
@@ -920,9 +923,11 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
             })
         }
         ArtifactKind::Risup => {
+            let bytes = pack_risup(&doc, &raw)?;
+            let byte_size = bytes.len() as u64;
             let source_obj = json!({
                 "name": file_name,
-                "base64": B64.encode(&bytes),
+                "base64": B64.encode(bytes),
             });
             let prep_resp = client.post_json(
                 "/api/risu-preset-imports/prepare",

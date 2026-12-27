@@ -220,6 +220,8 @@ export interface PatchWorkspaceParams {
   patches: Array<WorkspacePatch>;
   save?: boolean;
   forcePaths?: Array<string>;
+  conflictPaths?: Array<string>;
+  expectedDisk?: { [key in string]: string | null };
 }
 
 export interface PatchWorkspaceResponse {
