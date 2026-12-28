@@ -376,6 +376,22 @@ pub fn build_charx_doc_values(doc: &WorkspaceDocument, raw: &RawSidecar) -> (Val
         Some(&mut module_json)
     };
     if let Some(m) = target_mod.and_then(|v| v.as_object_mut()) {
+        if raw.present_keys.contains("charx.module.default_name") && !m.contains_key("name") {
+            m.insert(
+                "name".into(),
+                Value::String(format!("{} Module", doc.manifest.name)),
+            );
+        }
+        if raw
+            .present_keys
+            .contains("charx.module.default_description")
+            && !m.contains_key("description")
+        {
+            m.insert(
+                "description".into(),
+                Value::String(format!("Module for {}", doc.manifest.name)),
+            );
+        }
         if let Some(ref mid) = doc.manifest.module_id {
             m.insert("id".into(), Value::String(mid.clone()));
         } else if raw.present_keys.contains("charx.module.empty_id") {

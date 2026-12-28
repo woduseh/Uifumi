@@ -1129,4 +1129,173 @@ mod tests {
         assert_eq!(legacy_ob.mode, "html");
         assert_eq!(legacy_ob.html, "<div>Legacy</div>");
     }
+
+    #[test]
+    fn charx_default_embedded_module_name_follows_manifest_rename_while_custom_name_persists() {
+        let stage = tempfile::tempdir().unwrap();
+
+        // 1. Default "<name> Module" / "Module for <name>" is derived on pack and tracks renames.
+        let default_charx =
+            crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "Legacy Codename",
+                    "description": "Body",
+                    "first_mes": "Hello",
+                    "extensions": { "risuai": {} }
+                }
+            }),
+            module_json: Some(json!({
+                "type": "risuModule",
+                "module": {
+                    "name": "Legacy Codename Module",
+                    "description": "Module for Legacy Codename",
+                    "id": "mod-default-1",
+                    "lorebook": [],
+                    "regex": [],
+                    "trigger": [],
+                    "assets": []
+                }
+            })),
+            risum_assets: vec![],
+            assets: vec![],
+            x_meta: Default::default(),
+            extra_entries: vec![],
+        })
+        .unwrap();
+
+        let dr = crate::doctor::verify_archive_bytes_roundtrip(
+            "charx",
+            "default.charx",
+            &default_charx,
+        )
+        .unwrap();
+        assert!(dr.ok, "default module roundtrip drifts: {:?}", dr.drifts);
+
+        let ws_default = stage.path().join("default_ws");
+        unpack_bytes_to_dir("charx", "default", &default_charx, &ws_default).unwrap();
+        let raw = read_raw_sidecar(&ws_default);
+        assert!(raw.present_keys.contains("charx.module.default_name"));
+        assert!(raw
+            .present_keys
+            .contains("charx.module.default_description"));
+        assert!(raw
+            .module_json
+            .as_ref()
+            .and_then(|v| v.pointer("/module/name"))
+            .is_none());
+
+        let mut doc = load_workspace(&ws_default).unwrap();
+        doc.manifest.name = "Official Title".into();
+        save_workspace(&ws_default, &doc).unwrap();
+
+        let (_, _, renamed_bytes) = pack_to_bytes(&ws_default).unwrap();
+        let repacked = crate::codec_charx::parse_charx_bytes(&renamed_bytes).unwrap();
+        assert_eq!(
+            repacked
+                .module_json
+                .as_ref()
+                .and_then(|v| v.pointer("/module/name")),
+            Some(&json!("Official Title Module"))
+        );
+        assert_eq!(
+            repacked
+                .module_json
+                .as_ref()
+                .and_then(|v| v.pointer("/module/description")),
+            Some(&json!("Module for Official Title"))
+        );
+        let diag = crate::diagnose::diagnose_workspace(&ws_default).unwrap();
+        assert!(
+            !diag
+                .findings
+                .iter()
+                .any(|f| f.code == "charx.stale_module_name"),
+            "unexpected stale warning: {:?}",
+            diag.findings
+        );
+
+        // 2. Custom non-default module name is preserved losslessly across renames without warning.
+        let custom_charx =
+            crate::codec_charx::build_charx_bytes(&crate::codec_charx::CharxArchive {
+            card: json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "Bot Alpha",
+                    "description": "Body",
+                    "first_mes": "Hello",
+                    "extensions": { "risuai": {} }
+                }
+            }),
+            module_json: Some(json!({
+                "type": "risuModule",
+                "module": {
+                    "name": "Shared Combat Engine",
+                    "description": "Custom engine description",
+                    "id": "mod-custom-1",
+                    "lorebook": [],
+                    "regex": [],
+                    "trigger": [],
+                    "assets": []
+                }
+            })),
+            risum_assets: vec![],
+            assets: vec![],
+            x_meta: Default::default(),
+            extra_entries: vec![],
+        })
+        .unwrap();
+
+        let ws_custom = stage.path().join("custom_ws");
+        unpack_bytes_to_dir("charx", "custom", &custom_charx, &ws_custom).unwrap();
+        let mut custom_doc = load_workspace(&ws_custom).unwrap();
+        custom_doc.manifest.name = "Bot Beta".into();
+        save_workspace(&ws_custom, &custom_doc).unwrap();
+        let (_, _, custom_repacked) = pack_to_bytes(&ws_custom).unwrap();
+        let custom_parsed = crate::codec_charx::parse_charx_bytes(&custom_repacked).unwrap();
+        assert_eq!(
+            custom_parsed
+                .module_json
+                .as_ref()
+                .and_then(|v| v.pointer("/module/name")),
+            Some(&json!("Shared Combat Engine"))
+        );
+        let custom_diag = crate::diagnose::diagnose_workspace(&ws_custom).unwrap();
+        assert!(
+            !custom_diag
+                .findings
+                .iter()
+                .any(|f| f.code == "charx.stale_module_name"),
+            "custom module name must not trigger stale warning: {:?}",
+            custom_diag.findings
+        );
+
+        // 3. Legacy raw.json carrying stale "<Old> Module" emits charx.stale_module_name warning.
+        let ws_stale = stage.path().join("stale_ws");
+        init_workspace(&ws_stale, ArtifactKind::Charx, "New Official Name").unwrap();
+        let raw_path = ws_stale.join(".uifumi").join("raw.json");
+        let mut stale_raw: Value =
+            serde_json::from_str(&fs::read_to_string(&raw_path).unwrap()).unwrap();
+        stale_raw["module_json"] = json!({
+            "type": "risuModule",
+            "module": {
+                "name": "Old Codename Module",
+                "description": "Module for Old Codename"
+            }
+        });
+        fs::write(&raw_path, serde_json::to_string_pretty(&stale_raw).unwrap()).unwrap();
+        let stale_diag = crate::diagnose::diagnose_workspace(&ws_stale).unwrap();
+        assert!(stale_diag.ok, "warning must not fail diagnose ok");
+        assert!(
+            stale_diag
+                .findings
+                .iter()
+                .any(|f| f.code == "charx.stale_module_name"),
+            "expected charx.stale_module_name warning, got: {:?}",
+            stale_diag.findings
+        );
+    }
 }

@@ -39,6 +39,13 @@ pub(crate) fn strip_promoted_charx(
     module_json: &mut Option<Value>,
     present_keys: &mut BTreeSet<String>,
 ) {
+    let card_name = card
+        .get("data")
+        .and_then(|v| v.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     if let Some(data) = card.get_mut("data").and_then(|v| v.as_object_mut()) {
         if data
             .get("character_version")
@@ -129,6 +136,18 @@ pub(crate) fn strip_promoted_charx(
             Some(mod_val)
         };
         if let Some(m) = target.and_then(|v| v.as_object_mut()) {
+            if let Some(ref cn) = card_name {
+                let default_name = format!("{cn} Module");
+                if m.get("name").and_then(Value::as_str) == Some(default_name.as_str()) {
+                    m.remove("name");
+                    present_keys.insert("charx.module.default_name".into());
+                }
+                let default_desc = format!("Module for {cn}");
+                if m.get("description").and_then(Value::as_str) == Some(default_desc.as_str()) {
+                    m.remove("description");
+                    present_keys.insert("charx.module.default_description".into());
+                }
+            }
             if let Some(id_val) = m.remove("id") {
                 present_keys.insert("charx.module.id".into());
                 if id_val.as_str() == Some("") {

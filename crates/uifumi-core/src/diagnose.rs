@@ -118,9 +118,67 @@ fn root_doc_labels(kind: ArtifactKind) -> (&'static str, &'static str) {
     }
 }
 
+fn check_stale_charx_module_metadata(
+    workspace_dir: &Path,
+    doc: &WorkspaceDocument,
+    findings: &mut Vec<DiagnosticFinding>,
+) {
+    if doc.kind != ArtifactKind::Charx {
+        return;
+    }
+    let current_name = doc.manifest.name.trim();
+    if current_name.is_empty() {
+        return;
+    }
+    let raw = crate::workspace::read_raw_sidecar(workspace_dir);
+    let Some(mod_obj) = raw
+        .module_json
+        .as_ref()
+        .and_then(|v| v.get("module").or(Some(v)))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    let stale_name = mod_obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.strip_suffix(" Module"))
+        .map(str::trim)
+        .filter(|base| !base.is_empty() && *base != current_name);
+    let stale_desc = mod_obj
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.strip_prefix("Module for "))
+        .map(str::trim)
+        .filter(|base| !base.is_empty() && *base != current_name);
+    if stale_name.is_some() || stale_desc.is_some() {
+        let found_name = mod_obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let found_desc = mod_obj
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        findings.push(DiagnosticFinding {
+            section: "manifest".into(),
+            code: "charx.stale_module_name".into(),
+            severity: Severity::Warning,
+            file: "uifumi.yaml".into(),
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            message: format!(
+                "내장 module.risum 메타데이터(name={found_name:?}, description={found_desc:?})가 현재 uifumi.yaml name({current_name:?})과 다릅니다. 개명 후 잔여 이름이라면 .uifumi/raw.json의 module_json을 갱신하거나 다시 unpack하세요."
+            ),
+        });
+    }
+}
+
 pub fn append_workspace_sidecar_diagnostics(
     workspace_dir: &Path,
-    _doc: &WorkspaceDocument,
+    doc: &WorkspaceDocument,
     report: &mut DiagnosisReport,
 ) {
     if !workspace_dir.is_dir() {
@@ -128,6 +186,7 @@ pub fn append_workspace_sidecar_diagnostics(
     }
     let mut sidecar_findings = Vec::new();
     check_lore_order_dangling_folders(workspace_dir, &mut sidecar_findings);
+    check_stale_charx_module_metadata(workspace_dir, doc, &mut sidecar_findings);
     if !sidecar_findings.is_empty() {
         report.findings.extend(sidecar_findings);
         report.error_count = report
