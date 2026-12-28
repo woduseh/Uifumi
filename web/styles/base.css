@@ -356,6 +356,30 @@ body.resizing-pane iframe {
   font-weight: 500;
 }
 
+.uimori-push-notice {
+  align-items: flex-start;
+  background: var(--warning-tint);
+  border-bottom-color: var(--warning);
+  color: var(--ink-primary);
+}
+
+.uimori-push-notice > div {
+  flex: 1 1 220px;
+  max-height: 25vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.uimori-push-notice summary {
+  cursor: pointer;
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.uimori-push-notice output span {
+  display: block;
+}
+
 .toast-floating {
   position: fixed;
   right: 22px;

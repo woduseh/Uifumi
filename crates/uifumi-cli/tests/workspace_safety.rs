@@ -18,6 +18,58 @@ fn cli() -> Command {
 }
 
 #[test]
+fn cli_and_studio_stop_chat_exports_before_writing_a_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("history.JSON");
+    let ws = root.path().join("workspace");
+    let export = json!({
+        "type": "risuAllChats", "ver": 2, "folders": [],
+        "data": [{"name": "test", "note": "private-note", "message": [], "localLore": []}]
+    });
+    fs::write(&input, export.to_string()).unwrap();
+    let check_error = |error: &str| {
+        assert!(
+            error.contains("risuAllChats") && error.contains("이 봇으로 본문 가져오기"),
+            "{error}"
+        );
+        assert!(!error.contains("private-note"));
+        assert!(!ws.exists());
+    };
+    for flag in [None, Some("--verify")] {
+        let output = cli()
+            .arg("unpack")
+            .arg(&input)
+            .arg(&ws)
+            .args(flag)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        check_error(&String::from_utf8_lossy(&output.stderr));
+    }
+    let doctor = cli()
+        .args(["doctor", "--json"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!doctor.status.success());
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    check_error(report[0]["error"].as_str().unwrap());
+
+    let session = StudioSession::new();
+    for (command, params) in [
+        ("inspect_dropped_path", json!({"path":input})),
+        (
+            "open_archive_unpack",
+            json!({"sourcePath":input,"targetDir":ws}),
+        ),
+        ("doctor_target", json!({"targetPath":input})),
+    ] {
+        check_error(&session.dispatch_with_meta(command, params).unwrap_err());
+    }
+    assert_eq!(fs::read_to_string(input).unwrap(), export.to_string());
+}
+
+#[test]
 fn doctor_keeps_batch_order_json_and_failure_status_for_a_damaged_archive() {
     let root = tempfile::tempdir().unwrap();
     let ws = root.path().join("work");
@@ -54,6 +106,7 @@ fn link(dir: &Path, url: String, kind: &str) {
     save_uimori_link(
         dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: url,
             target_id: "original".into(),
             resource_kind: kind.into(),

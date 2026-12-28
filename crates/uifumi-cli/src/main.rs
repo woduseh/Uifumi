@@ -25,7 +25,7 @@ use uifumi_core::{
     test_runner::{format_test_report_text, run_workspace_tests},
     uimori::{
         list_uimori_library, push_to_uimori, push_to_uimori_as_new, resolve_uimori_token,
-        resolve_uimori_url, UimoriPushRequest,
+        resolve_uimori_url, PersonaSync, UimoriPushRequest,
     },
     watcher::{canonical_or_raw, normalize_rel},
     workspace::pack_from_dir,
@@ -135,6 +135,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 아카이브나 캐릭터 카드 PNG·JSON을 해체합니다.
+    ///
+    /// RisuAI 채팅 JSON은 우이모리 대상 봇 메뉴의 ‘이 봇으로 본문 가져오기’로 불러오세요.
+    /// RisuAI 사용자 페르소나 전용 PNG(persona)는 지원하지 않습니다.
     Unpack {
         /// 기존 공방을 같은 상위 폴더에 백업하고 새 공방으로 교체
         #[arg(long)]
@@ -333,7 +337,7 @@ enum Commands {
         #[arg(long, hide = true)]
         json: bool,
     },
-    /// 공방 변경 사항을 Uimori 서재로 푸시(신규 등록 또는 인플레이스 동기화)합니다.
+    /// 공방을 Uimori 서재에 등록하거나 동기화합니다. 신규 등록 시 미지원 항목은 결과의 warnings와 unsupported_findings에 표시합니다.
     PushUimori {
         /// 기존 연결을 갱신하지 않고 새 서재 항목으로 등록한 뒤 연결
         #[arg(long, conflicts_with = "watch")]
@@ -349,7 +353,7 @@ enum Commands {
         /// 푸시 후 테스트 채팅방 자동 생성 생략
         #[arg(long)]
         no_chat: bool,
-        /// 폴더 변경을 감시하며 저장할 때마다 자동으로 증분 푸시
+        /// 첫 푸시 후 저장할 때마다 자동 반영 (네이티브·형식 미확인 페르소나는 등록 후 감시 종료)
         #[arg(long)]
         watch: bool,
         /// 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산
@@ -367,7 +371,7 @@ enum Commands {
         /// 선택적 리비전 충돌 검사 (생략 시 최신 서재 리비전 위로 즉시 인플레이스 반영)
         #[arg(long, value_name = "REV", conflicts_with_all = ["create_new", "watch"])]
         expected_revision: Option<i64>,
-        /// 신규 Uimori 등록 시 콘텐츠 종류 지정 (bot, persona, module)
+        /// 신규 등록 종류 (bot, persona, module). persona는 캐릭터 카드를 페르소나 역할로 등록합니다. 원본 공방을 보관하세요. persona_sync가 risu일 때만 계속 동기화할 수 있습니다.
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
         #[arg(long, hide = true)]
@@ -513,6 +517,10 @@ fn run_watch_push_uimori(workspace_dir: &Path, req: &UimoriPushRequest) -> Resul
     let initial = push_to_uimori(workspace_dir, req).map_err(|e| e.to_string())?;
     if let Ok(line) = serde_json::to_string(&initial) {
         println!("{line}");
+    }
+    if matches!(initial.persona_sync, Some(PersonaSync::Native | PersonaSync::Unknown)) {
+        eprintln!("페르소나 등록은 완료됐지만 자동 동기화를 시작하지 않았습니다. 결과의 warnings를 확인하세요.");
+        return Ok(());
     }
 
     let root = canonical_or_raw(workspace_dir);

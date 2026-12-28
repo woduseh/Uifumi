@@ -485,6 +485,7 @@ fn incremental_asset_sync_uploads_only_changed_blobs_in_place() {
     save_uimori_link(
         dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "content".into(),
@@ -727,6 +728,7 @@ fn linked_image_server(
     save_uimori_link(
         dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             resource_kind: "content".into(),
             content_kind: Some(kind.into()),
@@ -1166,6 +1168,7 @@ fn rejected_parallel_upload_never_saves_content_or_advances_the_link() {
     save_uimori_link(
         dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             resource_kind: "content".into(),
             content_kind: Some("bot".into()),
@@ -1266,6 +1269,7 @@ fn parses_uifumi_deep_link_and_finds_linked_workspace() {
     save_uimori_link(
         &ws,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: "https://uimori.example.ts.net".into(),
             content_kind: None,
                 resource_kind: "content".into(),
@@ -1318,6 +1322,7 @@ fn risup_in_place_sync_reconciles_values_and_surfaces_http_400_without_duplicati
     save_uimori_link(
         dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "prompt-preset".into(),
@@ -1412,6 +1417,146 @@ fn asset_stat_cache_reuses_old_entries_and_honors_force_rehash() {
 }
 
 #[test]
+fn modern_receipt_uuid_is_never_used_in_place_of_a_missing_resource_id() {
+    let receipt = json!({"receipt":{"id":"receipt-only","items":[
+        {"key":"prompt","id":"preset","revision":2}
+    ]}});
+    assert!(import_report::registered_target(&receipt, Some("persona")).is_err());
+    assert_eq!(
+        import_report::registered_target(&receipt, None).unwrap(),
+        ("preset".into(), 2)
+    );
+}
+
+#[test]
+fn persona_probe_is_advisory_and_retry_never_reimports_the_card() {
+    let native = json!({
+        "id":"p1", "revision":1, "kind":"persona", "format":"native-persona-v1"
+    });
+    let risu = json!({
+        "id":"p1", "revision":1, "kind":"persona", "package":{"nativeRisu":{"card":{}}}
+    });
+    for (status, probe, expected, retry) in [
+        (200, native.clone(), PersonaSync::Native, native.clone()),
+        (
+            503,
+            json!({"message":"temporary"}),
+            PersonaSync::Unknown,
+            native,
+        ),
+        (
+            200,
+            json!({"id":"other", "revision":1, "kind":"persona",
+            "format":"native-persona-v1"}),
+            PersonaSync::Unknown,
+            risu.clone(),
+        ),
+        (
+            200,
+            json!({"id":"p1", "revision":1, "kind":"persona"}),
+            PersonaSync::Unknown,
+            risu,
+        ),
+    ] {
+        let stage = tempfile::tempdir().unwrap();
+        let ws = stage.path().to_owned();
+        init_workspace(&ws, ArtifactKind::Charx, "Synthetic").unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let request = UimoriPushRequest {
+            base_url: format!("http://{}", server.server_addr()),
+            content_kind: Some("persona".into()),
+            ..Default::default()
+        };
+        let can_sync = retry.get("package").is_some();
+        let handle = thread::spawn(move || {
+            let respond = |method: &str, path: &str, code: u16, reply: Value| {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((req.method().as_str(), req.url()), (method, path));
+                let mut body = Vec::new();
+                req.as_reader().read_to_end(&mut body).unwrap();
+                if path.ends_with("/apply") {
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(payload["allowPartial"], true);
+                    assert_eq!(payload["createChat"], false);
+                }
+                if path.ends_with("/p1") {
+                    let link = get_uimori_link(&ws).expect("persist the ID before the probe");
+                    assert_eq!(link.target_id, "p1");
+                }
+                req.respond(
+                    tiny_http::Response::from_string(reply.to_string()).with_status_code(code),
+                )
+                .unwrap();
+            };
+            respond("GET", "/api/session", 200, json!({}));
+            respond("POST", "/api/uploads", 200, json!({"uploadId":"u1"}));
+            respond(
+                "POST",
+                "/api/risu-imports/prepare",
+                200,
+                json!({
+                    "format":"charx", "digest":"digest", "findings":[]
+                }),
+            );
+            respond(
+                "POST",
+                "/api/risu-imports/apply",
+                200,
+                json!({
+                    "receipt":{"id":"receipt", "created":true, "items":[
+                        {"key":"other", "id":"other"}, {"key":"persona","id":"p1","revision":1}
+                    ]}
+                }),
+            );
+            respond("GET", "/api/resources/content/p1", status, probe);
+            respond("GET", "/api/session", 200, json!({}));
+            respond("GET", "/api/resources/content/p1", 200, retry);
+            if can_sync {
+                respond(
+                    "POST",
+                    "/api/resources/save",
+                    200,
+                    json!({"saved":{"id":"p1","revision":2}}),
+                );
+            }
+        });
+        let result = push_to_uimori(stage.path(), &request).unwrap();
+        assert!(result.created && !result.synced_in_place);
+        assert_eq!(result.target_id, "p1");
+        assert_eq!(result.persona_sync, Some(expected));
+        assert_eq!(
+            get_uimori_link(stage.path()).unwrap().persona_sync,
+            Some(expected)
+        );
+        assert!(result.warnings[0].contains("원본 공방"));
+        assert!(result.unsupported_findings.is_empty());
+        if expected == PersonaSync::Native {
+            assert!(result.warnings[0].contains(".charx"));
+            assert!(result.warnings[0].contains("native-persona-v1"));
+        }
+        let second = push_to_uimori(stage.path(), &request);
+        handle.join().unwrap();
+        let link = get_uimori_link(stage.path()).unwrap();
+        assert_eq!(link.target_id, "p1");
+        if can_sync {
+            assert!(second.unwrap().synced_in_place);
+            assert_eq!(link.persona_sync, Some(PersonaSync::Risu));
+            assert_eq!(link.last_revision, Some(2));
+        } else {
+            assert!(second
+                .unwrap_err()
+                .to_string()
+                .contains("native-persona-v1"));
+            assert_eq!(link.persona_sync, Some(PersonaSync::Native));
+            assert_eq!(link.last_revision, Some(1));
+        }
+    }
+}
+
+#[test]
 fn pushes_persona_charx_and_preserves_unmanaged_server_extensions_on_module_and_persona() {
     let stage = tempfile::tempdir().unwrap();
     let persona_dir = stage.path().join("persona_ws");
@@ -1427,6 +1572,7 @@ fn pushes_persona_charx_and_preserves_unmanaged_server_extensions_on_module_and_
     save_uimori_link(
         &mod_dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "content".into(),
@@ -1440,7 +1586,7 @@ fn pushes_persona_charx_and_preserves_unmanaged_server_extensions_on_module_and_
     .unwrap();
 
     let handle = thread::spawn(move || {
-        for _ in 0..7 {
+        for _ in 0..8 {
             let mut req = server
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
@@ -1460,7 +1606,7 @@ fn pushes_persona_charx_and_preserves_unmanaged_server_extensions_on_module_and_
                     let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
                     assert_eq!(parsed["kind"], "persona");
                     tiny_http::Response::from_string(
-                        r#"{"preparedId":"p_1","digest":"deadbeef","title":"Seo Yuhan"}"#,
+                        r#"{"preparedId":"p_1","digest":"deadbeef","title":"Seo Yuhan","findings":[{"level":"warning","code":"lore-not-activated"}]}"#,
                     )
                 }
                 ("POST", "/api/risu-imports/apply") => {
@@ -1471,6 +1617,9 @@ fn pushes_persona_charx_and_preserves_unmanaged_server_extensions_on_module_and_
                         r#"{"receipt":{"id":"rcpt_p","created":true,"items":[{"key":"persona","id":"per_1"}]}}"#,
                     )
                 }
+                ("GET", "/api/resources/content/per_1") => tiny_http::Response::from_string(
+                    r#"{"id":"per_1","kind":"persona","revision":1,"package":{"nativeRisu":{"card":{"description":"{{getvar::x}}"}}}}"#,
+                ),
                 ("GET", "/api/resources/content/mod_99") => tiny_http::Response::from_string(
                     r#"{"id":"mod_99","revision":1,"kind":"module","title":"CompanionMod","description":"","text":"","loading":"discoverable","relatedIds":[],"package":{"version":2,"nativeRisu":{"version":1,"card":{},"module":{"name":"CompanionMod","assets":[],"extensions":{"uimori":{"translationGuide":{"instructions":"서버 전용 가이드","terms":[]}}}},"assets":[],"sourceHash":"old"}}}"#,
                 ),
@@ -1506,6 +1655,9 @@ fn pushes_persona_charx_and_preserves_unmanaged_server_extensions_on_module_and_
     )
     .unwrap();
     assert_eq!(persona_res.target_id, "per_1");
+    assert_eq!(persona_res.persona_sync, Some(PersonaSync::Risu));
+    assert!(persona_res.warnings.is_empty());
+    assert_eq!(get_uimori_link(&persona_dir).unwrap().persona_sync, Some(PersonaSync::Risu));
     assert_eq!(
         get_uimori_link(&persona_dir).unwrap().content_kind.as_deref(),
         Some("persona")
@@ -1545,6 +1697,7 @@ fn in_place_sync_preserves_server_uimori_extensions_null_module_and_pull_records
     save_uimori_link(
         &ws_dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "content".into(),
@@ -1680,6 +1833,7 @@ fn keep_remote_assets_preserves_server_images_and_blocks_accidental_empty_wipe()
     save_uimori_link(
         &bot_dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "content".into(),
@@ -1694,6 +1848,7 @@ fn keep_remote_assets_preserves_server_images_and_blocks_accidental_empty_wipe()
     save_uimori_link(
         &mod_dir,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "content".into(),
@@ -1997,6 +2152,7 @@ fn explicit_pull_and_sync_reject_native_work_and_native_preset_without_create_ne
     save_uimori_link(
         &charx_ws,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "content".into(),
@@ -2011,6 +2167,7 @@ fn explicit_pull_and_sync_reject_native_work_and_native_preset_without_create_ne
     save_uimori_link(
         &risup_ws,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "prompt-preset".into(),
@@ -2359,6 +2516,7 @@ fn frictionless_sync_updates_ahead_remote_while_honoring_explicit_cas_target_id_
     save_uimori_link(
         &linked_ws,
         &UimoriLinkState {
+            persona_sync: None,
             base_url: base_url.clone(),
             content_kind: None,
                 resource_kind: "content".into(),

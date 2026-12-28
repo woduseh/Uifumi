@@ -18,6 +18,7 @@ import { PackModal } from './components/PackModal';
 import { SectionRail } from './components/SectionRail';
 import { StudioHeader } from './components/StudioHeader';
 import { UimoriModal } from './components/UimoriModal';
+import { UimoriPushNotice } from './components/UimoriPushNotice';
 import { useItemSelection } from './hooks/useItemSelection';
 import { useUimoriSync } from './hooks/useUimoriSync';
 import { useWorkspaceSession } from './hooks/useWorkspaceSession';
@@ -688,6 +689,10 @@ export function App() {
             닫기
           </button>
         </div>
+      )}
+
+      {uimori.pushNotice && (
+        <UimoriPushNotice result={uimori.pushNotice} onDismiss={() => uimori.setPushNotice(null)} />
       )}
 
       <ErrorBoundary

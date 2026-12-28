@@ -7,7 +7,7 @@ use crate::{
         UploadedAssetBytes,
     },
     cbs::Severity,
-    codec_charx::sanitize_rel_path,
+    codec_charx::{preflight_card_file, sanitize_rel_path, PNG_MISSING_CARD},
     diagnose::{
         diagnose_loaded_workspace, diagnose_workspace, diagnose_workspaces_parallel,
         discover_workspaces, parallel_map, DiagnosisReport,
@@ -468,6 +468,11 @@ where
             }
             let would_overwrite = ensure_unpack_overwrite_allowed(dst, req.overwrite)?;
             if req.dry_run {
+                if !preflight_card_file(src).map_err(|e| e.to_string())?
+                    && src.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                {
+                    return Err(PNG_MISSING_CARD.into());
+                }
                 return Ok(json!({
                     "dry_run": true,
                     "action": "unpack",

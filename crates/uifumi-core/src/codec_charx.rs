@@ -18,6 +18,8 @@ use uuid::Uuid;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+pub(crate) const PNG_MISSING_CARD: &str =
+    "PNG 파일에서 캐릭터 카드 메타데이터(ccv3/chara)를 찾을 수 없습니다.";
 const MAX_CHARX_ENTRIES: usize = 65_536;
 const MAX_CHARX_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHARX_RISUM_BYTES: usize = 256 * 1024 * 1024;
@@ -634,7 +636,53 @@ pub fn parse_charx_bytes(buf: &[u8]) -> Result<CharxArchive> {
     })
 }
 
+pub(crate) fn reject_chat_export(card: &Value) -> Result<()> {
+    fn chat_type(value: &Value) -> Option<&str> {
+        value
+            .get("type")?
+            .as_str()
+            .filter(|kind| matches!(*kind, "risuChat" | "risuAllChats"))
+    }
+
+    // Uimori identifies exports by type before checking the version. Older Uifumi
+    // kept object payloads at the root but wrapped array exports as flat cards.
+    let legacy_export = || {
+        let data = card.get("data")?;
+        let kind = chat_type(data)?;
+        let chats = data.get("data")?.as_array()?;
+        // Unlike a root discriminator, data.type may be a custom card field.
+        let is_export = data["ver"].is_number()
+            || chats
+                .iter()
+                .any(|c| c["message"].is_array() || c["note"].is_string());
+        is_export.then_some(kind)
+    };
+    if let Some(kind) = chat_type(card).or_else(legacy_export) {
+        return Err(UifumiError::Format(format!(
+            "RisuAI 채팅 기록({kind})은 캐릭터 카드로 열거나 제본할 수 없습니다. 우이모리에서 대상 봇 메뉴의 ‘이 봇으로 본문 가져오기’를 선택하고 원본 JSON을 불러오세요."
+        )));
+    }
+    Ok(())
+}
+
+// Studio inspects drops before closing a workspace or importing a plain image.
+// A dry run reads the same metadata without decoding embedded PNG assets.
+pub(crate) fn preflight_card_file(path: &Path) -> Result<bool> {
+    let Some(ext) = path.extension() else {
+        return Ok(false);
+    };
+    if ext.eq_ignore_ascii_case("json") {
+        parse_json_card(&fs::read(path)?)?;
+        return Ok(true);
+    }
+    if ext.eq_ignore_ascii_case("png") {
+        return Ok(png_card_metadata(&fs::read(path)?)?.is_some());
+    }
+    Ok(false)
+}
+
 fn normalize_imported_card(mut raw: Value) -> Result<Value> {
+    reject_chat_export(&raw)?;
     let Some(obj) = raw.as_object_mut() else {
         return Err(UifumiError::Format(
             "캐릭터 카드 JSON은 객체여야 합니다.".into(),
@@ -655,84 +703,66 @@ fn normalize_imported_card(mut raw: Value) -> Result<Value> {
     }))
 }
 
-pub fn has_png_card_chunk(buf: &[u8]) -> bool {
-    if buf.len() < PNG_MAGIC.len() || !buf.starts_with(&PNG_MAGIC) {
-        return false;
-    }
-    let mut offset = PNG_MAGIC.len();
-    while offset + 8 <= buf.len() {
-        let len = u32::from_be_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
-        let kind = &buf[offset + 4..offset + 8];
-        let Some(data_start) = offset.checked_add(8) else {
-            break;
-        };
-        let Some(data_end) = data_start.checked_add(len) else {
-            break;
-        };
-        let Some(next) = data_end.checked_add(4) else {
-            break;
-        };
-        if next > buf.len() {
-            break;
-        }
+fn png_text_chunks(buf: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut remaining = buf.strip_prefix(&PNG_MAGIC).unwrap_or_default();
+    std::iter::from_fn(move || loop {
+        let len = u32::from_be_bytes(remaining.get(..4)?.try_into().ok()?) as usize;
+        let kind = remaining.get(4..8)?;
+        let end = 8usize.checked_add(len)?;
+        let payload = remaining.get(8..end)?;
+        remaining = remaining.get(end.checked_add(4)?..)?;
         if kind == b"tEXt" {
-            let payload = &buf[data_start..data_end];
             if let Some(nul) = payload.iter().position(|&b| b == 0) {
-                let key = &payload[..nul];
-                if key == b"ccv3" || key == b"chara" {
-                    return true;
-                }
+                return Some((&payload[..nul], &payload[nul + 1..]));
             }
         }
-        offset = next;
+    })
+}
+
+pub fn has_png_card_chunk(buf: &[u8]) -> bool {
+    png_text_chunks(buf).any(|(key, _)| matches!(key, b"ccv3" | b"chara"))
+}
+
+fn png_card_metadata(buf: &[u8]) -> Result<Option<Value>> {
+    let (mut ccv3, mut chara, mut persona) = (None, None, None);
+    for (key, value) in png_text_chunks(buf) {
+        match key {
+            b"ccv3" => ccv3 = Some(value),
+            b"chara" => chara = Some(value),
+            b"persona" => persona = Some(value),
+            _ => {}
+        }
     }
-    false
+    let Some(raw_b64) = ccv3.or(chara) else {
+        // The user persona export has its own schema. An unrelated tEXt key
+        // must not prevent an ordinary image from being used as an asset.
+        if persona
+            .and_then(|encoded| B64.decode(encoded.trim_ascii()).ok())
+            .and_then(|json| serde_json::from_slice::<Value>(&json).ok())
+            .is_some_and(|p| p["name"].is_string() && p["personaPrompt"].is_string())
+        {
+            return Err(UifumiError::Format(
+                "RisuAI 사용자 페르소나 전용 PNG(persona)는 Uifumi에서 지원하지 않습니다. RisuAI의 사용자 페르소나 가져오기를 이용하세요. --kind persona는 캐릭터 카드를 페르소나 역할로 등록하는 옵션입니다.".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let json_bytes = B64
+        .decode(String::from_utf8_lossy(raw_b64).trim())
+        .map_err(|e| UifumiError::Format(format!("PNG 카드 Base64 디코드 실패: {e}")))?;
+    normalize_imported_card(serde_json::from_slice(&json_bytes)?).map(Some)
 }
 
 pub fn parse_png_card(buf: &[u8]) -> Result<CharxArchive> {
-    if buf.len() < PNG_MAGIC.len() || !buf.starts_with(&PNG_MAGIC) {
+    if !buf.starts_with(&PNG_MAGIC) {
         return Err(UifumiError::Format("유효한 PNG 파일이 아닙니다.".into()));
     }
-    let mut chunks = BTreeMap::<String, String>::new();
-    let mut offset = PNG_MAGIC.len();
-    while offset + 8 <= buf.len() {
-        let len = u32::from_be_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
-        let kind = &buf[offset + 4..offset + 8];
-        let Some(data_start) = offset.checked_add(8) else {
-            break;
-        };
-        let Some(data_end) = data_start.checked_add(len) else {
-            break;
-        };
-        let Some(next) = data_end.checked_add(4) else {
-            break;
-        };
-        if next > buf.len() {
-            break;
-        }
-        if kind == b"tEXt" {
-            let payload = &buf[data_start..data_end];
-            if let Some(nul) = payload.iter().position(|&b| b == 0) {
-                let key = String::from_utf8_lossy(&payload[..nul]).to_string();
-                let val = String::from_utf8_lossy(&payload[nul + 1..]).to_string();
-                chunks.insert(key, val);
-            }
-        }
-        offset = next;
-    }
-
-    let raw_b64 = chunks
-        .get("ccv3")
-        .or_else(|| chunks.get("chara"))
-        .ok_or_else(|| {
-            UifumiError::Format(
-                "PNG 파일에서 캐릭터 카드 메타데이터(ccv3/chara)를 찾을 수 없습니다.".into(),
-            )
-        })?;
-    let json_bytes = B64
-        .decode(raw_b64.trim())
-        .map_err(|e| UifumiError::Format(format!("PNG 카드 Base64 디코드 실패: {e}")))?;
-    let mut card = normalize_imported_card(serde_json::from_slice(&json_bytes)?)?;
+    let mut card = png_card_metadata(buf)?
+        .ok_or_else(|| UifumiError::Format(PNG_MISSING_CARD.into()))?;
+    let chunks: BTreeMap<_, _> = png_text_chunks(buf)
+        .filter(|(k, _)| k.starts_with(b"chara-ext-asset_"))
+        .map(|(k, v)| (String::from_utf8_lossy(k), String::from_utf8_lossy(v)))
+        .collect();
 
     let mut assets = vec![CharxAsset {
         path: "assets/icon/main.png".to_string(),
@@ -868,7 +898,9 @@ fn read_charx_index<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<CharxInde
         count_extracted(&total_extracted, data.len())?;
 
         if name == "card.json" {
-            card = Some(serde_json::from_slice(&data)?);
+            let parsed = serde_json::from_slice(&data)?;
+            reject_chat_export(&parsed)?;
+            card = Some(parsed);
         } else if name == "module.risum" {
             let parsed = parse_risum(&data)?;
             module_json = Some(parsed.module_json);
@@ -1048,6 +1080,7 @@ pub(crate) fn write_charx<'a>(
     assets: impl Iterator<Item = (&'a str, AssetPayload<'a>)> + Clone,
     writer: impl Write + Seek,
 ) -> Result<()> {
+    reject_chat_export(&card)?;
     let mut zip = ZipWriter::new(writer);
     let deflated = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -1262,6 +1295,60 @@ mod tests {
         chunk.extend_from_slice(&payload);
         chunk.extend_from_slice(&[0u8; 4]);
         chunk
+    }
+
+    #[test]
+    fn chat_exports_are_not_cards_regardless_of_version_or_container() {
+        let chat = json!({
+            "name": "Synthetic", "message": [{"role": "user", "data": "private-text"}],
+            "note": "private-note", "localLore": []
+        });
+        for kind in ["risuChat", "risuAllChats"] {
+            for ver in [1, 2, 99] {
+                let mut export = json!({"type": kind, "ver": ver, "data": chat});
+                if kind == "risuAllChats" {
+                    export["data"] = json!([chat]);
+                }
+                if ver == 2 {
+                    export["folders"] = json!([]);
+                }
+                let bytes = serde_json::to_vec(&export).unwrap();
+                let mut png = PNG_MAGIC.to_vec();
+                png.extend(make_png_text_chunk("chara", &B64.encode(&bytes)));
+                for result in [parse_json_card(&bytes), parse_png_card(&png)] {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains(kind) && err.contains("이 봇으로 본문 가져오기"));
+                    assert!(!err.contains("private-"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn user_persona_png_is_distinct_from_a_card_or_an_ordinary_image() {
+        let mut png = PNG_MAGIC.to_vec();
+        png.extend(make_png_text_chunk("persona", "unrelated"));
+        assert!(png_card_metadata(&png).unwrap().is_none());
+        let persona =
+            json!({"name":"Synthetic","personaPrompt":"private-prompt","note":"private-note"});
+        png.extend(make_png_text_chunk(
+            "persona",
+            &B64.encode(persona.to_string()),
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("persona.PNG");
+        fs::write(&path, &png).unwrap();
+        let drop_error = crate::session::StudioSession::new()
+            .dispatch_with_meta("inspect_dropped_path", json!({"path": path}))
+            .unwrap_err();
+        for error in [drop_error, parse_png_card(&png).unwrap_err().to_string()] {
+            assert!(error.contains("사용자 페르소나 전용 PNG"));
+            assert!(error.contains("--kind persona"));
+            assert!(!error.contains("private-"));
+        }
+        let card = json!({"name":"Card","extensions":{"example":{"personaPrompt":"custom"}}});
+        png.extend(make_png_text_chunk("chara", &B64.encode(card.to_string())));
+        assert_eq!(parse_png_card(&png).unwrap().card["data"]["name"], "Card");
     }
 
     #[test]

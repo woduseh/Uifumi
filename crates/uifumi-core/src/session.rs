@@ -3,7 +3,7 @@ use crate::{
         delete_workspace_asset, import_asset_bytes_with_options, import_asset_files_with_options,
         list_workspace_assets, stage_rename, stage_webp, UploadedAssetBytes,
     },
-    codec_charx::has_png_card_chunk,
+    codec_charx::preflight_card_file,
     diagnose::diagnose_document,
     diff::diff_targets,
     doctor::{unpack_and_verify_fast, verify_archive_roundtrip, verify_workspace_roundtrip},
@@ -28,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{mpsc, Arc, Mutex},
@@ -986,7 +985,7 @@ impl StudioSession {
                 other => Err(format!("지원하지 않는 에셋 작업입니다: {other}")),
             },
             RpcRequest::InspectDroppedPath(p) => {
-                Ok(DispatchOutcome::ok(inspect_dropped_path(&p.path)))
+                inspect_dropped_path(&p.path).map(DispatchOutcome::ok)
             }
             RpcRequest::OpenInOs(p) => {
                 if p.workspace_dir.starts_with(r"\\") || p.workspace_dir.starts_with("//") {
@@ -1012,13 +1011,15 @@ fn attach_document(val: &mut Value, doc: Option<WorkspaceDocument>) {
     }
 }
 
-fn inspect_dropped_path(raw: &str) -> Value {
+fn inspect_dropped_path(raw: &str) -> Result<Value, String> {
     let p = Path::new(raw);
     if p.is_dir() {
-        if p.join("uifumi.yaml").exists() {
-            return json!({ "kind": "workspace", "path": raw });
-        }
-        return json!({ "kind": "folder", "path": raw });
+        let kind = if p.join("uifumi.yaml").exists() {
+            "workspace"
+        } else {
+            "folder"
+        };
+        return Ok(json!({ "kind": kind, "path": raw }));
     }
     if p.is_file() {
         let ext = p
@@ -1026,46 +1027,33 @@ fn inspect_dropped_path(raw: &str) -> Value {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if matches!(ext.as_str(), "charx" | "risum" | "risup" | "json") {
+        if matches!(ext.as_str(), "charx" | "risum" | "risup")
+            || preflight_card_file(p).map_err(|e| e.to_string())?
+        {
             let stem = p
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("workspace");
             let parent = p.parent().unwrap_or_else(|| Path::new("."));
             let suggested = parent.join(format!("{stem}-workspace"));
-            return json!({
+            let mut archive = json!({
                 "kind": "archive",
                 "path": raw,
                 "suggested_target_dir": suggested.to_string_lossy().to_string()
             });
-        }
-        if ext == "png" {
-            if let Ok(bytes) = fs::read(p) {
-                if has_png_card_chunk(&bytes) {
-                    let stem = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("workspace");
-                    let parent = p.parent().unwrap_or_else(|| Path::new("."));
-                    let suggested = parent.join(format!("{stem}-workspace"));
-                    return json!({
-                        "kind": "archive",
-                        "also_image": true,
-                        "path": raw,
-                        "suggested_target_dir": suggested.to_string_lossy().to_string()
-                    });
-                }
+            if ext == "png" {
+                archive["also_image"] = Value::Bool(true);
             }
-            return json!({ "kind": "image", "path": raw });
+            return Ok(archive);
         }
         if matches!(
             ext.as_str(),
-            "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "mp3" | "ogg" | "mp4"
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "mp3" | "ogg" | "mp4"
         ) {
-            return json!({ "kind": "image", "path": raw });
+            return Ok(json!({ "kind": "image", "path": raw }));
         }
     }
-    json!({ "kind": "unknown", "path": raw })
+    Ok(json!({ "kind": "unknown", "path": raw }))
 }
 
 fn open_in_os(dir: &str, target: &str) -> Result<(), String> {
@@ -1113,6 +1101,7 @@ mod tests {
         init_workspace, materialize_workspace_files, LorebookItem, RootTextField,
     };
     use std::{
+        fs,
         sync::{
             mpsc::{self, RecvTimeoutError},
             Arc, Barrier,

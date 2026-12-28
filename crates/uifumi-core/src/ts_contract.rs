@@ -19,8 +19,8 @@ use crate::{
     },
     test_runner::{ScenarioRunReport, TestSuiteReport, TurnRunReport},
     uimori::{
-        UimoriDeepLink, UimoriLibraryItem, UimoriLinkState, UimoriPullRequest, UimoriPullResult,
-        UimoriPushRequest, UimoriPushResult,
+        PersonaSync, UimoriDeepLink, UimoriLibraryItem, UimoriLinkState, UimoriPullRequest,
+        UimoriPullResult, UimoriPushRequest, UimoriPushResult, UnsupportedFinding,
     },
     workspace::{
         ArtifactKind, AssetEntry, CharacterOnboarding, GreetingItem, LorebookItem, LuaTriggerItem,
@@ -272,6 +272,8 @@ fn render_generated_types() -> String {
     push_decl::<TurnRunReport>(&mut entries);
     push_decl::<UimoriDeepLink>(&mut entries);
     push_decl::<UimoriLibraryItem>(&mut entries);
+    push_decl::<PersonaSync>(&mut entries);
+    push_decl::<UnsupportedFinding>(&mut entries);
     push_decl::<UimoriLinkState>(&mut entries);
     push_decl::<UimoriListParams>(&mut entries);
     push_decl::<UimoriPullParams>(&mut entries);
