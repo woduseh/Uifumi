@@ -10,6 +10,10 @@ Uifumi is a Windows desktop studio, CLI, and MCP server for RisuAI artifacts. Ed
 | Module (`.risum`) | `risum` | `.risum` |
 | Prompt preset (`.risup`) | `risup` | `.risup` |
 
+For **RisuAI chat JSON** (`risuChat` or `risuAllChats`, v1 or v2), choose **이 봇으로 본문 가져오기** (Import text for this bot) on the target bot's menu in Uimori and select the original file. Uifumi rejects chat exports and blocks repacking workspaces that still contain a previously misidentified export. Check any archives you already built before sharing them. They may contain conversations or notes.
+
+Open a **user persona PNG** with RisuAI's user persona importer. It stores a name, persona prompt and optional note under the PNG `persona` key. Uifumi treats PNGs with a `chara` or `ccv3` key as character cards and keeps the original PNG as the icon. Check the metadata before sharing a PNG that carries both kinds of data.
+
 ## Getting started
 
 Extract the Windows x64 ZIP from the [latest release](https://github.com/woduseh/Uifumi/releases/latest). It includes `uifumi-studio.exe` and `uifumi.exe`. In Studio, choose **아카이브 풀어 열기** to unpack an archive, **공방 폴더 열기** to open a workspace, or **새 공방 만들기** to create one.
@@ -118,10 +122,24 @@ Without `--kind` (MCP `resource_kind`), `pull-uimori` and `audit --uimori-id` tr
 | Clear all remote assets when the local set is empty | `--allow-empty-assets` | `allow_empty_assets: true` |
 | Preview the plan without saving to the library | — | `dry_run: true` |
 
-- The first push from an unlinked workspace creates a new item. A new `.charx` defaults to a bot. For a persona, use `--kind persona` (MCP `content_kind: "persona"`). The CLI creates a test chat for a new bot unless you pass `--no-chat`. MCP creates one only when you pass `create_chat: true`.
+- The first push from an unlinked workspace creates a new item. A new `.charx` defaults to a bot. The CLI creates a test chat for a new bot unless you pass `--no-chat`. MCP creates one only when you pass `create_chat: true`.
 - Updating existing content preserves library-specific data such as linked modules, translation guides, and appearance profiles. Onboarding that exists only in the library is also kept. Once this workspace has pulled or pushed onboarding, deleting it locally removes it from the library on the next push.
 - When the local asset set changes, Uifumi uploads changed images and images missing from the server (PNG, JPEG, WebP, GIF, AVIF, up to 90 MiB each). When the remote item has assets and local `assets/` is empty, explicitly choose whether to keep or clear remote assets.
 - CLI `--watch` **pushes once immediately**, then pushes further local changes until you press `Ctrl+C`. It cannot be combined with `--create-new` or `--expected-revision`. Studio **Live Link** pushes on save for a linked workspace and pauses on a server URL mismatch or three consecutive failures.
+
+### Reading a new import result
+
+Card, module and preset imports still proceed with unsupported features (`allowPartial: true`). In CLI and MCP results, `warnings` summarizes potential differences. Each entry in `unsupported_findings` corresponds to a preparation finding with `level: "unsupported"` and includes its `code`, a Korean `message` and any supplied `params`. Images may be skipped, for example, while a preset block may be stored but never run. Empty lists are omitted. Check each entry in MCP batch `items`, or expand the success notice in Studio. For new imports, `dry_run` only checks local packing. Server findings and the stored format are available after registration.
+
+Use `--kind persona` (MCP `content_kind: "persona"`) to **register a character card in the persona role**. Uifumi does not import dedicated RisuAI user persona PNGs. Uimori 1.6.0 may automatically convert a simple card to a native persona, while a description with dynamic CBS can keep it in Risu format. Uifumi saves the `target_id` in `.uifumi/uimori-link.json` before checking the stored resource and reporting `persona_sync`.
+
+| `persona_sync` | Next step |
+|---|---|
+| `risu` | Keep syncing to the same library item. |
+| `native` | **Keep the original workspace.** Conversion to `native-persona-v1` can omit card fields such as personality, scenario and first message. The library item cannot be exported back to `.charx` or updated via Uifumi. Edit it in Uimori Studio or MCP. |
+| `unknown` | Registration succeeded but the stored format could not be verified. Keep the original. A normal push checks the same ID and applies edits only to a compatible Risu item. Omit `--create-new` on retries because it creates a separate item. |
+
+After registration, `native` and `unknown` prevent CLI watch mode from starting and pause Studio Live Link. Manual updates check the live resource regardless of the saved status.
 
 ## MCP server setup
 

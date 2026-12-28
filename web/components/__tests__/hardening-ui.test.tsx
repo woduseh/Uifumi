@@ -80,7 +80,9 @@ import { ErrorBoundary } from '../ErrorBoundary';
 import { Modal } from '../Modal';
 import { RisupStudio } from '../RisupStudio';
 import { Select } from '../Select';
+import { UimoriModal } from '../UimoriModal';
 import { UimoriPullForm } from '../UimoriPullForm';
+import { UimoriPushNotice } from '../UimoriPushNotice';
 
 function makeRisupDoc(): WorkspaceDocument {
   return {
@@ -216,7 +218,15 @@ async function openStudio() {
     });
     session.current = s;
     session.link = useUimoriSync({ ...notices, setBusy: s.setBusy });
-    return <div data-save-state={s.saveState}>{s.doc?.description ?? ''}</div>;
+    const { pushNotice, setPushNotice } = session.link;
+    return (
+      <div data-save-state={s.saveState}>
+        {s.doc?.description ?? ''}
+        {pushNotice && (
+          <UimoriPushNotice result={pushNotice} onDismiss={() => setPushNotice(null)} />
+        )}
+      </div>
+    );
   }
   apiMocks.loadWorkspace.mockReset().mockImplementation(async (dir: string) => {
     const doc = dir === base.workspace_dir ? base : makeCharxDoc({ workspace_dir: dir });
@@ -950,6 +960,139 @@ describe('Studio hardening UI components & hooks', () => {
       await getSession().syncBackendDocument(prior);
     });
     expect(getSession().doc?.workspace_dir).toBe('C:/work/new');
+  });
+
+  it('shows partial import details until dismissed, even after an automatic save', async () => {
+    vi.useFakeTimers();
+    const { getSession, getLink, edit } = await openStudio();
+    apiMocks.pushToUimori.mockResolvedValueOnce({
+      title: 'Bot',
+      target_id: 'new-id',
+      synced_in_place: false,
+      warnings: ['미지원 항목 2건'],
+      unsupported_findings: [
+        { code: 'asset-invalid', message: '읽을 수 없는 이미지입니다.' },
+        { code: 'future-code', message: '알 수 없는 설정입니다.' },
+      ],
+    });
+    await act(async () => {
+      await getLink().runPushToUimori(getSession().doc, getSession().flushSave);
+    });
+    expect(container.querySelector('output')?.textContent).toContain('등록 완료');
+    expect(container.textContent).toContain('new-id');
+    expect(container.textContent).toContain('미지원 항목 2건');
+    const details = container.querySelector('details');
+    expect(details?.open).toBe(false);
+    await act(async () => details?.querySelector('summary')?.click());
+    expect(details?.open).toBe(true);
+    expect(details?.textContent).toContain('읽을 수 없는 이미지입니다.');
+    expect(details?.textContent).toContain('알 수 없는 설정입니다.');
+    expect(details?.textContent).toContain('future-code');
+    await act(async () => getLink().setLiveLinkEnabled(true));
+    await edit('saved after the import');
+    await act(async () => {
+      await getSession().flushSave();
+      await vi.runAllTimersAsync();
+    });
+    expect(apiMocks.pushToUimori).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('미지원 항목 2건');
+    await act(async () => container.querySelector('button')?.click());
+    expect(getLink().pushNotice).toBeNull();
+  });
+
+  it.each(['native', 'unknown'] as const)(
+    'disables Live Link after a %s registration but allows manual rechecking',
+    async (persona_sync) => {
+      vi.useFakeTimers();
+      const { getSession, getLink, edit, dir } = await openStudio();
+      await act(async () => {
+        getLink().refreshUimoriLink(dir);
+        getLink().setLiveLinkEnabled(true);
+      });
+      const link = { base_url: 'http://127.0.0.1:4310/', target_id: 'per-1', persona_sync };
+      const pushing = deferred<unknown>();
+      apiMocks.pushToUimori.mockReturnValueOnce(pushing.promise);
+      apiMocks.getUimoriLink.mockResolvedValueOnce(link);
+      await act(async () => {
+        void getLink().runPushToUimori(getSession().doc, getSession().flushSave);
+      });
+      await edit('queued');
+      await act(async () => {
+        await getSession().flushSave();
+        await vi.advanceTimersByTimeAsync(500);
+        pushing.resolve({ ...link, title: 'Persona', warnings: ['자동 동기화 중지'] });
+        await vi.runAllTimersAsync();
+      });
+      expect(container.textContent).toContain('자동 동기화 중지');
+      expect(getLink().liveLinkEnabled).toBe(false);
+      await act(async () => getLink().setLiveLinkEnabled(true));
+      expect(getLink().liveLinkEnabled).toBe(false);
+      expect(apiMocks.pushToUimori).toHaveBeenCalledTimes(1);
+      apiMocks.getUimoriLink.mockResolvedValueOnce({ ...link, persona_sync: 'risu' });
+      await act(async () => {
+        await getLink().runPushToUimori(getSession().doc, getSession().flushSave);
+      });
+      expect(apiMocks.pushToUimori).toHaveBeenCalledTimes(2);
+      expect(getLink().pushNotice).toBeNull();
+      await act(async () => getLink().setLiveLinkEnabled(true));
+      expect(getLink().liveLinkEnabled).toBe(true);
+    },
+  );
+
+  it.each(['native', 'unknown', 'risu'] as const)(
+    'explains Live Link availability for a saved %s persona',
+    async (persona_sync) => {
+      const url = 'http://127.0.0.1:4310';
+      await act(async () => {
+        root.render(
+          <UimoriModal
+            config={{ url, accessToken: '', createChat: false }}
+            link={{
+              title: 'Persona',
+              base_url: url,
+              resource_kind: 'content',
+              target_id: 'per-1',
+              asset_hashes: {},
+              persona_sync,
+            }}
+            liveLinkEnabled={false}
+            busy={false}
+            hasWorkspace
+            onToggleLiveLink={vi.fn()}
+            onSave={vi.fn()}
+            onSaveAndPush={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+      expect(container.textContent).toContain('per-1');
+      expect(container.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(
+        false,
+      );
+      const toggle = container.querySelectorAll<HTMLInputElement>('input[type=checkbox]')[1];
+      expect(toggle.disabled).toBe(persona_sync !== 'risu');
+      if (persona_sync === 'native') expect(container.textContent).toContain('원본 공방');
+      if (persona_sync === 'unknown') expect(container.textContent).toContain('같은 ID의 형식');
+    },
+  );
+
+  it('ignores a delayed link read from before the persona was registered', async () => {
+    const { getSession, getLink, dir } = await openStudio();
+    const oldLink = deferred<null>();
+    apiMocks.getUimoriLink.mockReturnValueOnce(oldLink.promise);
+    await act(async () => getLink().refreshUimoriLink(dir));
+    const receipt = { target_id: 'new-persona', persona_sync: 'native', warnings: ['등록 완료'] };
+    apiMocks.getUimoriLink.mockResolvedValueOnce(receipt);
+    apiMocks.pushToUimori.mockResolvedValueOnce(receipt);
+    await act(async () => {
+      await getLink().runPushToUimori(getSession().doc, getSession().flushSave);
+      oldLink.resolve(null);
+    });
+    expect(getLink().uimoriLink?.target_id).toBe('new-persona');
+    await act(async () => {
+      await getSession().closeWorkspace();
+    });
+    expect(getLink().pushNotice).toBeNull();
   });
 
   it('never pushes automatically to a different server', async () => {

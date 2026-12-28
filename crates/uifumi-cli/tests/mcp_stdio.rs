@@ -75,6 +75,191 @@ impl McpProcess {
 }
 
 #[test]
+fn mcp_chat_export_is_rejected_on_preview_unpack_and_roundtrip() {
+    let stage = tempdir().unwrap();
+    let input = stage.path().join("history.json");
+    let ws = stage.path().join("workspace");
+    let chat = json!({"name": "test", "note": "private-note", "message": [], "localLore": []});
+    let export = json!({"type":"risuChat","ver":1,"data":chat});
+    fs::write(&input, export.to_string()).unwrap();
+    let mut mcp = McpProcess::spawn();
+    mcp.initialize();
+    for (id, name, args) in [
+        (
+            2,
+            "risu_unpack",
+            json!({"source_path":input,"target_dir":ws,"dry_run":true}),
+        ),
+        (
+            3,
+            "risu_unpack",
+            json!({"source_path":input,"target_dir":ws}),
+        ),
+        (
+            4,
+            "risu_diagnose",
+            json!({"action":"roundtrip","archive_path":input}),
+        ),
+    ] {
+        let response = mcp.call_raw(&json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":name,"arguments":args}
+        }));
+        let result = &response["result"];
+        assert_eq!(result["isError"], true, "{response}");
+        let error = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            error.contains("risuChat") && error.contains("이 봇으로 본문 가져오기"),
+            "{error}"
+        );
+        assert!(!result.to_string().contains("private-note"));
+        assert!(!ws.exists());
+    }
+    mcp.finish();
+}
+
+#[test]
+fn mcp_unpack_preview_rejects_a_plain_png_just_like_unpack() {
+    let stage = tempdir().unwrap();
+    let png = stage.path().join("plain.png");
+    let ws = stage.path().join("out");
+    fs::write(&png, TINY_PNG).unwrap();
+    let mut mcp = McpProcess::spawn();
+    mcp.initialize();
+    for (id, dry_run) in [(2, true), (3, false)] {
+        let response = mcp.call_raw(&json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"risu_unpack","arguments":{
+                "source_path":png,"target_dir":ws,"dry_run":dry_run
+            }}
+        }));
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(response.to_string().contains("ccv3/chara"));
+        assert!(!ws.exists());
+    }
+    mcp.finish();
+}
+
+#[test]
+fn batch_push_reports_only_unsupported_prepare_findings_per_registration() {
+    use std::{thread, time::Duration};
+    use uifumi_core::workspace::{init_workspace, ArtifactKind};
+    let stage = tempdir().unwrap();
+    let dirs = [
+        ArtifactKind::Charx,
+        ArtifactKind::Risum,
+        ArtifactKind::Risup,
+    ]
+    .map(|kind| {
+        let name = format!("{kind:?}");
+        let ws = stage.path().join(&name);
+        init_workspace(&ws, kind, &name).unwrap();
+        ws
+    });
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.server_addr());
+    let handle = thread::spawn(move || {
+        for (id, findings) in [
+            (
+                "bot",
+                json!([
+                    {"level":"info","code":"asset-role"},
+                    {"level":"unsupported","code":"asset-unavailable"},
+                    {"level":"unsupported","code":"future-code","params":{"value":7}}
+                ]),
+            ),
+            (
+                "module",
+                json!([
+                    {"level":"unsupported","code":"lore-decorator-placement","params":{"decorator":"depth"}}
+                ]),
+            ),
+            (
+                "prompt",
+                json!([
+                    {"level":"warning","code":"RISU_PRESET_HOST_MEMORY"},
+                    {"level":"unsupported","code":"RISU_PRESET_UNSUPPORTED_BLOCK","params":{"position":3,"type":"other"}},
+                    {"level":"unsupported","code":"RISU_PRESET_UNSUPPORTED_BLOCK","params":{"position":7,"type":"custom"}}
+                ]),
+            ),
+        ] {
+            let preset = id == "prompt";
+            let route = if preset {
+                "risu-preset-imports"
+            } else {
+                "risu-imports"
+            };
+            let respond = |method: &str, path: &str, body: Value| {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((req.method().as_str(), req.url()), (method, path));
+                let mut payload = Vec::new();
+                req.as_reader().read_to_end(&mut payload).unwrap();
+                if path.ends_with("/apply") {
+                    let payload: Value = serde_json::from_slice(&payload).unwrap();
+                    assert_eq!(payload["allowPartial"], true);
+                    assert_eq!(payload["digest"], id);
+                }
+                req.respond(tiny_http::Response::from_string(body.to_string()))
+                    .unwrap();
+            };
+            respond("GET", "/api/session", json!({}));
+            if !preset {
+                respond("POST", "/api/uploads", json!({"uploadId":"upload"}));
+            }
+            respond(
+                "POST",
+                &format!("/api/{route}/prepare"),
+                json!({
+                    "digest":id, "findings":findings, "description":"private-description"
+                }),
+            );
+            let mut applied = json!({"receipt":{"id":"receipt","items":[{"id":id,"key":id}]}});
+            if preset {
+                applied["preset"] = json!({"id":id,"revision":1});
+            }
+            respond("POST", &format!("/api/{route}/apply"), applied);
+        }
+    });
+    let mut mcp = McpProcess::spawn();
+    mcp.initialize();
+    let response = mcp.call_raw(&json!({
+        "jsonrpc":"2.0", "id":2, "method":"tools/call",
+        "params":{"name":"risu_pack","arguments":{
+            "action":"uimori_push","workspace_dirs":dirs,"base_url":url,"access_token":"synthetic"
+        }}
+    }));
+    mcp.finish();
+    handle.join().unwrap();
+    let report = &response["result"]["structuredContent"];
+    assert_eq!(report["succeeded"], 3, "{response}");
+    assert!(!response.to_string().contains("private-description"));
+    let items = &report["items"];
+    for (i, count) in [2, 1, 2].into_iter().enumerate() {
+        assert_eq!(items[i]["ok"], true);
+        assert!(items[i]["warnings"][0].as_str().unwrap().contains("미지원"));
+        assert_eq!(
+            items[i]["unsupported_findings"].as_array().unwrap().len(),
+            count
+        );
+    }
+    assert_eq!(items[0]["unsupported_findings"][1]["code"], "future-code");
+    assert_eq!(items[0]["unsupported_findings"][1]["params"]["value"], 7);
+    assert!(items[1]["unsupported_findings"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("@@depth"));
+    let blocks = &items[2]["unsupported_findings"];
+    assert_eq!(blocks[0]["params"]["position"], 3);
+    assert!(blocks[1]["message"]
+        .as_str()
+        .unwrap()
+        .contains("7번 블록(custom)"));
+}
+
+#[test]
 fn audit_reports_disk_only_findings_and_keeps_per_stage_errors_for_unreadable_workspaces() {
     use uifumi_core::workspace::{init_workspace, ArtifactKind};
     let stage = tempdir().unwrap();

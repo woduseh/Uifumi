@@ -1,6 +1,7 @@
 import { Radio, Send } from 'lucide-react';
 import { useState } from 'react';
 import type { UimoriConfig, UimoriLinkState } from '../lib/types';
+import { liveLinkBlockReason } from '../lib/uimori';
 import { Modal } from './Modal';
 
 interface UimoriModalProps {
@@ -31,6 +32,7 @@ export function UimoriModal({
   const [url, setUrl] = useState(config.url);
   const [accessToken, setAccessToken] = useState(config.accessToken);
   const [createChat, setCreateChat] = useState(config.createChat);
+  const blocked = liveLinkBlockReason(link?.persona_sync);
 
   const nextConfig: UimoriConfig = {
     url: url.trim() || 'http://127.0.0.1:4310',
@@ -73,8 +75,9 @@ export function UimoriModal({
       }
     >
       <p style={{ margin: 0, color: 'var(--ink-muted)', fontSize: 'var(--text-sm)' }}>
-        실행 중인 Uimori 서버 주소를 연결하면 Risu 항목(.charx/.risum/.risup)이 최초 반영 이후부터
-        에셋 재업로드 없이 인플레이스 고속 동기화됩니다. (단축키 <kbd>Ctrl+Shift+E</kbd>)
+        새 항목은 Uimori가 지원하지 않는 기능이 있어도 등록하며, 해당 항목은 등록 후 알려드립니다.
+        Risu 형식으로 저장된 항목은 <kbd>Ctrl+Shift+E</kbd>로 같은 ID에 변경 사항을 반영할 수
+        있습니다.
       </p>
 
       {link && (
@@ -82,7 +85,7 @@ export function UimoriModal({
           <div className="diag-head">
             <span style={{ fontWeight: 600 }}>
               <Radio size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} />
-              연결됨: {link.title}
+              {blocked ? '등록됨' : '연결됨'} · {link.title}
             </span>
             <span className="diag-file">
               {link.resource_kind} · r{link.last_revision ?? 1}
@@ -127,17 +130,20 @@ export function UimoriModal({
           checked={createChat}
           onChange={(e) => setCreateChat(e.target.checked)}
         />
-        <span>최초 캐릭터(.charx) 반영 시 새 대화방 자동 생성</span>
+        <span>새 봇 등록 시 대화방 자동 생성</span>
       </label>
 
       {hasWorkspace && (
         <label className="prop-check">
           <input
             type="checkbox"
-            checked={liveLinkEnabled}
+            checked={liveLinkEnabled && !blocked}
+            disabled={Boolean(blocked)}
             onChange={(e) => onToggleLiveLink(e.target.checked)}
           />
-          <span>Live Link 자동 핫리로드 (저장 시 Uimori 서재에 즉시 인플레이스 동기화)</span>
+          <span>
+            {blocked ?? 'Live Link 사용 시 저장할 때마다 Uimori 서재에 자동으로 반영합니다.'}
+          </span>
         </label>
       )}
     </Modal>

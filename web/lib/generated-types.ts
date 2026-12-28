@@ -232,6 +232,8 @@ export interface PatchWorkspaceResponse {
   resolved_paths: Array<ResolvedFilePath>;
 }
 
+export type PersonaSync = 'risu' | 'native' | 'unknown';
+
 export interface PromptBlockItem {
   id: string;
   file_path: string;
@@ -489,6 +491,7 @@ export interface UimoriLinkState {
   base_url: string;
   resource_kind: string;
   content_kind?: string;
+  persona_sync?: PersonaSync;
   target_id: string;
   title: string;
   last_revision?: number | null;
@@ -548,11 +551,20 @@ export interface UimoriPushResult {
   revision?: number | null;
   chat_id?: string | null;
   byte_size: number;
+  persona_sync?: PersonaSync;
+  warnings?: Array<string>;
+  unsupported_findings?: Array<UnsupportedFinding>;
 }
 
 export interface UnpackParams {
   sourcePath: string;
   targetDir: string;
+}
+
+export interface UnsupportedFinding {
+  code: string;
+  params?: unknown;
+  message: string;
 }
 
 export interface UploadedAssetBytes {

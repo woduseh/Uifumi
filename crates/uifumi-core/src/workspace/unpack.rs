@@ -150,7 +150,6 @@ pub fn unpack_bytes_to_dir(
     bytes: &[u8],
     target_dir: &Path,
 ) -> Result<WorkspaceSummary> {
-    fs::create_dir_all(target_dir)?;
     super::require_empty_target(target_dir)?;
     let lower_ext = ext.trim_start_matches('.').to_ascii_lowercase();
     match lower_ext.as_str() {

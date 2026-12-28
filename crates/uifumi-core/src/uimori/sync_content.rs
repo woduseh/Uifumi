@@ -625,6 +625,16 @@ pub(super) fn sync_content_in_place(
         &client.get_bytes(&format!("/api/resources/content/{}", link.target_id))?,
         "콘텐츠 조회",
     )?;
+    // After an inconclusive registration probe, a manual retry can confirm
+    // native conversion even though the in-place write must still be rejected.
+    if link.persona_sync == Some(super::PersonaSync::Unknown)
+        && super::import_report::stored_persona(&link.target_id, &existing)
+            == Some(super::PersonaSync::Native)
+    {
+        super::import_report::resolve_pending_link(
+            workspace_dir, &client.base, &link.target_id, super::PersonaSync::Native,
+        )?;
+    }
     let (revision, content_kind) = check_content_target(linked, &existing, req)?;
     let loading = existing
         .get("loading")
@@ -782,12 +792,14 @@ pub(super) fn sync_content_in_place(
         .and_then(|v| v.as_i64())
         .or(Some(revision + 1));
 
+    let persona_sync = (content_kind == "persona").then_some(super::PersonaSync::Risu);
     write_link(
         workspace_dir,
         &UimoriLinkState {
             base_url: client.base.clone(),
             resource_kind: "content".into(),
             content_kind: Some(content_kind),
+            persona_sync,
             target_id: link.target_id.clone(),
             title: doc.manifest.name.clone(),
             last_revision: next_rev,
@@ -803,6 +815,9 @@ pub(super) fn sync_content_in_place(
         target_id: link.target_id.clone(),
         created: false,
         synced_in_place: true,
+        persona_sync,
+        warnings: Vec::new(),
+        unsupported_findings: Vec::new(),
         revision: next_rev,
         chat_id: None,
         byte_size: payload_bytes.len() as u64,

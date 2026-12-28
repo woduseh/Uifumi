@@ -1,12 +1,14 @@
 mod client;
 mod deeplink;
 mod env;
+mod import_report;
 mod sync_assets;
 mod sync_content;
 mod sync_preset;
 
 pub use deeplink::{find_linked_workspace, parse_uifumi_uri, UimoriDeepLink};
 pub use env::{env_or_winreg, resolve_uimori_token, resolve_uimori_url, DEFAULT_UIMORI_URL};
+pub use import_report::{PersonaSync, UnsupportedFinding};
 pub use sync_assets::{compute_workspace_asset_hashes, compute_workspace_asset_hashes_with_cache};
 
 use crate::{
@@ -60,8 +62,12 @@ pub(super) fn is_native_preset(v: &Value) -> bool {
 }
 
 pub(super) fn native_content_unsupported_error(target_id: &str, format: &str) -> UifumiError {
+    if format == NATIVE_PERSONA_FORMAT {
+        return UifumiError::Format(format!(
+            "Uimori 네이티브 페르소나({target_id}, format={format})는 Uifumi로 동기화하거나 .charx로 내보낼 수 없습니다. 캐릭터 카드에서 변환했다면 원본 공방을 보관하세요. Uimori 스튜디오 또는 Uimori MCP(resource_read / resource_patch / resource_save)에서 편집해 주세요."
+        ));
+    }
     let label = match format {
-        NATIVE_PERSONA_FORMAT => "네이티브 페르소나",
         NATIVE_MODULE_FORMAT => "네이티브 모듈",
         _ => "네이티브 작품",
     };
@@ -216,6 +222,15 @@ pub struct UimoriPushResult {
     pub chat_id: Option<String>,
     #[cfg_attr(test, ts(type = "number"))]
     pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub persona_sync: Option<PersonaSync>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<UnsupportedFinding>>", optional))]
+    pub unsupported_findings: Vec<UnsupportedFinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +241,9 @@ pub struct UimoriLinkState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub content_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub persona_sync: Option<PersonaSync>,
     pub target_id: String,
     pub title: String,
     #[cfg_attr(test, ts(optional = nullable, type = "number | null"))]
@@ -544,6 +562,8 @@ pub fn pull_from_uimori(req: &UimoriPullRequest, target_dir: &Path) -> Result<Ui
             } else {
                 "content".into()
             },
+            persona_sync: (pulled_content_kind.as_deref() == Some("persona"))
+                .then_some(PersonaSync::Risu),
             content_kind: pulled_content_kind,
             target_id: req.target_id.clone(),
             title: summary.name.clone(),
@@ -644,6 +664,7 @@ fn resolve_linked_workspace(
                     base_url: client_base.to_string(),
                     resource_kind: rkind.to_string(),
                     content_kind: None,
+                    persona_sync: None,
                     target_id: tid.to_string(),
                     title: doc.manifest.name.clone(),
                     last_revision: None,
@@ -810,7 +831,7 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
     let file_name = output_filename(&doc);
     let kind = doc.kind;
 
-    match kind {
+    let (prepared, applied, byte_size, content_kind) = match kind {
         ArtifactKind::Charx | ArtifactKind::Risum => {
             let uimori_kind = resolve_new_content_uimori_kind(
                 kind,
@@ -852,11 +873,6 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
                 .ok_or_else(|| {
                     UifumiError::Format("Uimori prepare 응답에 digest가 없습니다.".into())
                 })?;
-            let title = prep_json
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&file_name)
-                .to_string();
 
             let create_chat = req.create_chat && uimori_kind == "bot";
             let mut apply_payload = json!({
@@ -876,51 +892,7 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
 
             let apply_resp = client.post_json("/api/risu-imports/apply", &apply_payload)?;
             let apply_json = parse_json_or_err(&apply_resp, "임포트 반영")?;
-            let target_id = apply_json
-                .pointer("/receipt/items/0/id")
-                .or_else(|| apply_json.pointer("/receipt/id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let created = apply_json
-                .pointer("/receipt/created")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let chat_id = apply_json
-                .pointer("/chat/id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            if target_id.is_empty() {
-                return Err(UifumiError::Format("등록 응답에 대상 ID가 없습니다. 재시도 전 서재를 확인하세요.".into()));
-            }
-            write_link(
-                    workspace_dir,
-                    &UimoriLinkState {
-                        base_url: client.base.clone(),
-                        resource_kind: "content".into(),
-                        content_kind: Some(uimori_kind.to_string()),
-                        target_id: target_id.clone(),
-                        title: title.clone(),
-                        last_revision: Some(1),
-                        asset_hashes,
-                        asset_stats,
-                    },
-                    (kind == ArtifactKind::Charx).then_some(doc.onboarding.is_some()),
-                ).map_err(|e| UifumiError::Format(format!(
-                    "서재 등록 완료({target_id}), 연결 파일 저장 실패. 재등록 전 연결을 복구하세요: {e}"
-                )))?;
-
-            Ok(UimoriPushResult {
-                artifact_kind: kind,
-                title,
-                target_id,
-                created,
-                synced_in_place: false,
-                revision: Some(1),
-                chat_id,
-                byte_size,
-            })
+            (prep_json, apply_json, byte_size, Some(uimori_kind))
         }
         ArtifactKind::Risup => {
             let bytes = pack_risup(&doc, &raw)?;
@@ -940,11 +912,6 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
                 .ok_or_else(|| {
                     UifumiError::Format("Uimori 프리셋 prepare 응답에 digest가 없습니다.".into())
                 })?;
-            let title = prep_json
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&file_name)
-                .to_string();
 
             let apply_resp = client.post_json(
                 "/api/risu-preset-imports/apply",
@@ -956,52 +923,54 @@ fn push_workspace(workspace_dir: &Path, req: &UimoriPushRequest, create_new: boo
                 }),
             )?;
             let apply_json = parse_json_or_err(&apply_resp, "프리셋 반영")?;
-            let target_id = apply_json
-                .pointer("/preset/id")
-                .or_else(|| apply_json.pointer("/receipt/id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let created = apply_json
-                .pointer("/receipt/created")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let rev = apply_json
-                .pointer("/preset/revision")
-                .and_then(|v| v.as_i64())
-                .or(Some(1));
-
-            if target_id.is_empty() {
-                return Err(UifumiError::Format("등록 응답에 대상 ID가 없습니다. 재시도 전 서재를 확인하세요.".into()));
-            }
-            save_uimori_link(
-                    workspace_dir,
-                    &UimoriLinkState {
-                        base_url: client.base.clone(),
-                        resource_kind: "prompt-preset".into(),
-                        content_kind: None,
-                        target_id: target_id.clone(),
-                        title: title.clone(),
-                        last_revision: rev,
-                        asset_hashes,
-                        asset_stats,
-                    },
-                ).map_err(|e| UifumiError::Format(format!(
-                    "서재 등록 완료({target_id}), 연결 파일 저장 실패. 재등록 전 연결을 복구하세요: {e}"
-                )))?;
-
-            Ok(UimoriPushResult {
-                artifact_kind: kind,
-                title,
-                target_id,
-                created,
-                synced_in_place: false,
-                revision: rev,
-                chat_id: None,
-                byte_size,
-            })
+            (prep_json, apply_json, byte_size, None)
         }
+    };
+
+    let (target_id, revision) = import_report::registered_target(&applied, content_kind)?;
+    let persona_sync = (content_kind == Some("persona")).then_some(PersonaSync::Unknown);
+    let link = UimoriLinkState {
+        base_url: client.base.clone(),
+        resource_kind: if content_kind.is_some() {
+            "content".into()
+        } else {
+            "prompt-preset".into()
+        },
+        content_kind: content_kind.map(str::to_owned),
+        persona_sync,
+        target_id,
+        title: prepared["title"].as_str().unwrap_or(&file_name).to_owned(),
+        last_revision: Some(revision),
+        asset_hashes,
+        asset_stats,
+    };
+    let had_onboarding = (kind == ArtifactKind::Charx).then_some(doc.onboarding.is_some());
+    // Persist the actual resource ID before any follow-up request. A normal
+    // retry must go through the in-place guards, even after a failed probe.
+    write_link(workspace_dir, &link, had_onboarding).map_err(|e| {
+        UifumiError::Format(format!(
+            "서재 등록 완료({}), 연결 파일 저장 실패. 재등록 전 연결을 복구하세요: {e}", link.target_id
+        ))
+    })?;
+
+    let mut result = UimoriPushResult {
+        artifact_kind: kind,
+        title: link.title,
+        target_id: link.target_id,
+        created: applied["receipt"]["created"].as_bool().unwrap_or(true),
+        synced_in_place: false,
+        revision: link.last_revision,
+        chat_id: applied["chat"]["id"].as_str().map(str::to_owned),
+        byte_size,
+        persona_sync,
+        warnings: Vec::new(),
+        unsupported_findings: Vec::new(),
+    };
+    result.report_findings(&prepared);
+    if persona_sync.is_some() {
+        result.check_persona(&mut client, workspace_dir);
     }
+    Ok(result)
 }
 
 #[cfg(test)]

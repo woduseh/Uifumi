@@ -1,5 +1,5 @@
 use crate::{
-    codec_charx::normalize_zip_path,
+    codec_charx::{normalize_zip_path, reject_chat_export},
     frontmatter::{deserialize_yaml_safe, normalize_lf, parse_frontmatter_with_flag},
     workspace::{
         mappers::parse_risu_onboarding,
@@ -74,6 +74,9 @@ pub(crate) fn load_workspace_with_raw(
     };
     let raw = load_raw_sidecar(workspace_dir)?;
     let kind = manifest.kind.or(raw.kind).unwrap_or(ArtifactKind::Charx);
+    if let (ArtifactKind::Charx, Some(card)) = (kind, &raw.card) {
+        reject_chat_export(card).map_err(|e| with_file_context(e, ".uifumi/raw.json"))?;
+    }
     let is_legacy_v1 = manifest
         .format_version
         .is_some_and(|v| v < WORKSPACE_FORMAT_VERSION);

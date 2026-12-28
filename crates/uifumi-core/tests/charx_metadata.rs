@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path};
 use uifumi_core::{
-    codec_charx::parse_charx_bytes,
+    codec_charx::{build_charx_bytes, parse_charx_bytes, parse_json_card},
     codec_risum::{build_risum, parse_risum},
     diff::{diff_targets, DiffStatus},
     doctor::{
@@ -9,7 +9,8 @@ use uifumi_core::{
         verify_unpacked_roundtrip,
     },
     workspace::{
-        pack_from_dir, pack_to_bytes, read_raw_sidecar, unpack_bytes_to_dir, write_raw_sidecar,
+        init_workspace, pack_from_dir, pack_to_bytes, read_raw_sidecar, unpack_bytes_to_dir,
+        write_raw_sidecar, ArtifactKind,
     },
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
@@ -51,6 +52,62 @@ fn fixture_with_sys(path: &Path, scenario: &str, system_prompt: &str, name: &str
 
 fn fixture(path: &Path, scenario: &str, name: &str) -> Value {
     fixture_with_sys(path, scenario, "default-sys", name)
+}
+
+#[test]
+fn card_roundtrip_keeps_unknown_fields_without_scanning_for_chat_like_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fields = json!({
+        "name": "Synthetic", "type": "risuChatExtra", "message": [], "note": "test",
+        "extensions": {"vendor": {"type": "risuAllChats", "data": [1, 2]}}
+    });
+    let mut custom_fields = fields.clone();
+    custom_fields["type"] = json!("risuAllChats");
+    custom_fields["data"] = json!(["vendor"]);
+    let cards = [
+        fields,
+        json!({"spec": "chara_card_v2", "spec_version": "2.0", "data": custom_fields}),
+        json!({"spec": "chara_card_v3", "spec_version": "3.0", "data": custom_fields}),
+    ];
+    for (idx, card) in cards.iter().enumerate() {
+        let ws = tmp.path().join(idx.to_string());
+        unpack_bytes_to_dir("json", "card", &serde_json::to_vec(card).unwrap(), &ws).unwrap();
+        let packed = parse_charx_bytes(&pack_to_bytes(&ws).unwrap().2).unwrap();
+        for (key, value) in card.get("data").unwrap_or(card).as_object().unwrap() {
+            assert_eq!(&packed.card["data"][key], value);
+        }
+    }
+}
+
+#[test]
+fn previously_promoted_chat_payloads_cannot_be_republished() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("legacy");
+    init_workspace(&ws, ArtifactKind::Charx, "Legacy").unwrap();
+    let mut raw = read_raw_sidecar(&ws);
+    let chat = json!({"message": [], "note": "private-note"});
+    for card in [
+        json!({"spec": "chara_card_v3", "type": "risuChat", "ver": 1, "data": chat}),
+        json!({"spec": "chara_card_v3", "data": {"type": "risuAllChats", "ver": 2, "data": [chat]}}),
+        json!({"spec": "chara_card_v3", "data": {"type": "risuAllChats", "data": [chat]}}),
+    ] {
+        raw.card = Some(card.clone());
+        write_raw_sidecar(&ws, &raw).unwrap();
+        let err = pack_to_bytes(&ws).unwrap_err().to_string();
+        assert!(err.contains(".uifumi/raw.json") && err.contains("이 봇으로 본문 가져오기"));
+        assert_eq!(read_raw_sidecar(&ws).card.as_ref(), Some(&card));
+
+        let mut archive = parse_json_card(b"{}").unwrap();
+        archive.card = card.clone();
+        assert!(build_charx_bytes(&archive).is_err());
+        let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("card.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&serde_json::to_vec(&card).unwrap()).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let err = verify_archive_bytes_roundtrip("charx", "legacy.charx", &bytes).unwrap_err();
+        assert!(err.to_string().contains("이 봇으로 본문 가져오기"));
+    }
 }
 
 #[test]

@@ -17,6 +17,7 @@ import {
 import { memo, useEffect, useRef, useState } from 'react';
 import { isTauriRuntime } from '../lib/api';
 import type { ArtifactKind, SaveState, ThemeMode, UimoriLinkState } from '../lib/types';
+import { liveLinkBlockReason } from '../lib/uimori';
 import { WindowControls } from './WindowControls';
 
 interface StudioHeaderProps {
@@ -101,6 +102,7 @@ export const StudioHeader = memo(function StudioHeader({
 
   const issueCount = errorCount + warningCount;
   const tauri = isTauriRuntime();
+  const blocked = liveLinkBlockReason(uimoriLink?.persona_sync);
 
   return (
     <header
@@ -207,15 +209,20 @@ export const StudioHeader = memo(function StudioHeader({
                 <button
                   type="button"
                   className={`btn-ghost hide-narrow${liveLinkEnabled ? ' active' : ''}`}
-                  onClick={onToggleLiveLink}
+                  onClick={blocked ? onOpenUimoriSettings : onToggleLiveLink}
                   title={
-                    liveLinkEnabled
+                    blocked ??
+                    (liveLinkEnabled
                       ? `Live Link 켜짐 (${uimoriLink.title} r${uimoriLink.last_revision ?? 1}): 저장 시 자동 반영`
-                      : 'Live Link 켜기 (저장 시 Uimori 서재에 즉시 인플레이스 반영)'
+                      : 'Live Link 켜기 (저장 시 Uimori 서재에 즉시 인플레이스 반영)')
                   }
                 >
                   <Radio size={14} />
-                  <span>Live{uimoriLink.last_revision ? ` r${uimoriLink.last_revision}` : ''}</span>
+                  <span>
+                    {blocked
+                      ? 'Live 중지됨'
+                      : `Live${uimoriLink.last_revision ? ` r${uimoriLink.last_revision}` : ''}`}
+                  </span>
                 </button>
               )}
 
@@ -295,7 +302,7 @@ export const StudioHeader = memo(function StudioHeader({
                     <Send size={15} />
                     <span>{pushingUimori ? 'Uimori 반영 중...' : 'Uimori 서재로 반영'}</span>
                   </button>
-                  {uimoriLink && (
+                  {uimoriLink && !blocked && (
                     <button
                       type="button"
                       role="menuitem"

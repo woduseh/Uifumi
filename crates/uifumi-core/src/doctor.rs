@@ -515,7 +515,6 @@ pub fn unpack_and_verify_fast(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("workspace");
-    fs::create_dir_all(target_dir)?;
     if !matches!(ext.as_str(), "charx" | "risum" | "png" | "json" | "risup") {
         return Err(UifumiError::Format(format!(
             "지원하지 않는 파일 형식입니다: .{ext}"

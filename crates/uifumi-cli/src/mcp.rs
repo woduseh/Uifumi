@@ -440,7 +440,7 @@ fn risu_refactor_tool() -> Value {
 fn risu_unpack_tool() -> Value {
     json!({
         "name": McpTool::Unpack.name(),
-        "description": "아카이브(.charx/.risum/.risup/PNG/JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. 기존 비어 있지 않은 폴더 덮어쓰기는 overwrite: true가 필요합니다. action: unpack | init | uimori_list | uimori_pull",
+        "description": "아카이브(.charx/.risum/.risup/캐릭터 카드 PNG·JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. RisuAI 채팅 JSON은 우이모리 대상 봇 메뉴의 ‘이 봇으로 본문 가져오기’로 불러오세요. 기존 비어 있지 않은 폴더 덮어쓰기는 overwrite: true가 필요합니다. action: unpack | init | uimori_list | uimori_pull",
         "annotations": {
             "title": "Unpack, Init & Pull Workspace",
             "readOnlyHint": false,
@@ -461,7 +461,7 @@ fn risu_unpack_tool() -> Value {
                 "workspace_dir": { "type": "string", "description": "target_dir 별칭" },
                 "verify": { "type": "boolean", "description": "unpack 후 왕복 무결성 검증 여부 (기본 true)" },
                 "overwrite": { "type": "boolean", "description": "기존 공방을 같은 상위 폴더에 백업하고 교체 (기본 false, 일반 폴더 교체 불가)" },
-                "dry_run": { "type": "boolean", "description": "true이면 디스크에 쓰지 않고 대상 경로·덮어쓰기 여부만 사전 점검 (기본 false)" },
+                "dry_run": { "type": "boolean", "description": "디스크에 쓰지 않고 대상 경로와 덮어쓰기 여부, unpack의 JSON·PNG 카드 메타데이터를 점검합니다 (기본 false)" },
                 "kind": {
                     "type": "string",
                     "enum": ["charx", "risum", "risup"],
@@ -487,7 +487,7 @@ fn risu_unpack_tool() -> Value {
 fn risu_pack_tool() -> Value {
     json!({
         "name": McpTool::Pack.name(),
-        "description": "평문 공방 폴더를 원본 규격 아카이브로 제본하거나 Uimori 서재에 반영합니다. uimori_push는 expected_revision을 생략하면 서재의 최신 메타데이터를 유지한 채 즉시 인플레이스 반영하며(target_id로 직접 연결 가능), 배치 작업은 항목별 영수증을 반환합니다. action: pack | uimori_push",
+        "description": "평문 공방 폴더를 제본하거나 Uimori 서재에 반영합니다. uimori_push는 expected_revision 생략 시 최신 리비전에 즉시 반영합니다. 신규 등록은 미지원 항목이 있어도 진행합니다. 성공 시에도 warnings와 unsupported_findings를 확인해 사용자에게 알리세요. 배치는 items별로 확인합니다. action: pack | uimori_push",
         "annotations": {
             "title": "Pack Archive & Push to Uimori",
             "readOnlyHint": false,
@@ -526,15 +526,15 @@ fn risu_pack_tool() -> Value {
                 "access_token": { "type": "string", "description": "Uimori 액세스 토큰 (선택; 생략 시 token_env 환경변수 사용)" },
                 "token_env": { "type": "string", "description": "액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                 "create_chat": { "type": "boolean", "description": "uimori_push 신규 등록 시 테스트 채팅방 생성 여부 (기본 false)" },
-                "create_new": { "type": "boolean", "description": "uimori_push 시 기존 서재 연결을 무시하고 새 항목으로 별도 등록한 뒤 현재 공방을 연결 (기본 false)" },
+                "create_new": { "type": "boolean", "description": "기존 연결을 무시하고 매번 별도 항목으로 등록 후 연결합니다. 기존 ID로 재시도할 때는 생략하세요 (기본 false)" },
                 "force_rehash": { "type": "boolean", "description": "uimori_push 시 에셋 스탯 캐시를 무시하고 전체 SHA-256 재계산 여부 (기본 false)" },
                 "keep_remote_assets": { "type": "boolean", "description": "uimori_push 인플레이스 갱신 시 로컬 assets/를 건너뛰고 원격 서재의 기존 에셋을 그대로 유지할지 여부 (기본 false)" },
                 "allow_empty_assets": { "type": "boolean", "description": "uimori_push 인플레이스 갱신 시 로컬 assets/가 비어 있을 때 원격 에셋을 의도적으로 모두 비울지 여부 (기본 false)" },
-                "content_kind": { "type": "string", "enum": ["bot", "persona", "module"], "description": "uimori_push 신규 등록 시 콘텐츠 종류 지정 (생략 시 uimori-link.json 또는 기본값 사용)" },
+                "content_kind": { "type": "string", "enum": ["bot", "persona", "module"], "description": "persona는 캐릭터 카드를 페르소나 역할로 등록합니다. RisuAI 사용자 페르소나 전용 PNG는 지원하지 않습니다. 원본 공방을 보관하세요. persona_sync가 risu이면 동기화 가능, native이면 Uimori에서 편집, unknown이면 등록 ID로 형식을 재확인하세요." },
                 "target_id": { "type": "string", "description": "uimori_push 시 지정한 기존 서재 리소스 ID에 직접 인플레이스 반영하고 연결 파일을 갱신" },
                 "uimori_id": { "type": "string", "description": "target_id 별칭 (risu_diagnose/risu_unpack 호환)" },
                 "expected_revision": { "type": "integer", "description": "uimori_push 인플레이스 갱신 시 선택적 리비전 충돌 검사(생략 시 최신 원격 리비전 위로 즉시 반영, 지정 시 불일치하면 차단)" },
-                "dry_run": { "type": "boolean", "description": "true이면 디스크나 서재에 쓰지 않고 제본 크기·대상 리비전·변경 에셋 수만 사전 점검 (기본 false)" }
+                "dry_run": { "type": "boolean", "description": "디스크나 서재에 쓰지 않고 제본 크기 또는 기존 대상 리비전·변경 에셋 수를 점검합니다. 신규 등록은 로컬에서만 계산하므로 서버 미지원 항목과 페르소나 변환 여부는 알 수 없습니다 (기본 false)" }
             }
         }
     })
