@@ -51,14 +51,20 @@ export function UimoriPullForm({
   const [libItems, setLibItems] = useState<UimoriLibraryItem[]>([]);
   const [libLoaded, setLibLoaded] = useState(false);
   const [libFilter, setLibFilter] = useState('');
+  const [kindFilter, setKindFilter] = useState<'all' | 'content' | 'prompt-preset'>('all');
 
   const filteredLib = useMemo(() => {
     const q = libFilter.trim().toLowerCase();
-    if (!q) return libItems;
-    return libItems.filter(
-      (i) => i.title.toLowerCase().includes(q) || i.subtitle.toLowerCase().includes(q),
-    );
-  }, [libItems, libFilter]);
+    return libItems.filter((i) => {
+      if (kindFilter !== 'all' && i.resource_kind !== kindFilter) return false;
+      if (!q) return true;
+      return (
+        i.title.toLowerCase().includes(q) ||
+        i.subtitle.toLowerCase().includes(q) ||
+        i.id.toLowerCase().includes(q)
+      );
+    });
+  }, [libItems, libFilter, kindFilter]);
 
   const fetchLibrary = async () => {
     setLibLoading(true);
@@ -134,15 +140,38 @@ export function UimoriPullForm({
       {libItems.length > 0 && (
         <>
           <div className="field-row">
-            <label htmlFor="pull-filter">
-              가져올 작품 선택 ({filteredLib.length} / {libItems.length})
-            </label>
+            <div className="field-label-row" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <label htmlFor="pull-filter">
+                가져올 작품 선택 ({filteredLib.length} / {libItems.length})
+              </label>
+              <div className="segmented" role="tablist" aria-label="서재 리소스 종류 필터">
+                {(
+                  [
+                    ['all', '전체'],
+                    ['content', '콘텐츠'],
+                    ['prompt-preset', '프리셋'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    className="segmented-item"
+                    style={{ height: 24, padding: '0 8px' }}
+                    aria-selected={kindFilter === key}
+                    onClick={() => setKindFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <input
               id="pull-filter"
               className="text-input"
               value={libFilter}
               onChange={(e) => setLibFilter(e.target.value)}
-              placeholder="작품 이름 또는 종류 검색..."
+              placeholder="작품 이름, 종류 또는 ID 검색..."
             />
           </div>
           <div

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getUimoriLink, pullFromUimori, pushToUimori } from '../lib/api';
+import { getUimoriLink, previewPushToUimori, pullFromUimori, pushToUimori } from '../lib/api';
 import type {
   UimoriConfig,
   UimoriLibraryItem,
   UimoriLinkState,
+  UimoriPushOptions,
+  UimoriPushPreview,
   UimoriPushResult,
   WorkspaceDocument,
 } from '../lib/types';
@@ -248,11 +250,36 @@ export function useUimoriSync({
     [cancelLivePush, finishPush, recordPush, setLiveLinkEnabled, showNotice],
   );
 
+  const runPreviewPushToUimori = useCallback(
+    async (
+      current: WorkspaceDocument | null,
+      flushSave: (force?: boolean) => Promise<boolean>,
+      cfg: UimoriConfig = uimoriConfigRef.current,
+      options?: UimoriPushOptions,
+    ): Promise<UimoriPushPreview | null> => {
+      if (!current) return null;
+      const saved = await flushSave(false);
+      if (!saved) {
+        throw new Error(
+          '미저장 변경 또는 외부 편집 충돌을 먼저 해결한 뒤 사전 점검을 실행해 주세요.',
+        );
+      }
+      return previewPushToUimori(current.workspace_dir, {
+        base_url: cfg.url,
+        access_token: cfg.accessToken || undefined,
+        create_chat: cfg.createChat,
+        ...options,
+      });
+    },
+    [],
+  );
+
   const runPushToUimori = useCallback(
     async (
       current: WorkspaceDocument | null,
       flushSave: (force?: boolean) => Promise<boolean>,
       cfg: UimoriConfig = uimoriConfigRef.current,
+      options?: UimoriPushOptions,
     ) => {
       if (!current || pushingRef.current) return;
       cancelLivePush();
@@ -268,6 +295,7 @@ export function useUimoriSync({
           base_url: cfg.url,
           access_token: cfg.accessToken || undefined,
           create_chat: cfg.createChat,
+          ...options,
         });
         if (linkGenRef.current !== gen) return;
         recordPush(current.workspace_dir, res, false);
@@ -348,6 +376,7 @@ export function useUimoriSync({
       refreshUimoriLink,
       resetUimoriLink,
       scheduleLiveLinkSync,
+      runPreviewPushToUimori,
       runPushToUimori,
       handlePullFromUimori,
     }),
@@ -365,6 +394,7 @@ export function useUimoriSync({
       refreshUimoriLink,
       resetUimoriLink,
       scheduleLiveLinkSync,
+      runPreviewPushToUimori,
       runPushToUimori,
       handlePullFromUimori,
     ],

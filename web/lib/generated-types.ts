@@ -175,6 +175,7 @@ export interface ManageAssetsParams {
   subdir?: string;
   items?: Array<UploadedAssetBytes>;
   relPath?: string;
+  relPaths?: Array<string>;
   newName?: string;
 }
 
@@ -321,6 +322,7 @@ export type RpcRequest =
   | { cmd: 'patch_workspace'; params: PatchWorkspaceParams }
   | { cmd: 'save_workspace'; params: SaveParams }
   | { cmd: 'pack_workspace'; params: PackParams }
+  | { cmd: 'preview_push_to_uimori'; params: UimoriPushParams }
   | { cmd: 'push_to_uimori'; params: UimoriPushParams }
   | { cmd: 'list_uimori_library'; params: UimoriListParams }
   | { cmd: 'pull_from_uimori'; params: UimoriPullParams }
@@ -382,6 +384,8 @@ export interface SimSingleRegexParams {
   rule: RegexItem;
   sampleText: string;
   userName?: string;
+  variables?: Record<string, string>;
+  toggles?: Record<string, string>;
   document?: WorkspaceDocument;
   workspaceDir?: string;
   patches?: Array<WorkspacePatch>;

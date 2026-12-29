@@ -1,5 +1,7 @@
 import {
+  CheckSquare,
   Copy,
+  Eye,
   Film,
   Music,
   PenSquare,
@@ -13,6 +15,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   deleteAsset,
+  deleteAssetsBatch,
   importAssetBytes,
   importAssetFiles,
   isTauriRuntime,
@@ -22,14 +25,22 @@ import {
   thumbUrl,
 } from '../lib/api';
 import type { AssetEntry, WorkspaceDocument } from '../lib/types';
-import { AssetDeleteModal, AssetRenameModal } from './AssetModals';
+import {
+  AssetBatchDeleteModal,
+  AssetDeleteModal,
+  AssetPreviewModal,
+  AssetRenameModal,
+} from './AssetModals';
+import { Select } from './Select';
 
 interface AssetsStudioProps {
   doc: WorkspaceDocument;
   convertWebpOnImport: boolean;
   webpLossless: boolean;
+  importSubdir?: string;
   onChangeConvertWebp: (val: boolean) => void;
   onChangeWebpLossless: (val: boolean) => void;
+  onChangeImportSubdir?: (val: string) => void;
   onFlushSave: () => Promise<boolean>;
   onSyncDocument: (nextDoc?: WorkspaceDocument) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -42,11 +53,18 @@ const TILE_META_HEIGHT = 68;
 const LIST_ROW_STEP = 66;
 const AUDIO_EXTS = new Set(['mp3', 'ogg', 'wav', 'flac', 'm4a', 'aac']);
 const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'mkv']);
+const STANDARD_SUBDIRS = ['other', 'icon', 'background'] as const;
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function extractSubdir(relPath: string): string {
+  const norm = relPath.replace(/\\/g, '/').replace(/^assets\//, '');
+  const idx = norm.lastIndexOf('/');
+  return idx > 0 ? norm.slice(0, idx) : 'other';
 }
 
 async function fileToBase64(file: File): Promise<string> {
@@ -64,29 +82,89 @@ export function AssetsStudio({
   doc,
   convertWebpOnImport,
   webpLossless,
+  importSubdir = 'other',
   onChangeConvertWebp,
   onChangeWebpLossless,
+  onChangeImportSubdir,
   onFlushSave,
   onSyncDocument,
   onNotify,
 }: AssetsStudioProps) {
   const [query, setQuery] = useState('');
+  const [subdirFilter, setSubdirFilter] = useState('all');
+  const [localSubdir, setLocalSubdir] = useState(importSubdir);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [busy, setBusy] = useState(false);
   const [dropActive, setDropActive] = useState(false);
+  const [previewing, setPreviewing] = useState<AssetEntry | null>(null);
   const [renaming, setRenaming] = useState<AssetEntry | null>(null);
   const [deleting, setDeleting] = useState<AssetEntry | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [batchDeleting, setBatchDeleting] = useState(false);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewport, setViewport] = useState({ width: 960, height: 640 });
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const activeSubdir = onChangeImportSubdir ? importSubdir : localSubdir;
+  const setActiveSubdir = onChangeImportSubdir ?? setLocalSubdir;
+
+  const existingSubdirs = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of doc.assets) {
+      set.add(extractSubdir(a.path));
+    }
+    return [...set].sort();
+  }, [doc.assets]);
+
+  const importSubdirOptions = useMemo(() => {
+    const set = new Set<string>(STANDARD_SUBDIRS);
+    for (const s of existingSubdirs) set.add(s);
+    if (activeSubdir) set.add(activeSubdir);
+    return [...set].map((s) => ({ value: s, label: `assets/${s}/` }));
+  }, [existingSubdirs, activeSubdir]);
+
+  const filterSubdirOptions = useMemo(
+    () => [
+      { value: 'all', label: '폴더: 전체' },
+      ...existingSubdirs.map((s) => ({ value: s, label: `assets/${s}/` })),
+    ],
+    [existingSubdirs],
+  );
+
+  const effectiveSubdirFilter =
+    subdirFilter === 'all' || existingSubdirs.includes(subdirFilter) ? subdirFilter : 'all';
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return doc.assets.filter(
-      (a) => !q || a.name.toLowerCase().includes(q) || a.path.toLowerCase().includes(q),
-    );
-  }, [doc.assets, query]);
+    return doc.assets.filter((a) => {
+      if (effectiveSubdirFilter !== 'all' && extractSubdir(a.path) !== effectiveSubdirFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        a.name.toLowerCase().includes(q) ||
+        a.path.toLowerCase().includes(q) ||
+        (a.aliases ?? []).some((al) => al.toLowerCase().includes(q))
+      );
+    });
+  }, [doc.assets, query, effectiveSubdirFilter]);
+
+  const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
+
+  const selectedAssets = useMemo(
+    () => doc.assets.filter((a) => selectedSet.has(a.path)),
+    [doc.assets, selectedSet],
+  );
+
+  // Drop stale selections whenever assets change or workspace switches.
+  useEffect(() => {
+    const existing = new Set(doc.assets.map((a) => a.path));
+    setSelectedPaths((prev) => {
+      const next = prev.filter((p) => existing.has(p));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [doc.assets]);
 
   useEffect(() => {
     if (!scrollEl) return;
@@ -111,6 +189,20 @@ export function AssetsStudio({
     }
   };
 
+  const toggleSelectPath = (path: string) => {
+    setSelectedPaths((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path],
+    );
+  };
+
+  const selectAllFiltered = () => {
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      for (const a of filtered) next.add(a.path);
+      return [...next];
+    });
+  };
+
   const ensureSavedBeforeAssetMutation = async (): Promise<boolean> => {
     const saved = await onFlushSave();
     if (!saved) {
@@ -130,12 +222,12 @@ export function AssetsStudio({
           doc.workspace_dir,
           picked,
           convertWebpOnImport,
-          'other',
+          activeSubdir,
           webpLossless,
         );
         await onSyncDocument(res.document);
         onNotify(
-          `에셋 ${res.imported.length}개 입고 완료${res.converted_webp > 0 ? ` (WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감)` : ''}`,
+          `에셋 ${res.imported.length}개 입고 완료 (assets/${activeSubdir}/)${res.converted_webp > 0 ? ` · WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감` : ''}`,
         );
       } catch (err) {
         onNotify(err instanceof Error ? err.message : String(err), true);
@@ -163,12 +255,12 @@ export function AssetsStudio({
         doc.workspace_dir,
         items,
         convertWebpOnImport,
-        'other',
+        activeSubdir,
         webpLossless,
       );
       await onSyncDocument(res.document);
       onNotify(
-        `에셋 ${res.imported.length}개 입고 완료${res.converted_webp > 0 ? ` (WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감)` : ''}`,
+        `에셋 ${res.imported.length}개 입고 완료 (assets/${activeSubdir}/)${res.converted_webp > 0 ? ` · WebP ${res.converted_webp}개 변환, ${formatBytes(res.saved_bytes)} 절감` : ''}`,
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
@@ -245,6 +337,24 @@ export function AssetsStudio({
     }
   };
 
+  const handleConfirmBatchDelete = async () => {
+    if (selectedAssets.length === 0) return;
+    const paths = selectedAssets.map((a) => a.path);
+    setBusy(true);
+    try {
+      if (!(await ensureSavedBeforeAssetMutation())) return;
+      const rep = await deleteAssetsBatch(doc.workspace_dir, paths);
+      await onSyncDocument(rep.document);
+      setSelectedPaths([]);
+      setBatchDeleting(false);
+      onNotify(`에셋 ${rep.count}개를 일괄 삭제했습니다.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const allowDomDrop = !isTauriRuntime();
 
   return (
@@ -290,10 +400,26 @@ export function AssetsStudio({
       <div className="detail-header">
         <div className="detail-header-title">
           <h2>에셋</h2>
-          <span className="save-state-text">{filtered.length}개</span>
+          <span className="save-state-text">
+            {filtered.length === doc.assets.length
+              ? `${doc.assets.length}개`
+              : `${filtered.length} / ${doc.assets.length}개`}
+          </span>
         </div>
 
         <div className="header-right" style={{ flexWrap: 'wrap' }}>
+          {existingSubdirs.length > 1 && (
+            <Select
+              ariaLabel="에셋 하위 폴더 필터"
+              style={{ width: 'auto', minWidth: 132, height: 34 }}
+              value={effectiveSubdirFilter}
+              options={filterSubdirOptions}
+              onChange={(val) => {
+                setSubdirFilter(val);
+                resetScroll();
+              }}
+            />
+          )}
           <div className="search-input-wrap" style={{ width: 200 }}>
             <Search size={14} className="search-input-icon" aria-hidden="true" />
             <input
@@ -304,7 +430,7 @@ export function AssetsStudio({
                 setQuery(e.target.value);
                 resetScroll();
               }}
-              placeholder="파일명 검색"
+              placeholder="파일명·경로·별칭 검색"
             />
             {query && (
               <button
@@ -320,6 +446,13 @@ export function AssetsStudio({
               </button>
             )}
           </div>
+          <Select
+            ariaLabel="에셋 입고 하위 폴더"
+            style={{ width: 'auto', minWidth: 128, height: 34 }}
+            value={activeSubdir}
+            options={importSubdirOptions}
+            onChange={setActiveSubdir}
+          />
           <button type="button" className="btn-primary" disabled={busy} onClick={handleAddFiles}>
             <Plus size={15} />
             <span>에셋 추가</span>
@@ -377,6 +510,37 @@ export function AssetsStudio({
         </div>
 
         <div className="header-cluster" style={{ flexWrap: 'wrap' }}>
+          {selectedAssets.length > 0 && (
+            <div className="asset-batch-bar">
+              <span className="save-state-text">{selectedAssets.length}개 선택</span>
+              <button
+                type="button"
+                className="btn-ghost btn-compact"
+                onClick={selectAllFiltered}
+                title="현재 필터 결과 모두 선택"
+              >
+                <CheckSquare size={13} />
+                <span>전체 선택</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-compact"
+                onClick={() => setSelectedPaths([])}
+              >
+                해제
+              </button>
+              <button
+                type="button"
+                className="btn-subtle btn-compact"
+                style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
+                disabled={busy}
+                onClick={() => setBatchDeleting(true)}
+              >
+                <Trash2 size={13} />
+                <span>선택 삭제 ({selectedAssets.length})</span>
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="btn-subtle btn-compact"
@@ -394,8 +558,15 @@ export function AssetsStudio({
           <div className="asset-empty-icon" aria-hidden="true">
             <Upload size={22} />
           </div>
-          <p>이미지 파일을 이곳에 끌어다 놓거나 에셋 추가를 눌러 입고하세요</p>
-          <span>PNG · JPG · WebP · GIF · 오디오/비디오 파일이 assets/other/에 정리됩니다.</span>
+          <p>
+            {doc.assets.length === 0
+              ? '이미지 파일을 이곳에 끌어다 놓거나 에셋 추가를 눌러 입고하세요'
+              : '검색·폴더 필터 조건에 맞는 에셋이 없습니다'}
+          </p>
+          <span>
+            PNG · JPG · WebP · GIF · 오디오/비디오 파일이 <code>assets/{activeSubdir}/</code>에
+            정리됩니다.
+          </span>
         </div>
       ) : viewMode === 'grid' ? (
         (() => {
@@ -442,33 +613,54 @@ export function AssetsStudio({
                         const lowerExt = a.ext.toLowerCase();
                         const isAudio = AUDIO_EXTS.has(lowerExt);
                         const isVideo = VIDEO_EXTS.has(lowerExt);
+                        const isSelected = selectedSet.has(a.path);
                         return (
-                          <div key={a.path} className="asset-tile">
-                            {isAudio || isVideo ? (
-                              <div
-                                className="asset-thumb"
-                                style={{
-                                  display: 'flex',
-                                  flexDirection: 'column',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  gap: 8,
-                                  color: 'var(--ink-muted)',
-                                  background: 'var(--bg-subtle)',
-                                }}
-                              >
-                                {isAudio ? <Music size={28} /> : <Film size={28} />}
-                                <span className="doc-kind-text">{a.ext.toUpperCase()}</span>
-                              </div>
-                            ) : (
-                              <img
-                                className="asset-thumb"
-                                src={thumbUrl(doc.workspace_dir, a.path, a.size_bytes)}
-                                alt={a.name}
-                                loading="lazy"
-                                decoding="async"
+                          <div
+                            key={a.path}
+                            className={`asset-tile${isSelected ? ' selected' : ''}`}
+                          >
+                            <div className="asset-tile-media">
+                              <input
+                                type="checkbox"
+                                className="asset-select-check"
+                                aria-label={`${a.name}.${a.ext} 선택`}
+                                checked={isSelected}
+                                onChange={() => toggleSelectPath(a.path)}
                               />
-                            )}
+                              <button
+                                type="button"
+                                className="asset-thumb-btn"
+                                aria-label={`${a.name}.${a.ext} 원본 미리보기`}
+                                title="원본 크게 보기"
+                                onClick={() => setPreviewing(a)}
+                              >
+                                {isAudio || isVideo ? (
+                                  <div
+                                    className="asset-thumb"
+                                    style={{
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      gap: 8,
+                                      color: 'var(--ink-muted)',
+                                      background: 'var(--bg-subtle)',
+                                    }}
+                                  >
+                                    {isAudio ? <Music size={28} /> : <Film size={28} />}
+                                    <span className="doc-kind-text">{a.ext.toUpperCase()}</span>
+                                  </div>
+                                ) : (
+                                  <img
+                                    className="asset-thumb"
+                                    src={thumbUrl(doc.workspace_dir, a.path, a.size_bytes)}
+                                    alt={a.name}
+                                    loading="lazy"
+                                    decoding="async"
+                                  />
+                                )}
+                              </button>
+                            </div>
                             <div className="asset-meta">
                               <span className="asset-name" title={a.path}>
                                 {a.name}.{a.ext}
@@ -535,6 +727,7 @@ export function AssetsStudio({
               <div style={{ position: 'relative', height: totalHeight }}>
                 {visibleList.map((a, offset) => {
                   const idx = startIdx + offset;
+                  const isSelected = selectedSet.has(a.path);
                   return (
                     <div
                       key={a.path}
@@ -547,14 +740,34 @@ export function AssetsStudio({
                         cursor: 'default',
                       }}
                     >
+                      <input
+                        type="checkbox"
+                        aria-label={`${a.name}.${a.ext} 선택`}
+                        checked={isSelected}
+                        onChange={() => toggleSelectPath(a.path)}
+                      />
                       <div className="list-item-main">
                         <span className="recent-name">
                           {a.name}.{a.ext}
                         </span>
-                        <span className="recent-path">{a.path}</span>
+                        <span className="recent-path">
+                          {a.path}
+                          {a.aliases && a.aliases.length > 0
+                            ? ` · 별칭: ${a.aliases.join(', ')}`
+                            : ''}
+                        </span>
                       </div>
                       <div className="recent-right">
                         <span className="recent-meta">{formatBytes(a.size_bytes)}</span>
+                        <button
+                          type="button"
+                          className="icon-mini"
+                          title="원본 미리보기"
+                          aria-label={`${a.name} 원본 미리보기`}
+                          onClick={() => setPreviewing(a)}
+                        >
+                          <Eye size={14} />
+                        </button>
                         <button
                           type="button"
                           className="icon-mini"
@@ -592,6 +805,15 @@ export function AssetsStudio({
         })()
       )}
 
+      {previewing && (
+        <AssetPreviewModal
+          workspaceDir={doc.workspace_dir}
+          asset={previewing}
+          onCopyTag={(a) => void handleCopyTag(a)}
+          onClose={() => setPreviewing(null)}
+        />
+      )}
+
       {renaming && (
         <AssetRenameModal
           asset={renaming}
@@ -607,6 +829,15 @@ export function AssetsStudio({
           busy={busy}
           onConfirm={handleConfirmDelete}
           onClose={() => setDeleting(null)}
+        />
+      )}
+
+      {batchDeleting && selectedAssets.length > 0 && (
+        <AssetBatchDeleteModal
+          assets={selectedAssets}
+          busy={busy}
+          onConfirm={handleConfirmBatchDelete}
+          onClose={() => setBatchDeleting(false)}
         />
       )}
     </div>

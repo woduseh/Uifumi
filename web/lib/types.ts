@@ -1,4 +1,5 @@
 import type {
+  ArtifactKind,
   AssetImportReport as GeneratedAssetImportReport,
   AssetRenameReport as GeneratedAssetRenameReport,
   VarRenameReport as GeneratedVarRenameReport,
@@ -130,4 +131,40 @@ export interface UimoriConfig {
   url: string;
   accessToken: string;
   createChat: boolean;
+}
+
+export interface UimoriPushOptions {
+  create_new?: boolean;
+  force_rehash?: boolean;
+  keep_remote_assets?: boolean;
+  allow_empty_assets?: boolean;
+  content_kind?: 'bot' | 'persona' | 'module';
+  target_id?: string;
+  expected_revision?: number;
+}
+
+export interface UimoriPushPreview {
+  dry_run: boolean;
+  mode: 'in_place' | 'create_new';
+  base_url?: string;
+  artifact_kind: ArtifactKind;
+  resource_kind?: string;
+  content_kind?: string | null;
+  target_id?: string;
+  title: string;
+  remote_revision?: number;
+  local_asset_count?: number;
+  remote_asset_count?: number;
+  changed_asset_count?: number;
+  keep_remote_assets?: boolean;
+  allow_empty_assets?: boolean;
+  byte_size?: number;
+  create_chat?: boolean;
+}
+
+export interface AssetBatchDeleteReport {
+  ok: boolean;
+  count: number;
+  paths: string[];
+  document?: WorkspaceDocument;
 }
