@@ -742,7 +742,7 @@ fn png_card_metadata(buf: &[u8]) -> Result<Option<Value>> {
             .is_some_and(|p| p["name"].is_string() && p["personaPrompt"].is_string())
         {
             return Err(UifumiError::Format(
-                "RisuAI 사용자 페르소나 전용 PNG(persona)는 Uifumi에서 지원하지 않습니다. RisuAI의 사용자 페르소나 가져오기를 이용하세요. --kind persona는 캐릭터 카드를 페르소나 역할로 등록하는 옵션입니다.".into(),
+                "RisuAI 사용자 페르소나 전용 PNG(persona)는 Uifumi에서 지원하지 않습니다. RisuAI의 사용자 페르소나 가져오기나 Uimori v1.6.1+ 서재 가져오기를 이용하세요. --kind persona는 캐릭터 카드를 페르소나 역할로 등록하는 옵션입니다.".into(),
             ));
         }
         return Ok(None);
