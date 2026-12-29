@@ -1,7 +1,8 @@
 use crate::{
     assets::{
-        delete_workspace_asset, import_asset_bytes_with_options, import_asset_files_with_options,
-        list_workspace_assets, stage_rename, stage_webp, UploadedAssetBytes,
+        delete_workspace_asset, delete_workspace_assets_batch, import_asset_bytes_with_options,
+        import_asset_files_with_options, list_workspace_assets, stage_rename, stage_webp,
+        UploadedAssetBytes,
     },
     codec_charx::preflight_card_file,
     diagnose::diagnose_document,
@@ -12,8 +13,8 @@ use crate::{
     store::WorkspaceStore,
     test_runner::run_document_tests,
     uimori::{
-        find_linked_workspace, get_uimori_link, list_uimori_library, pull_from_uimori,
-        push_to_uimori, UimoriPullRequest, UimoriPushRequest,
+        find_linked_workspace, get_uimori_link, list_uimori_library, preview_push_to_uimori,
+        pull_from_uimori, push_to_uimori, UimoriPullRequest, UimoriPushRequest,
     },
     watcher::{
         run_debouncer_loop_checked, SelfWriteTracker, DEFAULT_DEBOUNCE_MAX_WAIT,
@@ -256,6 +257,12 @@ pub struct SimSingleRegexParams {
     #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub user_name: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, type = "Record<string, string>"))]
+    pub variables: BTreeMap<String, String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional, type = "Record<string, string>"))]
+    pub toggles: BTreeMap<String, String>,
+    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub document: Option<WorkspaceDocument>,
     #[serde(default)]
@@ -344,6 +351,10 @@ pub struct ManageAssetsParams {
     #[cfg_attr(test, ts(optional))]
     pub rel_path: Option<String>,
     #[serde(default)]
+    #[cfg_attr(not(test), serde(alias = "rel_paths"))]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub rel_paths: Vec<String>,
+    #[serde(default)]
     #[cfg_attr(not(test), serde(alias = "new_name"))]
     #[cfg_attr(test, ts(optional))]
     pub new_name: Option<String>,
@@ -394,6 +405,7 @@ pub enum RpcRequest {
     PatchWorkspace(PatchWorkspaceParams),
     SaveWorkspace(SaveParams),
     PackWorkspace(PackParams),
+    PreviewPushToUimori(UimoriPushParams),
     PushToUimori(UimoriPushParams),
     ListUimoriLibrary(UimoriListParams),
     PullFromUimori(UimoriPullParams),
@@ -658,25 +670,16 @@ impl StudioSession {
                     serde_json::to_value(report).map_err(|e| e.to_string())?,
                 ))
             }),
-            RpcRequest::PushToUimori(p) => {
-                let mut req: UimoriPushRequest = serde_json::from_value(if p.request.is_null() {
-                    json!({})
-                } else {
-                    p.request
+            RpcRequest::PreviewPushToUimori(p) => {
+                let req = parse_uimori_push_request(p.request)?;
+                self.store.with_read_lock(&p.workspace_dir, || {
+                    let result = preview_push_to_uimori(Path::new(&p.workspace_dir), &req)
+                        .map_err(|e| e.to_string())?;
+                    Ok(DispatchOutcome::ok(result))
                 })
-                .map_err(|e| e.to_string())?;
-                if req.base_url.trim().is_empty() {
-                    req.base_url = crate::uimori::resolve_uimori_url(None);
-                }
-                if req
-                    .access_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-                {
-                    req.access_token = crate::uimori::resolve_uimori_token(None, None);
-                }
+            }
+            RpcRequest::PushToUimori(p) => {
+                let req = parse_uimori_push_request(p.request)?;
                 self.store.with_write_lock(&p.workspace_dir, || {
                     let result = push_to_uimori(Path::new(&p.workspace_dir), &req)
                         .map_err(|e| e.to_string())?;
@@ -795,8 +798,8 @@ impl StudioSession {
                     &p.rule,
                     &p.sample_text,
                     &p.user_name,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
+                    &p.variables,
+                    &p.toggles,
                 )?;
                 Ok(DispatchOutcome::ok(json!({ "output": out })))
             }
@@ -982,6 +985,31 @@ impl StudioSession {
                         self_written_paths: vec![rel],
                     })
                 }
+                "delete_batch" => {
+                    let paths: Vec<String> = p
+                        .rel_paths
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if paths.is_empty() {
+                        return Err("삭제할 에셋 경로(relPaths)가 비어 있습니다.".into());
+                    }
+                    let (deleted, doc) = self.store.refresh_assets_only(&p.workspace_dir, |ws| {
+                        delete_workspace_assets_batch(ws, &paths).map_err(|e| e.to_string())
+                    })?;
+                    let mut val = json!({
+                        "ok": true,
+                        "count": deleted.len(),
+                        "paths": deleted
+                    });
+                    attach_document(&mut val, Some(doc));
+                    Ok(DispatchOutcome {
+                        value: val,
+                        opened_workspace: None,
+                        self_written_paths: deleted,
+                    })
+                }
                 other => Err(format!("지원하지 않는 에셋 작업입니다: {other}")),
             },
             RpcRequest::InspectDroppedPath(p) => {
@@ -1000,6 +1028,25 @@ impl StudioSession {
             }
         }
     }
+}
+
+fn parse_uimori_push_request(raw: Value) -> Result<UimoriPushRequest, String> {
+    let mut req: UimoriPushRequest =
+        serde_json::from_value(if raw.is_null() { json!({}) } else { raw })
+            .map_err(|e| e.to_string())?;
+    if req.base_url.trim().is_empty() {
+        req.base_url = crate::uimori::resolve_uimori_url(None);
+    }
+    if req
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        req.access_token = crate::uimori::resolve_uimori_token(None, None);
+    }
+    Ok(req)
 }
 
 fn attach_document(val: &mut Value, doc: Option<WorkspaceDocument>) {
@@ -1923,5 +1970,109 @@ mod tests {
             )
             .unwrap();
         assert_eq!(second_edit.value["conflicts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn studio_session_supports_regex_overrides_asset_batch_delete_and_uimori_preview() {
+        let stage = tempfile::tempdir().unwrap();
+        let ws = stage.path().join("parity_ws");
+        let ws_str = ws.to_string_lossy().to_string();
+        let session = StudioSession::new();
+
+        session
+            .dispatch_with_meta(
+                "init_new_workspace",
+                json!({ "workspaceDir": ws_str, "kind": "charx", "name": "ParityBot" }),
+            )
+            .unwrap();
+
+        // 1. simulate_single_regex forwards variable/toggle overrides
+        let regex_out = session
+            .dispatch_with_meta(
+                "simulate_single_regex",
+                json!({
+                    "workspaceDir": ws_str,
+                    "sampleText": "HELLO",
+                    "userName": "Nia",
+                    "variables": { "hp": "99" },
+                    "toggles": { "mode": "1" },
+                    "rule": {
+                        "id": "r1",
+                        "file_path": "",
+                        "comment": "test",
+                        "type": "editdisplay",
+                        "flag": "g",
+                        "able_flag": true,
+                        "in": "HELLO",
+                        "out": "{{user}}:{{getvar::hp}}:{{getglobalvar::toggle_mode}}"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(regex_out.value["output"], json!("Nia:99:1"));
+
+        // 2. manage_assets delete_batch removes multiple assets and returns refreshed document
+        session
+            .dispatch_with_meta(
+                "manage_assets",
+                json!({
+                    "workspaceDir": ws_str,
+                    "action": "import_bytes",
+                    "subdir": "icon",
+                    "items": [
+                        { "filename": "a.png", "data_base64": "iVBORw0KGgo=" },
+                        { "filename": "b.png", "data_base64": "iVBORw0KGgo=" },
+                        { "filename": "c.png", "data_base64": "iVBORw0KGgo=" }
+                    ]
+                }),
+            )
+            .unwrap();
+
+        let empty_err = session.dispatch_with_meta(
+            "manage_assets",
+            json!({
+                "workspaceDir": ws_str,
+                "action": "delete_batch",
+                "relPaths": []
+            }),
+        );
+        assert!(empty_err.is_err());
+
+        let del = session
+            .dispatch_with_meta(
+                "manage_assets",
+                json!({
+                    "workspaceDir": ws_str,
+                    "action": "delete_batch",
+                    "relPaths": ["assets/icon/a.png", "assets/icon/b.png"]
+                }),
+            )
+            .unwrap();
+        assert_eq!(del.value["ok"], json!(true));
+        assert_eq!(del.value["count"], json!(2));
+        assert_eq!(del.self_written_paths.len(), 2);
+        let doc_after: WorkspaceDocument =
+            serde_json::from_value(del.value["document"].clone()).unwrap();
+        assert_eq!(doc_after.assets.len(), 1);
+        assert_eq!(doc_after.assets[0].path, "assets/icon/c.png");
+
+        // 3. preview_push_to_uimori computes local create_new preview with content_kind
+        let preview = session
+            .dispatch_with_meta(
+                "preview_push_to_uimori",
+                json!({
+                    "workspaceDir": ws_str,
+                    "request": {
+                        "base_url": "http://127.0.0.1:4310",
+                        "create_chat": true,
+                        "content_kind": "persona"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(preview.value["dry_run"], json!(true));
+        assert_eq!(preview.value["mode"], json!("create_new"));
+        assert_eq!(preview.value["content_kind"], json!("persona"));
+        assert_eq!(preview.value["create_chat"], json!(false));
     }
 }

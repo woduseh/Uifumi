@@ -887,7 +887,8 @@ button.list-item-main:focus-visible {
 
 @media (hover: none) {
   .list-item-actions,
-  .recent-row .recent-remove {
+  .recent-row .recent-remove,
+  .asset-select-check {
     opacity: 1;
     pointer-events: auto;
   }
@@ -1099,6 +1100,191 @@ button.list-item-main:focus-visible {
   border-color: var(--hairline-strong);
   box-shadow: var(--shadow-sm);
   transform: translateY(-1px);
+}
+
+.asset-tile.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.asset-tile-media {
+  position: relative;
+}
+
+.asset-thumb-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.asset-select-check {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease-out);
+}
+
+.asset-tile:hover .asset-select-check,
+.asset-tile:focus-within .asset-select-check,
+.asset-tile.selected .asset-select-check {
+  opacity: 1;
+}
+
+.asset-batch-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 6px;
+  border-right: 1px solid var(--hairline);
+  flex-wrap: wrap;
+}
+
+.asset-preview-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 240px;
+  max-height: 62vh;
+  padding: 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+  overflow: auto;
+}
+
+.asset-preview-img {
+  max-width: 100%;
+  max-height: 58vh;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+.asset-preview-media {
+  width: 100%;
+  max-width: 680px;
+  max-height: 56vh;
+}
+
+.asset-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+/* Diagnostics Simulator & Uimori Advanced Options */
+
+.sim-control-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 12px;
+}
+
+.sim-textarea {
+  height: auto;
+  min-height: 54px;
+  padding: 7px 10px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.sim-advanced-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+}
+
+.sim-advanced-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sim-advanced-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.sim-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sim-history-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sim-override-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 10px 12px;
+}
+
+.uimori-advanced-box {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.uimori-advanced-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 10px 12px;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.uimori-advanced-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.uimori-advanced-body {
+  padding: 0 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
+}
+
+.uimori-advanced-hint {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.uimori-advanced-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .asset-thumb {

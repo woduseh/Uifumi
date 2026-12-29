@@ -109,6 +109,7 @@ export function App() {
   const [diffModalOpen, setDiffModalOpen] = useState(false);
   const [convertWebpOnImport, setConvertWebpOnImport] = useState(true);
   const [webpLossless, setWebpLossless] = useState(false);
+  const [assetImportSubdir, setAssetImportSubdir] = useState('other');
   const [packModalOpen, setPackModalOpen] = useState(false);
 
   const [showFirstRunBanner, setShowFirstRunBanner] = useState(
@@ -140,6 +141,7 @@ export function App() {
   const sectionRef = useRef<StudioSection>(section);
   const convertWebpRef = useRef<boolean>(convertWebpOnImport);
   const webpLosslessRef = useRef<boolean>(webpLossless);
+  const assetImportSubdirRef = useRef<string>(assetImportSubdir);
   const scheduleLiveLinkRef = useRef<(dir: string) => void>(() => {});
   const refreshUimoriLinkRef = useRef<(dir: string) => void>(() => {});
   const resetUimoriLinkRef = useRef<() => void>(() => {});
@@ -147,6 +149,7 @@ export function App() {
   sectionRef.current = section;
   convertWebpRef.current = convertWebpOnImport;
   webpLosslessRef.current = webpLossless;
+  assetImportSubdirRef.current = assetImportSubdir;
 
   useEffect(() => {
     return () => {
@@ -381,7 +384,7 @@ export function App() {
                   currentDoc.workspace_dir,
                   imagePaths,
                   convertWebpRef.current,
-                  'other',
+                  assetImportSubdirRef.current,
                   webpLosslessRef.current,
                 );
                 await syncBackendDocument(report.document);
@@ -890,8 +893,10 @@ export function App() {
                         doc={doc}
                         convertWebpOnImport={convertWebpOnImport}
                         webpLossless={webpLossless}
+                        importSubdir={assetImportSubdir}
                         onChangeConvertWebp={setConvertWebpOnImport}
                         onChangeWebpLossless={setWebpLossless}
+                        onChangeImportSubdir={setAssetImportSubdir}
                         onFlushSave={() => flushSave(false)}
                         onSyncDocument={syncBackendDocument}
                         onNotify={showNotice}
@@ -971,14 +976,18 @@ export function App() {
           hasEnvToken={appInfo.has_env_uimori_token}
           busy={uimori.pushingUimori}
           hasWorkspace={Boolean(doc)}
+          docKind={doc?.kind}
           onToggleLiveLink={uimori.setLiveLinkEnabled}
+          onPreviewPush={(next, options) =>
+            uimori.runPreviewPushToUimori(docRef.current, flushSave, next, options)
+          }
           onSave={(next) => {
             uimori.saveUimoriConfig(next);
             showToast('Uimori 연결 설정을 저장했습니다.');
           }}
-          onSaveAndPush={(next) => {
+          onSaveAndPush={(next, options) => {
             uimori.saveUimoriConfig(next);
-            void uimori.runPushToUimori(docRef.current, flushSave, next);
+            void uimori.runPushToUimori(docRef.current, flushSave, next, options);
           }}
           onClose={() => uimori.setUimoriModalOpen(false)}
         />

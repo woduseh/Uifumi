@@ -1,25 +1,23 @@
 import {
-  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   FlaskConical,
   PanelRight,
   PenSquare,
-  Play,
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { doctorTarget, renameVariable, runWorkspaceTests, simulateWorkspace } from '../lib/api';
+import { doctorTarget, renameVariable, runWorkspaceTests } from '../lib/api';
 import type {
   DiagnosisReport,
   DiagnosticSeverity,
   RenameScope,
   RoundtripReport,
-  SimulateResult,
   TestSuiteReport,
   WorkspaceDocument,
 } from '../lib/types';
+import { DiagnosticsSimPane } from './DiagnosticsSimPane';
 import { Select } from './Select';
 
 interface DiagnosticsWorkspaceProps {
@@ -44,7 +42,16 @@ const CATEGORY_LABELS: Record<string, string> = {
   variables: '변수',
   toggles: '토글',
   html: 'HTML',
+  onboarding: '온보딩',
+  manifest: '매니페스트',
 };
+
+const SEVERITY_OPTIONS = [
+  { value: 'all', label: '심각도: 전체' },
+  { value: 'error', label: '오류만' },
+  { value: 'warning', label: '경고만' },
+  { value: 'info', label: '정보만' },
+] as const;
 
 function matchesDiagnosticCategory(section: string, category: string): boolean {
   if (category === 'all') return true;
@@ -69,18 +76,15 @@ export function DiagnosticsWorkspace({
   onJumpFile,
 }: DiagnosticsWorkspaceProps) {
   const [category, setCategory] = useState<string>('all');
+  const [severityFilter, setSeverityFilter] = useState<'all' | DiagnosticSeverity>('all');
   const [mobileTab, setMobileTab] = useState<'findings' | 'vars' | 'simulate'>('findings');
-  const [simMessage, setSimMessage] = useState('');
-  const [simMode, setSimMode] = useState('editdisplay');
-  const [simRunning, setSimRunning] = useState(false);
-  const [simResult, setSimResult] = useState<SimulateResult | null>(null);
 
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [doctorReport, setDoctorReport] = useState<RoundtripReport | null>(null);
 
   const [testsBusy, setTestsBusy] = useState(false);
   const [testReport, setTestReport] = useState<TestSuiteReport | null>(null);
-  const [showCompiledPrompt, setShowCompiledPrompt] = useState(false);
+  const [onlyFailedTests, setOnlyFailedTests] = useState(false);
 
   const [renamingVar, setRenamingVar] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -88,9 +92,26 @@ export function DiagnosticsWorkspace({
   const [renameBusy, setRenameBusy] = useState(false);
 
   const findings = diagnosis?.findings ?? [];
+  const visibleCategories = useMemo(() => {
+    const hasOnboarding = doc.kind === 'charx' || findings.some((f) => f.section === 'onboarding');
+    const hasManifest = findings.some((f) => f.section === 'manifest');
+    return Object.entries(CATEGORY_LABELS).filter(([key]) => {
+      if (key === 'onboarding') return hasOnboarding;
+      if (key === 'manifest') return hasManifest;
+      return true;
+    });
+  }, [doc.kind, findings]);
+
+  const effectiveCategory = visibleCategories.some(([k]) => k === category) ? category : 'all';
+
   const filteredFindings = useMemo(
-    () => findings.filter((f) => matchesDiagnosticCategory(f.section, category)),
-    [findings, category],
+    () =>
+      findings.filter(
+        (f) =>
+          matchesDiagnosticCategory(f.section, effectiveCategory) &&
+          (severityFilter === 'all' || f.severity === severityFilter),
+      ),
+    [findings, effectiveCategory, severityFilter],
   );
 
   const varEntries = useMemo(
@@ -100,28 +121,6 @@ export function DiagnosticsWorkspace({
 
   const errorCount = diagnosis?.error_count ?? 0;
   const warningCount = diagnosis?.warning_count ?? 0;
-
-  const runSimulation = async () => {
-    setSimRunning(true);
-    try {
-      const useRisupPromptBlocks = doc.kind === 'risup' && doc.prompts.length > 0;
-      const res = await simulateWorkspace(
-        doc.workspace_dir,
-        {
-          message: simMessage,
-          mode: simMode,
-          ...(useRisupPromptBlocks ? {} : { input_text: doc.first_message || doc.description }),
-          run_lua: true,
-        },
-        doc,
-      );
-      setSimResult(res);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setSimRunning(false);
-    }
-  };
 
   const runDoctor = async () => {
     setDoctorBusy(true);
@@ -297,16 +296,23 @@ export function DiagnosticsWorkspace({
             <div className="diag-filter-bar">
               <div className="diag-section-head">
                 <h3>정적 진단 항목 ({filteredFindings.length})</h3>
+                <Select
+                  ariaLabel="진단 심각도 필터"
+                  style={{ width: 'auto', minWidth: 118, height: 30 }}
+                  value={severityFilter}
+                  options={SEVERITY_OPTIONS}
+                  onChange={(val) => setSeverityFilter(val as 'all' | DiagnosticSeverity)}
+                />
               </div>
               <div className="diag-filter-scroll">
                 <div className="segmented" role="tablist" aria-label="진단 분류 필터">
-                  {Object.entries(CATEGORY_LABELS).map(([key, label]) => (
+                  {visibleCategories.map(([key, label]) => (
                     <button
                       key={key}
                       type="button"
                       role="tab"
                       className="segmented-item"
-                      aria-selected={category === key}
+                      aria-selected={effectiveCategory === key}
                       onClick={() => setCategory(key)}
                     >
                       {label}
@@ -389,6 +395,16 @@ export function DiagnosticsWorkspace({
                       </span>
                     )}
                   </span>
+                  {testReport.failed_scenarios > 0 && (
+                    <label className="prop-check" style={{ fontSize: 'var(--text-sm)' }}>
+                      <input
+                        type="checkbox"
+                        checked={onlyFailedTests}
+                        onChange={(e) => setOnlyFailedTests(e.target.checked)}
+                      />
+                      <span>실패만 보기</span>
+                    </label>
+                  )}
                 </div>
                 {testReport.scenario_count === 0 ? (
                   <div
@@ -402,6 +418,7 @@ export function DiagnosticsWorkspace({
                 ) : (
                   <div className="regex-output" style={{ maxHeight: 200, overflowY: 'auto' }}>
                     {testReport.scenarios
+                      .filter((sc) => !onlyFailedTests || !sc.ok)
                       .map((sc) => {
                         const head = `${sc.ok ? '[PASS]' : '[FAIL]'} ${sc.name} (${sc.suite_file}) — 턴 ${sc.passed_turns}/${sc.turn_count}`;
                         if (sc.ok) return head;
@@ -425,9 +442,9 @@ export function DiagnosticsWorkspace({
                 <div className="empty-state">
                   <CheckCircle2 size={22} className="empty-state-ok" aria-hidden="true" />
                   <span>
-                    {category === 'all'
+                    {effectiveCategory === 'all' && severityFilter === 'all'
                       ? '발견된 정적 오류나 경고가 없습니다.'
-                      : '선택한 분류에 해당하는 진단 항목이 없습니다.'}
+                      : '선택한 필터 조건에 해당하는 진단 항목이 없습니다.'}
                   </span>
                 </div>
               ) : (
@@ -575,183 +592,13 @@ export function DiagnosticsWorkspace({
         </div>
 
         <div className="diag-col diag-col-right">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-            <div className="diag-section-head">
-              <h3>Lua · 로어북 · 2-Pass CBS · 정규식 시뮬레이션</h3>
-            </div>
-            <div className="field-row">
-              <label htmlFor="diag-sim-msg">유저 입력 메시지 (로어북 키워드·Lua 입력 테스트)</label>
-              <input
-                id="diag-sim-msg"
-                className="text-input"
-                value={simMessage}
-                onChange={(e) => setSimMessage(e.target.value)}
-                placeholder="예: 고서관 문 앞에 도착했다"
-              />
-            </div>
-            <div className="field-inline" style={{ flexWrap: 'wrap' }}>
-              <Select
-                ariaLabel="정규식 적용 모드"
-                style={{ maxWidth: 224 }}
-                value={simMode}
-                options={[
-                  { value: 'editdisplay', label: '화면 표시 (editdisplay)' },
-                  { value: 'editoutput', label: 'AI 출력 (editoutput)' },
-                  { value: 'editinput', label: '유저 입력 (editinput)' },
-                  { value: 'editprocess', label: '요청 전처리 (editprocess)' },
-                  { value: 'edittrans', label: '번역 후처리 (edittrans)' },
-                ]}
-                onChange={setSimMode}
-              />
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={simRunning}
-                onClick={runSimulation}
-              >
-                <Play size={14} />
-                <span>{simRunning ? '실행 중...' : '시뮬레이션 실행'}</span>
-              </button>
-            </div>
-
-            {simResult && (
-              <>
-                {(simResult.lua_error || simResult.lua_logs.length > 0) && (
-                  <div className="field-row">
-                    <label>샌드박스 Lua 실행 로그</label>
-                    <div className="regex-output">
-                      {simResult.lua_error && `[오류] ${simResult.lua_error}\n`}
-                      {simResult.lua_logs.join('\n')}
-                    </div>
-                  </div>
-                )}
-                {simResult.trigger_traces && simResult.trigger_traces.length > 0 && (
-                  <div className="field-row">
-                    <label>트리거 실행 추적 ({simResult.trigger_traces.length}건)</label>
-                    <div className="regex-output">
-                      {simResult.trigger_traces
-                        .map(
-                          (t) =>
-                            `[${t.executed ? '실행' : '건너뜀'}] ${t.name} (${t.event}): ${t.reason}`,
-                        )
-                        .join('\n')}
-                    </div>
-                  </div>
-                )}
-                {simResult.prompt_blocks && simResult.prompt_blocks.length > 0 && (
-                  <div className="field-row">
-                    <label>
-                      프롬프트 블록 시뮬레이션 (
-                      {simResult.prompt_blocks.filter((b) => b.active).length}/
-                      {simResult.prompt_blocks.length} 활성 · 추정 총 {simResult.estimated_tokens}{' '}
-                      토큰)
-                    </label>
-                    <div className="diag-list-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
-                      {simResult.prompt_blocks.map((block) => (
-                        <button
-                          key={block.id || block.file_path}
-                          type="button"
-                          className="diag-item"
-                          style={{ opacity: block.active ? 1 : 0.55 }}
-                          onClick={() => block.file_path && onJumpFile(block.file_path, 1)}
-                        >
-                          <div className="diag-head">
-                            <span className={block.active ? 'diag-sev-ok' : 'var-jump-label'}>
-                              {block.active ? '활성' : '비활성'} ·{' '}
-                              {block.name || block.id || block.type}
-                              {block.role ? ` (${block.role})` : ''}
-                            </span>
-                            <span className="diag-file">
-                              {block.type} · {block.estimated_tokens} tok
-                            </span>
-                          </div>
-                          {block.rendered_text && (
-                            <span
-                              style={{
-                                fontSize: 'var(--text-sm)',
-                                color: 'var(--ink-secondary)',
-                                whiteSpace: 'pre-wrap',
-                                display: '-webkit-box',
-                                WebkitLineClamp: 3,
-                                WebkitBoxOrient: 'vertical',
-                                overflow: 'hidden',
-                              }}
-                            >
-                              {block.rendered_text}
-                            </span>
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <div className="field-row">
-                  <label>
-                    활성화된 로어북 ({simResult.active_lore.length}건 · 추정 총{' '}
-                    {simResult.estimated_tokens} 토큰)
-                  </label>
-                  <div className="regex-output">
-                    {simResult.active_lore.length === 0
-                      ? '활성화된 로어북이 없습니다.'
-                      : simResult.active_lore
-                          .map((l) => `${l.comment} [${l.reason}] (${l.estimated_tokens} tok)`)
-                          .join('\n')}
-                  </div>
-                </div>
-                <div className="field-row">
-                  <label>
-                    최종 변환 출력 ({simResult.applied_regex.length}개 정규식 + 2-Pass CBS)
-                  </label>
-                  <div className="regex-output" style={{ maxHeight: 320, overflowY: 'auto' }}>
-                    {simResult.after_regex || '(출력 없음)'}
-                  </div>
-                </div>
-                {simResult.unexpanded_cbs && simResult.unexpanded_cbs.length > 0 && (
-                  <div className="field-row">
-                    <label
-                      className="diag-sev-warning"
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                    >
-                      <AlertTriangle size={14} />
-                      <span>미치환 CBS 감지 ({simResult.unexpanded_cbs.length}건)</span>
-                    </label>
-                    <div className="regex-output">{simResult.unexpanded_cbs.join('\n')}</div>
-                  </div>
-                )}
-                {simResult.compiled_messages && simResult.compiled_messages.length > 0 && (
-                  <div className="field-row">
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                      }}
-                    >
-                      <label>조립된 프롬프트 메시지 ({simResult.compiled_messages.length}건)</label>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-compact"
-                        onClick={() => setShowCompiledPrompt((prev) => !prev)}
-                      >
-                        {showCompiledPrompt ? '접기' : '펼쳐보기'}
-                      </button>
-                    </div>
-                    {showCompiledPrompt && (
-                      <div className="regex-output" style={{ maxHeight: 260, overflowY: 'auto' }}>
-                        {simResult.compiled_messages
-                          .map(
-                            (m) =>
-                              `[${m.role} · ${m.source} · ${m.estimated_tokens} tok]\n${m.content}`,
-                          )
-                          .join('\n\n---\n\n')}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+          <DiagnosticsSimPane
+            key={doc.workspace_dir}
+            doc={doc}
+            diagnosis={diagnosis}
+            onNotify={onNotify}
+            onJumpFile={onJumpFile}
+          />
         </div>
       </div>
     </section>

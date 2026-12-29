@@ -38,7 +38,16 @@ const DOCK_CATEGORIES: Record<string, string> = {
   variables: '변수',
   toggles: '토글',
   html: 'HTML',
+  onboarding: '온보딩',
+  manifest: '매니페스트',
 };
+
+const DOCK_SEVERITY_OPTIONS = [
+  { value: 'all', label: '전체' },
+  { value: 'error', label: '오류' },
+  { value: 'warning', label: '경고' },
+  { value: 'info', label: '정보' },
+] as const;
 
 function matchesDockCategory(section: string, category: string): boolean {
   if (category === 'all') return true;
@@ -67,6 +76,7 @@ export function InspectorDock({
 }: InspectorDockProps) {
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [category, setCategory] = useState('all');
+  const [severityFilter, setSeverityFilter] = useState<'all' | DiagnosticSeverity>('all');
 
   const dockPane = useResizablePane({
     storageKey: 'uifumi.pane.dock.v1',
@@ -83,9 +93,26 @@ export function InspectorDock({
   });
 
   const findings = diagnosis?.findings ?? [];
+  const visibleCategories = useMemo(() => {
+    const hasOnboarding = doc.kind === 'charx' || findings.some((f) => f.section === 'onboarding');
+    const hasManifest = findings.some((f) => f.section === 'manifest');
+    return Object.entries(DOCK_CATEGORIES).filter(([key]) => {
+      if (key === 'onboarding') return hasOnboarding;
+      if (key === 'manifest') return hasManifest;
+      return true;
+    });
+  }, [doc.kind, findings]);
+
+  const effectiveCategory = visibleCategories.some(([k]) => k === category) ? category : 'all';
+
   const filteredFindings = useMemo(
-    () => findings.filter((f) => matchesDockCategory(f.section, category)),
-    [findings, category],
+    () =>
+      findings.filter(
+        (f) =>
+          matchesDockCategory(f.section, effectiveCategory) &&
+          (severityFilter === 'all' || f.severity === severityFilter),
+      ),
+    [findings, effectiveCategory, severityFilter],
   );
   const errorCount = diagnosis?.error_count ?? 0;
   const issueCount = errorCount + (diagnosis?.warning_count ?? 0);
@@ -211,13 +238,13 @@ export function InspectorDock({
             <div className="dock-diag-toolbar">
               <div className="diag-filter-scroll">
                 <div className="segmented" role="tablist" aria-label="진단 분류 필터">
-                  {Object.entries(DOCK_CATEGORIES).map(([key, label]) => (
+                  {visibleCategories.map(([key, label]) => (
                     <button
                       key={key}
                       type="button"
                       role="tab"
                       className="segmented-item"
-                      aria-selected={category === key}
+                      aria-selected={effectiveCategory === key}
                       onClick={() => setCategory(key)}
                     >
                       {label}
@@ -225,6 +252,13 @@ export function InspectorDock({
                   ))}
                 </div>
               </div>
+              <Select
+                ariaLabel="심각도 필터"
+                style={{ width: 74, height: 30, flexShrink: 0 }}
+                value={severityFilter}
+                options={DOCK_SEVERITY_OPTIONS}
+                onChange={(val) => setSeverityFilter(val as 'all' | DiagnosticSeverity)}
+              />
               <button
                 type="button"
                 className="icon-mini"
@@ -241,9 +275,9 @@ export function InspectorDock({
                 <div className="empty-state">
                   <CheckCircle2 size={22} className="empty-state-ok" aria-hidden="true" />
                   <span>
-                    {category === 'all'
+                    {effectiveCategory === 'all' && severityFilter === 'all'
                       ? '발견된 정적 오류나 경고가 없습니다.'
-                      : '선택한 분류에 해당하는 항목이 없습니다.'}
+                      : '선택한 필터 조건에 해당하는 항목이 없습니다.'}
                   </span>
                 </div>
               ) : (

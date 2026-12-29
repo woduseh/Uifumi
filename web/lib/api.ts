@@ -2,6 +2,7 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { computeWorkspacePatches } from './doc-diff';
 import type {
   ArtifactKind,
+  AssetBatchDeleteReport,
   AssetImportReport,
   AssetRenameReport,
   DiagnosisReport,
@@ -21,6 +22,7 @@ import type {
   UimoriLinkState,
   UimoriPullRequest,
   UimoriPullResult,
+  UimoriPushPreview,
   UimoriPushRequest,
   UimoriPushResult,
   UploadedAssetBytes,
@@ -184,6 +186,13 @@ export function packWorkspace(workspaceDir: string, outputPath: string) {
   return callRpc<'pack_workspace', PackReport>('pack_workspace', { workspaceDir, outputPath });
 }
 
+export function previewPushToUimori(workspaceDir: string, request: UimoriPushRequest) {
+  return callRpc<'preview_push_to_uimori', UimoriPushPreview>('preview_push_to_uimori', {
+    workspaceDir,
+    request,
+  });
+}
+
 export function pushToUimori(workspaceDir: string, request: UimoriPushRequest) {
   return callRpc<'push_to_uimori', UimoriPushResult>('push_to_uimori', { workspaceDir, request });
 }
@@ -241,7 +250,16 @@ export async function simulateSingleRegex(
   sampleText: string,
   userName = 'User',
   document?: WorkspaceDocument,
+  overrides?: { variables?: Record<string, string>; toggles?: Record<string, string> },
 ) {
+  const extra = {
+    ...(overrides?.variables && Object.keys(overrides.variables).length > 0
+      ? { variables: overrides.variables }
+      : {}),
+    ...(overrides?.toggles && Object.keys(overrides.toggles).length > 0
+      ? { toggles: overrides.toggles }
+      : {}),
+  };
   if (document) {
     const base = confirmedServerDocs.get(workspaceDir);
     if (base && base.workspace_dir === document.workspace_dir) {
@@ -251,6 +269,7 @@ export async function simulateSingleRegex(
         rule,
         sampleText,
         userName,
+        ...extra,
         ...(patches.length > 0 ? { patches } : {}),
       });
     }
@@ -260,6 +279,7 @@ export async function simulateSingleRegex(
     rule,
     sampleText,
     userName,
+    ...extra,
     ...(document ? { document } : {}),
   });
 }
@@ -388,6 +408,14 @@ export function deleteAsset(workspaceDir: string, relPath: string) {
     workspaceDir,
     action: 'delete',
     relPath,
+  });
+}
+
+export function deleteAssetsBatch(workspaceDir: string, relPaths: string[]) {
+  return callRpc<'manage_assets', AssetBatchDeleteReport>('manage_assets', {
+    workspaceDir,
+    action: 'delete_batch',
+    relPaths,
   });
 }
 

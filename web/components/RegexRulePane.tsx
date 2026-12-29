@@ -1,5 +1,7 @@
+import { SlidersHorizontal } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { simulateSingleRegex } from '../lib/api';
+import { parseDefaultVars } from '../lib/toggle-model';
 import type { DiagnosticFinding, RegexItem, VarLocation, WorkspaceDocument } from '../lib/types';
 import { CodeEditor } from './CodeEditor';
 import { Select } from './Select';
@@ -24,9 +26,20 @@ export function RegexRulePane({
   onJumpFile,
 }: RegexRulePaneProps) {
   const [testInput, setTestInput] = useState('');
+  const [testOptsOpen, setTestOptsOpen] = useState(false);
+  const [testUserName, setTestUserName] = useState('User');
+  const [testVarsText, setTestVarsText] = useState('');
+  const [testTogglesText, setTestTogglesText] = useState('');
   const [regexTestResult, setRegexTestResult] = useState('');
   const docRef = useRef(doc);
   docRef.current = doc;
+
+  const parsedTestVars = useMemo(() => parseDefaultVars(testVarsText), [testVarsText]);
+  const parsedTestToggles = useMemo(() => parseDefaultVars(testTogglesText), [testTogglesText]);
+  const activeOptCount =
+    (testUserName.trim() && testUserName.trim() !== 'User' ? 1 : 0) +
+    Object.keys(parsedTestVars).length +
+    Object.keys(parsedTestToggles).length;
 
   const workspaceDir = doc.workspace_dir;
   const docVariables = doc.variables;
@@ -59,7 +72,17 @@ export function RegexRulePane({
     }
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void simulateSingleRegex(simDoc.workspace_dir, activeRegex, testInput, 'User', simDoc)
+      void simulateSingleRegex(
+        simDoc.workspace_dir,
+        activeRegex,
+        testInput,
+        testUserName.trim() || 'User',
+        simDoc,
+        {
+          variables: parsedTestVars,
+          toggles: parsedTestToggles,
+        },
+      )
         .then((res) => {
           if (!cancelled) setRegexTestResult(res.output);
         })
@@ -73,7 +96,7 @@ export function RegexRulePane({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [simDoc, activeRegex, testInput]);
+  }, [simDoc, activeRegex, testInput, testUserName, parsedTestVars, parsedTestToggles]);
 
   return (
     <>
@@ -159,7 +182,19 @@ export function RegexRulePane({
 
       <div className="regex-tester">
         <div className="field-row">
-          <label htmlFor="rx-test-in">실시간 정규식 + 2-Pass CBS 테스트 입력 (fancy-regex)</label>
+          <div className="field-label-row">
+            <label htmlFor="rx-test-in">실시간 정규식 + 2-Pass CBS 테스트 입력 (fancy-regex)</label>
+            <button
+              type="button"
+              className={`btn-ghost btn-compact${testOptsOpen ? ' active' : ''}`}
+              style={{ height: 24, padding: '0 8px' }}
+              aria-expanded={testOptsOpen}
+              onClick={() => setTestOptsOpen((v) => !v)}
+            >
+              <SlidersHorizontal size={12} />
+              <span>조건{activeOptCount > 0 ? ` (${activeOptCount})` : ''}</span>
+            </button>
+          </div>
           <input
             id="rx-test-in"
             className="text-input mono"
@@ -167,6 +202,43 @@ export function RegexRulePane({
             onChange={(e) => setTestInput(e.target.value)}
             placeholder="테스트할 문장을 입력하세요"
           />
+          {testOptsOpen && (
+            <div className="sim-control-grid" style={{ marginTop: 6 }}>
+              <div className="field-row">
+                <label htmlFor="rx-test-user">{'{{user}}'}</label>
+                <input
+                  id="rx-test-user"
+                  className="text-input"
+                  style={{ height: 30 }}
+                  value={testUserName}
+                  onChange={(e) => setTestUserName(e.target.value)}
+                  placeholder="User"
+                />
+              </div>
+              <div className="field-row">
+                <label htmlFor="rx-test-vars">변수 오버라이드 (key=value 줄바꿈)</label>
+                <textarea
+                  id="rx-test-vars"
+                  className="text-input mono sim-textarea"
+                  rows={2}
+                  value={testVarsText}
+                  onChange={(e) => setTestVarsText(e.target.value)}
+                  placeholder={'hp=50\nmode=battle'}
+                />
+              </div>
+              <div className="field-row">
+                <label htmlFor="rx-test-toggles">토글 오버라이드 (key=value 줄바꿈)</label>
+                <textarea
+                  id="rx-test-toggles"
+                  className="text-input mono sim-textarea"
+                  rows={2}
+                  value={testTogglesText}
+                  onChange={(e) => setTestTogglesText(e.target.value)}
+                  placeholder="opt=1"
+                />
+              </div>
+            </div>
+          )}
         </div>
         <div className="field-row">
           <label>변환 결과</label>
