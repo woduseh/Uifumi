@@ -12,7 +12,7 @@ Uifumi is a Windows desktop studio, CLI, and MCP server for RisuAI artifacts. Ed
 
 For **RisuAI chat JSON** (`risuChat` or `risuAllChats`, v1 or v2), choose **이 봇으로 본문 가져오기** (Import text for this bot) on the target bot's menu in Uimori and select the original file. Uifumi rejects chat exports and blocks repacking workspaces that still contain a previously misidentified export. Check any archives you already built before sharing them. They may contain conversations or notes.
 
-Open a **user persona PNG** with RisuAI's user persona importer. It stores a name, persona prompt and optional note under the PNG `persona` key. Uifumi treats PNGs with a `chara` or `ccv3` key as character cards and keeps the original PNG as the icon. Check the metadata before sharing a PNG that carries both kinds of data.
+Open a **user persona PNG** with RisuAI's user persona importer or Uimori v1.6.1+'s library importer. It stores a name, persona prompt and optional note under the PNG `persona` key. Uifumi treats PNGs with a `chara` or `ccv3` key as character cards and keeps the original PNG as the icon. Check the metadata before sharing a PNG that carries both kinds of data.
 
 ## Getting started
 
@@ -131,12 +131,12 @@ Without `--kind` (MCP `resource_kind`), `pull-uimori` and `audit --uimori-id` tr
 
 Card, module and preset imports still proceed with unsupported features (`allowPartial: true`). In CLI and MCP results, `warnings` summarizes potential differences. Each entry in `unsupported_findings` corresponds to a preparation finding with `level: "unsupported"` and includes its `code`, a Korean `message` and any supplied `params`. Images may be skipped, for example, while a preset block may be stored but never run. Empty lists are omitted. Check each entry in MCP batch `items`, or expand the success notice in Studio. For new imports, `dry_run` only checks local packing. Server findings and the stored format are available after registration.
 
-Use `--kind persona` (MCP `content_kind: "persona"`) to **register a character card in the persona role**. Uifumi does not import dedicated RisuAI user persona PNGs. Uimori 1.6.0 may automatically convert a simple card to a native persona, while a description with dynamic CBS can keep it in Risu format. Uifumi saves the `target_id` in `.uifumi/uimori-link.json` before checking the stored resource and reporting `persona_sync`.
+Use `--kind persona` (MCP `content_kind: "persona"`) to **register a character card in the persona role**. Uifumi does not import dedicated RisuAI user persona PNGs. Uimori may automatically convert a simple card to a native persona, while a description with dynamic CBS—or, on Uimori v1.6.1+, character-card fields such as personality, scenario, or first message—keeps it in Risu format. Uifumi saves the `target_id` in `.uifumi/uimori-link.json` before checking the stored resource and reporting `persona_sync`.
 
 | `persona_sync` | Next step |
 |---|---|
 | `risu` | Keep syncing to the same library item. |
-| `native` | **Keep the original workspace.** Conversion to `native-persona-v1` can omit card fields such as personality, scenario and first message. The library item cannot be exported back to `.charx` or updated via Uifumi. Edit it in Uimori Studio or MCP. |
+| `native` | **Keep the original workspace.** Conversion to `native-persona-v1` can omit some card metadata or fields (including personality, scenario, and first message on Uimori 1.6.0). The library item cannot be exported back to `.charx` or updated via Uifumi. Edit it in Uimori Studio or MCP. |
 | `unknown` | Registration succeeded but the stored format could not be verified. Keep the original. A normal push checks the same ID and applies edits only to a compatible Risu item. Omit `--create-new` on retries because it creates a separate item. |
 
 After registration, `native` and `unknown` prevent CLI watch mode from starting and pause Studio Live Link. Manual updates check the live resource regardless of the saved status.

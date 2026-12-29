@@ -167,7 +167,7 @@ impl UimoriPushResult {
         match status {
             PersonaSync::Risu => {}
             PersonaSync::Native => self.warnings.push(
-                "Uimori가 캐릭터 카드를 네이티브 페르소나(native-persona-v1)로 변환했습니다. 성격·시나리오·첫 메시지 등 일부 카드 필드가 보존되지 않을 수 있으며 Uifumi로 동기화하거나 .charx로 다시 내보낼 수 없습니다. 원본 공방을 보관하고 Uimori 스튜디오 또는 MCP에서 편집하세요.".into(),
+                "Uimori가 캐릭터 카드를 네이티브 페르소나(native-persona-v1)로 변환했습니다. 일부 카드 메타데이터나 필드(Uimori 1.6.0에서는 성격·시나리오·첫 메시지 등)가 보존되지 않을 수 있으며 Uifumi로 동기화하거나 .charx로 다시 내보낼 수 없습니다. 원본 공방을 보관하고 Uimori 스튜디오 또는 MCP에서 편집하세요.".into(),
             ),
             PersonaSync::Unknown => {
                 self.warnings.push(format!(
