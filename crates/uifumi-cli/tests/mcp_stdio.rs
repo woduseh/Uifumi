@@ -109,7 +109,7 @@ fn mcp_chat_export_is_rejected_on_preview_unpack_and_roundtrip() {
         assert_eq!(result["isError"], true, "{response}");
         let error = result["content"][0]["text"].as_str().unwrap();
         assert!(
-            error.contains("risuChat") && error.contains("이 봇으로 본문 가져오기"),
+            error.contains("risuChat") && error.contains("RisuAI 채팅 가져오기"),
             "{error}"
         );
         assert!(!result.to_string().contains("private-note"));

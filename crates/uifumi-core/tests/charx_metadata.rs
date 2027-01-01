@@ -94,7 +94,7 @@ fn previously_promoted_chat_payloads_cannot_be_republished() {
         raw.card = Some(card.clone());
         write_raw_sidecar(&ws, &raw).unwrap();
         let err = pack_to_bytes(&ws).unwrap_err().to_string();
-        assert!(err.contains(".uifumi/raw.json") && err.contains("이 봇으로 본문 가져오기"));
+        assert!(err.contains(".uifumi/raw.json") && err.contains("RisuAI 채팅 가져오기"));
         assert_eq!(read_raw_sidecar(&ws).card.as_ref(), Some(&card));
 
         let mut archive = parse_json_card(b"{}").unwrap();
@@ -106,7 +106,7 @@ fn previously_promoted_chat_payloads_cannot_be_republished() {
         zip.write_all(&serde_json::to_vec(&card).unwrap()).unwrap();
         let bytes = zip.finish().unwrap().into_inner();
         let err = verify_archive_bytes_roundtrip("charx", "legacy.charx", &bytes).unwrap_err();
-        assert!(err.to_string().contains("이 봇으로 본문 가져오기"));
+        assert!(err.to_string().contains("RisuAI 채팅 가져오기"));
     }
 }
 
