@@ -10,7 +10,7 @@ Uifumi is a Windows desktop studio, CLI, and MCP server for RisuAI artifacts. Ed
 | Module (`.risum`) | `risum` | `.risum` |
 | Prompt preset (`.risup`) | `risup` | `.risup` |
 
-For **RisuAI chat JSON** (`risuChat` or `risuAllChats`, v1 or v2), choose **이 봇으로 본문 가져오기** (Import text for this bot) on the target bot's menu in Uimori and select the original file. Uifumi rejects chat exports and blocks repacking workspaces that still contain a previously misidentified export. Check any archives you already built before sharing them. They may contain conversations or notes.
+For **RisuAI chat JSON** (`risuChat` or `risuAllChats`, v1 or v2), choose **RisuAI 채팅 가져오기** (Import RisuAI chat) on the target bot's menu in Uimori and select the original file. Uifumi rejects chat exports and blocks repacking workspaces that still contain a previously misidentified export. Check any archives you already built before sharing them. They may contain conversations or notes.
 
 Open a **user persona PNG** with RisuAI's user persona importer or Uimori v1.6.1+'s library importer. It stores a name, persona prompt and optional note under the PNG `persona` key. Uifumi treats PNGs with a `chara` or `ccv3` key as character cards and keeps the original PNG as the icon. Check the metadata before sharing a PNG that carries both kinds of data.
 

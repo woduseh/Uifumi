@@ -29,7 +29,7 @@ fn cli_and_studio_stop_chat_exports_before_writing_a_workspace() {
     fs::write(&input, export.to_string()).unwrap();
     let check_error = |error: &str| {
         assert!(
-            error.contains("risuAllChats") && error.contains("이 봇으로 본문 가져오기"),
+            error.contains("risuAllChats") && error.contains("RisuAI 채팅 가져오기"),
             "{error}"
         );
         assert!(!error.contains("private-note"));

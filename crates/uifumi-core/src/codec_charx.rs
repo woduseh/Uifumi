@@ -659,7 +659,7 @@ pub(crate) fn reject_chat_export(card: &Value) -> Result<()> {
     };
     if let Some(kind) = chat_type(card).or_else(legacy_export) {
         return Err(UifumiError::Format(format!(
-            "RisuAI 채팅 기록({kind})은 캐릭터 카드로 열거나 제본할 수 없습니다. 우이모리에서 대상 봇 메뉴의 ‘이 봇으로 본문 가져오기’를 선택하고 원본 JSON을 불러오세요."
+            "RisuAI 채팅 기록({kind})은 캐릭터 카드로 열거나 제본할 수 없습니다. 우이모리에서 대상 봇 메뉴의 ‘RisuAI 채팅 가져오기’를 선택하고 원본 JSON을 불러오세요."
         )));
     }
     Ok(())
@@ -1317,7 +1317,7 @@ mod tests {
                 png.extend(make_png_text_chunk("chara", &B64.encode(&bytes)));
                 for result in [parse_json_card(&bytes), parse_png_card(&png)] {
                     let err = result.unwrap_err().to_string();
-                    assert!(err.contains(kind) && err.contains("이 봇으로 본문 가져오기"));
+                    assert!(err.contains(kind) && err.contains("RisuAI 채팅 가져오기"));
                     assert!(!err.contains("private-"));
                 }
             }

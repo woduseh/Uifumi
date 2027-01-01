@@ -440,7 +440,7 @@ fn risu_refactor_tool() -> Value {
 fn risu_unpack_tool() -> Value {
     json!({
         "name": McpTool::Unpack.name(),
-        "description": "아카이브(.charx/.risum/.risup/캐릭터 카드 PNG·JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. RisuAI 채팅 JSON은 우이모리 대상 봇 메뉴의 ‘이 봇으로 본문 가져오기’로 불러오세요. 기존 비어 있지 않은 폴더 덮어쓰기는 overwrite: true가 필요합니다. action: unpack | init | uimori_list | uimori_pull",
+        "description": "아카이브(.charx/.risum/.risup/캐릭터 카드 PNG·JSON)나 Uimori 항목을 평문 공방 폴더로 준비하거나 새 공방을 만듭니다. RisuAI 채팅 JSON은 우이모리 대상 봇 메뉴의 ‘RisuAI 채팅 가져오기’로 불러오세요. 기존 비어 있지 않은 폴더 덮어쓰기는 overwrite: true가 필요합니다. action: unpack | init | uimori_list | uimori_pull",
         "annotations": {
             "title": "Unpack, Init & Pull Workspace",
             "readOnlyHint": false,

@@ -137,7 +137,7 @@ struct Cli {
 enum Commands {
     /// 아카이브나 캐릭터 카드 PNG·JSON을 해체합니다.
     ///
-    /// RisuAI 채팅 JSON은 우이모리 대상 봇 메뉴의 ‘이 봇으로 본문 가져오기’로 불러오세요.
+    /// RisuAI 채팅 JSON은 우이모리 대상 봇 메뉴의 ‘RisuAI 채팅 가져오기’로 불러오세요.
     /// RisuAI 사용자 페르소나 전용 PNG(persona)는 지원하지 않습니다.
     Unpack {
         /// 기존 공방을 같은 상위 폴더에 백업하고 새 공방으로 교체
